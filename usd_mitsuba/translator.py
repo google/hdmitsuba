@@ -402,7 +402,7 @@ def convert_to_mitsuba(
   )
 
   prototype_paths = instancing.get_prototype_paths(stage)
-  sensor_bindings = camera.get_surface_sensor_bindings(stage)
+  sensor_bindings = camera.get_surface_sensor_bindings(stage, time)
   # Shapes and lights are sampled over the union of all camera shutters.
   motion_interval = motion.get_motion_interval(stage, time)
   # Traverse the stage using TraverseInstanceProxies. This flattens native USD
@@ -462,7 +462,7 @@ def convert_to_mitsuba(
       mi_scene_dict.update(_convert_points(prim, time, motion_interval))
     elif prim.IsA(UsdGeom.Camera):
       # A sensor bound to a shape is emitted as part of that shape.
-      if camera.get_target_shape_path(prim) is None:
+      if camera.get_target_shape_path(prim, time, warn=False) is None:
         mi_scene_dict[util.get_mitsuba_id(prim)] = camera.usd_to_mitsuba(
             UsdGeom.Camera(prim), time=time
         )

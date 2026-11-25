@@ -51,6 +51,10 @@ mitsuba::ref<mitsuba::Object> CreateMaterialEmitter(mitsuba::Properties props,
                                                     bool double_sided,
                                                     std::string_view variant);
 
+// Returns whether a Mitsuba sensor object requires a 1x1 film
+// (`radiancemeter` or `distant`).
+bool IsSinglePixelSensor(const mitsuba::Object& sensor);
+
 MI_VARIANT
 class PrimTranslator {
  public:
@@ -88,11 +92,34 @@ class PrimTranslator {
   static void UpdateLightInPlace(mitsuba::Object* light_obj,
                                  const LightSpec& spec);
 
-  static mitsuba::ref<mitsuba::Sensor<Float, Spectrum>> BuildSensor(
-      const CameraSpec& spec, bool is_interactive = false,
-      const PluginSpecNode& sampler_spec = {});
+  struct TranslatedSensor {
+    mitsuba::ref<mitsuba::Sensor<Float, Spectrum>> sensor = nullptr;
+    bool has_camera_sampler = false;
+  };
 
-  static void UpdateSensorInPlace(mitsuba::Sensor<Float, Spectrum>* sensor,
+  static TranslatedSensor BuildSensor(const CameraSpec& spec,
+                                      bool use_box_filter,
+                                      const PluginSpecNode& sampler_spec,
+                                      bool force_independent_sampler);
+
+  // Rebuilds an `HDRFilm` to toggle RGB vs. RGBA when `film_spec` does not pin
+  // an explicit format, preserving authored properties and `film.rfilter()`.
+  // Returns nullptr when no rebuild is needed.
+  static mitsuba::ref<mitsuba::Film<Float, Spectrum>> RebuildHdrFilmWithAlpha(
+      const mitsuba::Film<Float, Spectrum>& film,
+      const PluginSpecNode* film_spec, bool want_alpha,
+      mitsuba::Point<uint32_t, 2> target_size);
+
+  // Recomputes `x_fov` from `sensor->film()->size()` when `focal_length` or
+  // `fov_axis` is authored in `spec.sensor_spec`. Returns true if `x_fov` was
+  // written; the caller is responsible for calling `parameters_changed()`.
+  static bool UpdateSensorAspectRatio(mitsuba::Sensor<Float, Spectrum>* sensor,
+                                      const CameraSpec& spec);
+
+  // Updates `sensor` in place for standard USD camera transform and intrinsic
+  // parameter changes, skipping properties explicitly authored in
+  // `spec.sensor_spec`. Returns false if `sensor` must be rebuilt instead.
+  static bool UpdateSensorInPlace(mitsuba::Sensor<Float, Spectrum>* sensor,
                                   const CameraSpec& spec);
 
   // Builds a mesh from expanded per-vertex `primvars`. The primvars listed in
