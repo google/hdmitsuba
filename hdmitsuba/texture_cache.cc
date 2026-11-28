@@ -340,6 +340,10 @@ mitsuba::ref<mitsuba::Bitmap> ReadBitmapViaHio(const std::string& path) {
   mitsuba::ref<mitsuba::Bitmap> bitmap = new mitsuba::Bitmap(
       kPixelFormats[HioGetComponentCount(format) - 1], component_format,
       {static_cast<uint32_t>(width), static_cast<uint32_t>(height)});
+  // HioImageIO_Image draws into `storage.data` with CGContextDrawImage using
+  // default alpha blending without clearing the destination, so
+  // semi-transparent pixels would otherwise blend over uninitialized memory.
+  bitmap->clear();
 
   HioImage::StorageSpec storage;
   storage.width = width;
