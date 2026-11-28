@@ -127,6 +127,32 @@ namespace {
 
 constexpr size_t kDefaultSampleCount = 128;
 
+// Serializes Mitsuba/Dr.Jit runtime access across distinct SceneModel
+// instances (e.g. a host viewport and a background material-preview or final
+// render delegate). Dr.Jit's pointer registry (`jit_registry_*`) is
+// process-global per (variant, domain): symbolic virtual calls (`ad_call`) and
+// kernel freezing (`GatherAllJitInputs`) iterate raw non-owning pointers to all
+// registered objects in the process, while Mitsuba's `JitObject` registers in
+// its base constructor (before derived fields are initialized) and unregisters
+// in its base destructor (after derived fields are destroyed). Even though
+// Dr.Jit locks individual C API calls, concurrent SceneModels would otherwise
+// trace into another scene's half-constructed, mutated, or destroyed objects.
+absl::Mutex& MitsubaRuntimeMutex() {
+  static absl::NoDestructor<absl::Mutex> kMutex;
+  return *kMutex;
+}
+
+// Flushes thread-local queued JIT work (side effects and uncommitted Metal
+// command buffers) onto the device's shared queue/stream without blocking the
+// CPU, so another thread acquiring MitsubaRuntimeMutex() sees consistent state.
+template <typename Float>
+void FlushJit() {
+  if constexpr (dr::is_jit_v<Float>) {
+    jit_eval();
+    jit_flush_thread();
+  }
+}
+
 template <typename T>
 std::optional<T> GetSetting(const VtDictionary& settings,
                             const std::string& key) {
@@ -281,6 +307,7 @@ class SceneModel final : public SceneManager {
   }
 
   SceneModel() {
+    absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
     if constexpr (dr::is_jit_v<Float>) {
       jit_init(1u << static_cast<uint32_t>(dr::backend_v<Float>));
     }
@@ -292,6 +319,12 @@ class SceneModel final : public SceneManager {
     emitter_bsdf_props.set("reflectance", 0.0f);
     emitter_default_bsdf_ =
         PluginManager::instance()->create_object<BSDF>(emitter_bsdf_props);
+  }
+
+  ~SceneModel() override {
+    // Hold MitsubaRuntimeMutex() across automatic member destruction;
+    // `runtime_destruction_lock_` is declared first so it unlocks last.
+    runtime_destruction_lock_.emplace(MitsubaRuntimeMutex());
   }
 
   ref<BSDF> DefaultBsdf() { return default_bsdf_; }
@@ -440,6 +473,7 @@ class SceneModel final : public SceneManager {
 
   void RemoveShape(const SdfPath& id) override {
     TF_DEBUG(HDMITSUBA_LIFECYCLE).Msg("RemoveShape: %s\n", id.GetText());
+    absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
     absl::MutexLock lock(state_mutex_);
     bool erased = mesh_specs_.erase(id) > 0 || curve_specs_.erase(id) > 0 ||
                   particle_field_specs_.erase(id) > 0;
@@ -459,6 +493,7 @@ class SceneModel final : public SceneManager {
 
   void RemoveLight(const SdfPath& id) override {
     TF_DEBUG(HDMITSUBA_LIFECYCLE).Msg("RemoveLight: %s\n", id.GetText());
+    absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
     absl::MutexLock lock(state_mutex_);
     light_specs_.erase(id);
     shapes_.erase(id.GetAsString());
@@ -470,6 +505,7 @@ class SceneModel final : public SceneManager {
 
   void RemoveMaterial(const SdfPath& id) override {
     TF_DEBUG(HDMITSUBA_LIFECYCLE).Msg("RemoveMaterial: %s\n", id.GetText());
+    absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
     absl::MutexLock lock(state_mutex_);
     material_specs_.erase(id);
     bsdfs_.erase(id);
@@ -497,6 +533,7 @@ class SceneModel final : public SceneManager {
       const HdRenderPass* render_pass,
       const HdRenderPassAovBindingVector& aov_bindings) override {
     if (aov_bindings.empty()) {
+      absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
       absl::MutexLock state_lock(state_mutex_);
       absl::MutexLock aov_lock(aov_states_mutex_);
       if (auto it = pass_aov_states_.find(render_pass);
@@ -528,6 +565,7 @@ class SceneModel final : public SceneManager {
       }
     }
     pass_state.aov_integrator_keys = absl::StrJoin(aov_strings, ",");
+    absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
     absl::MutexLock state_lock(state_mutex_);
     absl::MutexLock aov_lock(aov_states_mutex_);
     reset_progressive_ = true;
@@ -545,6 +583,7 @@ class SceneModel final : public SceneManager {
   void Render(const HdRenderPass* render_pass, const HdCamera* camera,
               const std::optional<GfRect2i>& crop_window,
               const TfTokenVector& render_tags) override {
+    absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
     absl::MutexLock state_lock(state_mutex_);
     absl::MutexLock aov_lock(aov_states_mutex_);
     const bool denoise_dirty = std::exchange(denoise_dirty_, false);
@@ -840,6 +879,7 @@ class SceneModel final : public SceneManager {
 
   void UpdateNamespacedSettings(
       const VtDictionary& namespaced_settings) override {
+    absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
     absl::MutexLock state_lock(state_mutex_);
     absl::MutexLock aov_lock(aov_states_mutex_);
     interactive_samples_per_pass_ =
@@ -1740,6 +1780,7 @@ class SceneModel final : public SceneManager {
       SyncMitsubaPythonVariant(Scene::Variant);
       python_variant_synced_ = true;
     }
+    absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
     absl::MutexLock lock(state_mutex_);
     if (!has_pending_commits_) {
       return;
@@ -1788,18 +1829,24 @@ class SceneModel final : public SceneManager {
     material_dirty_flags_.clear();
     sensor_binding_dirty_.clear();
     has_pending_commits_ = false;
+    FlushJit<Float>();
   }
 
   mitsuba::Object* GetScene() override {
+    absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
     absl::MutexLock lock(state_mutex_);
     if (scene_dirty_ || !scene_) {
       NewJitScope<Float>();
       RebuildScene();
+      FlushJit<Float>();
     }
     return scene_.get();
   }
 
  private:
+  // Declared first so it is destroyed last (after all Mitsuba/Dr.Jit members).
+  std::optional<absl::MutexLock> runtime_destruction_lock_;
+
   struct RenderPassState {
     ref<Integrator> aov_integrator = nullptr;
     std::string aov_integrator_keys;

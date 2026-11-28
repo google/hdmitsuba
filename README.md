@@ -72,6 +72,20 @@ cmake -G Ninja \
 cmake --build build
 ```
 
+To build against **Blender** (e.g. Blender 5.3, which bundles a monolithic `libusd_ms` without C++ headers), pass `BLENDER_DIR` together with `BLENDER_HEADERS_DIR` pointing to matching OpenUSD / OpenSubdiv / TBB / OIDN headers and `MaterialX_DIR` pointing to a standalone MaterialX >= 1.39 installation (plus `Python_INCLUDE_DIR` if Blender's bundled Python omits `Python.h`):
+
+```bash
+cmake -G Ninja \
+  -DBLENDER_DIR="/Applications/Blender.app" \
+  -DBLENDER_HEADERS_DIR="/path/to/matching/usd/include" \
+  -DMaterialX_DIR="/path/to/materialx/lib/cmake/MaterialX" \
+  -DPython_INCLUDE_DIR="/path/to/python3.13/include" \
+  -DMITSUBA_DIR="/path/to/mitsuba3/source" \
+  -DHDMITSUBA_BUILD_TESTS=OFF \
+  -B build-blender
+cmake --build build-blender
+```
+
 ## Running Tests
 
 The built binaries locate the USD and Mitsuba libraries through their RPATH (which refers to the USD installation and the Mitsuba build directory), so `LD_LIBRARY_PATH` does not need to be set. Only two things need to be configured:
@@ -152,6 +166,16 @@ cp build/hdmitsuba.json ~/Library/Preferences/houdini/22.0/packages/
 Once installed:
 *   **Solaris Viewport**: Launch Houdini, switch to the Solaris (**Stage**) context, and select **Mitsuba** from the viewport renderer menu. Interactive settings are exposed in Display Options (**D** $\rightarrow$ **Renderer**) and denoising on the viewport sidebar toolbar, or can be authored via the **Mitsuba** tab on a **Render Settings LOP** (`mitsuba:*` attributes).
 *   **Husk CLI**: Render USD stages from the command line via `husk --renderer HdMitsubaRendererPlugin scene.usd -o output.exr`.
+
+#### 6. Running with Blender (Hydra Viewport & Render)
+When built against Blender, CMake generates a startup script at `build-blender/hydra_mitsuba.py`. Copy it into Blender's user `scripts/startup` directory (for example `~/Library/Application Support/Blender/5.3/scripts/startup/` on macOS, or `~/.config/blender/5.3/scripts/startup/` on Linux):
+
+```bash
+mkdir -p ~/Library/Application\ Support/Blender/5.3/scripts/startup
+cp build-blender/hydra_mitsuba.py ~/Library/Application\ Support/Blender/5.3/scripts/startup/
+```
+
+Launch Blender, select **Hydra Mitsuba** under **Render Properties $\rightarrow$ Render Engine**, and switch the 3D Viewport to **Rendered** shading (or press **F12** for a final render). Viewport and final render sampling settings (samples, denoising, progressive/batch mode) and Mitsuba options (integrator, variant, seed, kernel freezing) are exposed in **Render Properties**. On macOS, use `metal_ad_rgb` (default) or `scalar_*` rather than `llvm_*`, as Blender's bundled `liboslexec.dylib` exports LLVM symbols that conflict with Dr.Jit's dynamic `libLLVM`.
 
 ## Static Type Checking (Pyrefly)
 
