@@ -57,7 +57,7 @@ TranslatedMaterial TranslateMaterialXNetwork(
         lookup_texture,
     std::string_view variant);
 
-// --- Offline translation (usd_mitsuba, via geometry_ext) ---
+// --- Offline translation (usd_mitsuba, via hdmitsuba_ext) ---
 
 // Translates a `UsdShadeMaterial` prim for `variant`, returning
 // `{material, has_displacement}`, or `std::nullopt` if `prim` has no valid

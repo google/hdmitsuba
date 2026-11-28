@@ -24,7 +24,7 @@ from pxr import Gf
 from pxr import Usd
 from pxr import UsdGeom
 
-from hdmitsuba import geometry_ext as geom_lib
+from hdmitsuba import hdmitsuba_ext
 from usd_mitsuba import util
 
 
@@ -75,7 +75,7 @@ def sample_world_transform(
     A static `mi.ScalarTransform4f` or an `mi.AnimatedTransform4f`.
   """
   return to_mitsuba_transform(
-      geom_lib.sample_world_transform(prim, time, interval, uniform),
+      hdmitsuba_ext.sample_world_transform(prim, time, interval, uniform),
       transform_fn,
   )
 
@@ -90,8 +90,8 @@ def to_mitsuba_transform(
 
   Args:
     samples: Frame-relative shutter offsets and world matrices, as returned by
-      `geom_lib.sample_world_transform` or
-      `geom_lib.sample_point_instancer_transforms`.
+      `hdmitsuba_ext.sample_world_transform` or
+      `hdmitsuba_ext.sample_point_instancer_transforms`.
     transform_fn: Function converting each sampled `Gf.Matrix4d` to Mitsuba.
 
   Returns:

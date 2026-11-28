@@ -35,7 +35,7 @@ from pxr import Tf
 from pxr import Usd
 from pxr import UsdShade
 
-from hdmitsuba import geometry_ext as geom_lib
+from hdmitsuba import hdmitsuba_ext
 
 USD_TO_MI_PRINCIPLED_RENAMING = {
     'diffuseColor': 'base_color',
@@ -81,8 +81,8 @@ _NON_COLOR_INPUTS = (
 _CHANNEL_INDICES = {'r': 0, 'g': 1, 'b': 2, 'a': 3}
 
 # Extensions that Mitsuba's `bitmap` plugin can load directly from disk without
-# pre-decoding through `geom_lib.read_bitmap()` (excludes `.bmp` and `.tga`,
-# since Mitsuba rejects BITMAPV4/BITFIELDS BMPs and TGA v1 files that
+# pre-decoding through `hdmitsuba_ext.read_bitmap()` (excludes `.bmp` and
+# `.tga`, since Mitsuba rejects BITMAPV4/BITFIELDS BMPs and TGA v1 files that
 # `HioImage` handles).
 _MITSUBA_IMAGE_EXTENSIONS = frozenset({
     '.exr',
@@ -240,7 +240,7 @@ def _load_uv_texture_image(filename: str, ch_idx: int) -> dict[str, Any] | None:
   if ch_idx < 0 and _is_native_disk_bitmap(filename):
     return {'type': 'bitmap', 'filename': filename}
   try:
-    bmp = geom_lib.read_bitmap(filename)
+    bmp = hdmitsuba_ext.read_bitmap(filename)
   except RuntimeError as e:
     Tf.Warn(f"Failed to load texture '{filename}': {e}. Using fallback.")
     return None
@@ -380,7 +380,7 @@ def _convert_primvar_reader(
   mesh_attributes.add((str(varname), channels))
   tex: dict[str, Any] = {
       'type': 'mesh_attribute',
-      'name': geom_lib.mesh_attribute_name(str(varname), channels),
+      'name': hdmitsuba_ext.mesh_attribute_name(str(varname), channels),
   }
   if input_name == 'normal':
     return {'type': 'math', 'expr': 'fma(in[0], 0.5, 0.5)', 'in0': tex}
@@ -468,7 +468,7 @@ def usd_mitsuba_material_to_dict(
         and 'filename' in result
         and not _is_native_disk_bitmap(result['filename'])
     ):
-      result['bitmap'] = geom_lib.read_bitmap(result.pop('filename'))
+      result['bitmap'] = hdmitsuba_ext.read_bitmap(result.pop('filename'))
 
     if (
         result['type'] == 'gridvolume'
@@ -734,7 +734,7 @@ def convert_mesh_material(
             bsdf = loaded
       else:
         mtlx_checked = True
-        if mtlx := geom_lib.translate_materialx(
+        if mtlx := hdmitsuba_ext.translate_materialx(
             material.GetPrim(), time, double_sided
         ):
           # Like hdMitsuba, a MaterialX surface that fails to translate does not
@@ -770,7 +770,7 @@ def convert_mesh_material(
                 ' Mitsuba texture.'
             )
       elif not mtlx_checked and (
-          mtlx := geom_lib.translate_materialx(
+          mtlx := hdmitsuba_ext.translate_materialx(
               material.GetPrim(), time, double_sided
           )
       ):

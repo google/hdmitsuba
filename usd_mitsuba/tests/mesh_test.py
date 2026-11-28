@@ -26,7 +26,7 @@ from pxr import Usd
 from pxr import UsdGeom
 import pytest
 
-from hdmitsuba import geometry_ext as geom_lib
+from hdmitsuba import hdmitsuba_ext
 from usd_mitsuba import mesh as mesh_lib
 
 # Two unit quads in the z = 0 plane sharing the edge between points 1 and 4.
@@ -74,10 +74,10 @@ def _process(
     UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(
         'st', Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.faceVarying
     ).Set(st)
-  mesh_data = geom_lib.extract_mesh_data(
+  mesh_data = hdmitsuba_ext.extract_mesh_data(
       stage, mesh.GetPath(), Usd.TimeCode.Default()
   )
-  (sub,) = geom_lib.process_mesh(
+  (sub,) = hdmitsuba_ext.process_mesh(
       mesh_data,
       0,
       transform or Gf.Matrix4d(1.0),
@@ -235,10 +235,10 @@ def test_points_shared_by_displaced_subsets_are_displaced_once():
   UsdGeom.Subset.SetFamilyType(
       mesh, 'materialBind', UsdGeom.Tokens.nonOverlapping
   )
-  mesh_data = geom_lib.extract_mesh_data(
+  mesh_data = hdmitsuba_ext.extract_mesh_data(
       stage, mesh.GetPath(), Usd.TimeCode.Default()
   )
-  sub_meshes = geom_lib.process_mesh(
+  sub_meshes = hdmitsuba_ext.process_mesh(
       mesh_data,
       0,
       Gf.Matrix4d(1.0),
