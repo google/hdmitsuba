@@ -112,7 +112,7 @@ macro(hdmitsuba_setup_houdini)
   endif()
 
   configure_file(
-    ${CMAKE_CURRENT_SOURCE_DIR}/houdini/hdmitsuba.json.in
+    ${CMAKE_CURRENT_SOURCE_DIR}/hosts/houdini/hdmitsuba.json.in
     ${CMAKE_BINARY_DIR}/hdmitsuba.json
     @ONLY)
 endmacro()

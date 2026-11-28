@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import mitsuba as mi
 import numpy as np
 from pxr import Gf
@@ -25,6 +27,7 @@ from pxr import Usd
 from pxr import UsdGeom
 from pxr import UsdLux
 from pxr import UsdRender
+from pxr import UsdShade
 import pytest
 
 import usd_render
@@ -365,3 +368,77 @@ def test_purpose_change_resets_progressive_rendering():
   engine.render()
   assert engine.is_converged()
   assert engine.get_render_stats()['numCompletedSamples'] == 4
+
+
+def test_concurrent_render_engines():
+  """Two RenderEngines rendering/editing concurrently on separate threads."""
+
+  def make_scene(red: float, gb: float):
+    stage = _create_stage()
+    mat = UsdShade.Material.Define(stage, '/World/Mat')
+    shader = UsdShade.Shader.Define(stage, '/World/Mat/Diffuse')
+    shader.CreateIdAttr('mitsuba_diffuse')
+    refl = shader.CreateInput('reflectance', Sdf.ValueTypeNames.Color3f)
+    refl.Set(Gf.Vec3f(red, gb, gb))
+    mat.CreateSurfaceOutput('mitsuba').ConnectToSource(
+        shader.ConnectableAPI(), 'surface'
+    )
+    UsdShade.MaterialBindingAPI.Apply(stage.GetPrimAtPath('/World/Quad')).Bind(
+        mat
+    )
+    engine = usd_render.RenderEngine(stage)
+    engine.configure(
+        hydra_delegate_id='HdMitsubaRendererPlugin',
+        render_settings_path='/Render/PrimarySettings',
+        width=64,
+        overrides={
+            'enableInteractive': True,
+            'mitsuba:sampler:sample_count': 4,
+            'mitsuba:interactive_samples_per_pass': 1,
+            'mitsuba:use_kernel_freezing': True,
+        },
+    )
+    return stage, engine, refl
+
+  def center_mean(img: np.ndarray) -> np.ndarray:
+    cy, cx = img.shape[0] // 2, img.shape[1] // 2
+    return img[cy - 4 : cy + 4, cx - 4 : cx + 4].mean(axis=(0, 1))
+
+  vp_stage, vp_engine, vp_refl = make_scene(0.8, 0.3)
+  vp_engine.render()
+  errors: list[BaseException] = []
+
+  def viewport_worker():
+    try:
+      for i in range(8):
+        red = 0.2 + 0.08 * i
+        vp_refl.Set(Gf.Vec3f(red, 0.3, 0.3))
+        out = vp_engine.render()['color']
+        for _ in range(2):
+          out = vp_engine.render()['color']
+        np.testing.assert_allclose(center_mean(out), [red, 0.3, 0.3], atol=0.04)
+    except BaseException as exc:  # pylint: disable=broad-except
+      errors.append(exc)
+
+  def preview_worker():
+    try:
+      for _ in range(6):
+        _, preview_engine, _ = make_scene(0.5, 0.2)
+        out = preview_engine.render()['color']
+        for _ in range(2):
+          out = preview_engine.render()['color']
+        np.testing.assert_allclose(center_mean(out), [0.5, 0.2, 0.2], atol=0.04)
+        del preview_engine
+    except BaseException as exc:  # pylint: disable=broad-except
+      errors.append(exc)
+
+  threads = [
+      threading.Thread(target=viewport_worker),
+      threading.Thread(target=preview_worker),
+  ]
+  for t in threads:
+    t.start()
+  for t in threads:
+    t.join()
+  assert vp_stage is not None
+  assert not errors, errors

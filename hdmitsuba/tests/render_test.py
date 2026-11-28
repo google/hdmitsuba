@@ -173,6 +173,13 @@ def test_alpha_channel():
   rgb_image = engine.render()['color']
   np.testing.assert_allclose(rgb_image, image[..., :3], atol=1e-6)
 
+  # Leaving dataType empty falls back to the delegate's default descriptor
+  # (RGBA, required by Hydra hosts such as Blender).
+  UsdRender.Var.Get(stage, '/Render/Vars/color').GetDataTypeAttr().Set('')
+  default_image = engine.render()['color']
+  assert default_image.shape[2] == 4
+  np.testing.assert_allclose(default_image, image, atol=1e-6)
+
 
 def test_purposes_update_dynamically():
   stage = Usd.Stage.CreateInMemory()

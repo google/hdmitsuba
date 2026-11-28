@@ -23,6 +23,7 @@
 #include <absl/strings/match.h>
 #include <pxr/base/gf/vec2f.h>
 #include <pxr/base/gf/vec3f.h>
+#include <pxr/base/gf/vec4f.h>
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/base/tf/staticTokens.h>
 #include <pxr/base/tf/token.h>
@@ -371,7 +372,7 @@ const MitsubaAovSpec* FindMitsubaAovSpec(const TfToken& name) {
       absl::flat_hash_map<TfToken, MitsubaAovSpec, TfToken::HashFunctor>>
       kAovSpecs({
           {HdAovTokens->color,
-           {"", 3, HdFormatFloat32Vec3, VtValue(GfVec3f(0.0f))}},
+           {"", 4, HdFormatFloat32Vec4, VtValue(GfVec4f(0.0f))}},
           {TfToken("raw"),
            {"", 3, HdFormatFloat32Vec3, VtValue(GfVec3f(0.0f))}},
           {HdAovTokens->depth,

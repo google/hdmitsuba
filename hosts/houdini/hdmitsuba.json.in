@@ -1,5 +1,5 @@
 {
-    "hpath": "@CMAKE_CURRENT_SOURCE_DIR@/houdini",
+    "hpath": "@CMAKE_CURRENT_SOURCE_DIR@/hosts/houdini",
     "env": [
         {
             "var": "HOUDINI_USD_DSO_PATH",
