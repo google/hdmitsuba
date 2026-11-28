@@ -23,7 +23,7 @@ from pxr import Sdf
 from pxr import Usd
 from pxr import UsdGeom
 
-from hdmitsuba import geometry_ext as geom_lib
+from hdmitsuba import hdmitsuba_ext
 from usd_mitsuba import material
 from usd_mitsuba import mesh
 from usd_mitsuba import motion
@@ -81,7 +81,7 @@ def convert_point_instancer(
   instancer_id = util.get_mitsuba_id(instancer_prim)
   transforms = [
       motion.to_mitsuba_transform(s)
-      for s in geom_lib.sample_point_instancer_transforms(
+      for s in hdmitsuba_ext.sample_point_instancer_transforms(
           instancer_prim, time, motion_interval
       )
   ]

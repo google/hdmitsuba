@@ -36,7 +36,7 @@ replace-imports-with-any = [
     "pxr.Vt",
     "pxr.Tf",
     "pxr.Trace",
-    "hdmitsuba.geometry_ext",
+    "hdmitsuba.hdmitsuba_ext",
     "MaterialX",
     "mitsuba"
 ]

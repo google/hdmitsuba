@@ -454,9 +454,9 @@ nb::object TranslateMaterialX(const UsdPrim& prim, UsdTimeCode time,
 
 }  // namespace
 
-NB_MODULE(geometry_ext, m) {
+NB_MODULE(hdmitsuba_ext, m) {
   PXR_NS::RegisterIesEmitter();
-  m.doc() = "Python bindings for hdmitsuba geometry processing utilities.";
+  m.doc() = "Python bindings for hdMitsuba utilities.";
 
   nb::class_<SubMeshOutput>(m, "SubMeshOutput")
       .def_ro("material_id", &SubMeshOutput::material_id)

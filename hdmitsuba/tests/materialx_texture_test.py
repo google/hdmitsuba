@@ -28,7 +28,7 @@ from pxr import UsdGeom
 from pxr import UsdShade
 import pytest
 
-from hdmitsuba import geometry_ext as geom_lib
+from hdmitsuba import hdmitsuba_ext
 from hdmitsuba.tests import materialx_test_helpers as mtlx
 from hdmitsuba.tests import test_helpers
 from usd_mitsuba import material as material_lib
@@ -794,7 +794,7 @@ def test_materialx_vector_displacement_bitangent(
     quad.GetPrim().GetAttribute('primvars:st').Set(
         [(1.0, 0.0), (0.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
     )
-  mesh_data = geom_lib.extract_mesh_data(
+  mesh_data = hdmitsuba_ext.extract_mesh_data(
       stage, quad.GetPath(), Usd.TimeCode.Default()
   )
   base_pts = np.array(quad.GetPointsAttr().Get())
@@ -805,7 +805,7 @@ def test_materialx_vector_displacement_bitangent(
     mat = _convert_mtlx_disp(
         'ND_displacement_vector3', displacement=disp, scale=0.25
     )
-    (sub,) = geom_lib.process_mesh(
+    (sub,) = hdmitsuba_ext.process_mesh(
         mesh_data,
         0,
         Gf.Matrix4d().SetScale(Gf.Vec3d(scale_x, 1.0, 1.0)),
@@ -939,7 +939,7 @@ def test_materialx_displacement_terminals(
   )
   mat.CreateDisplacementOutput('mitsuba').ConnectToSource(mi_out)
   assert (
-      geom_lib.translate_materialx(mat.GetPrim(), Usd.TimeCode.Default())
+      hdmitsuba_ext.translate_materialx(mat.GetPrim(), Usd.TimeCode.Default())
       is None
   )
   res = material_lib.convert_mesh_material(mat.GetPrim())
@@ -1078,10 +1078,10 @@ def test_materialx_displacement_object_space_and_primvars(
     UsdGeom.PrimvarsAPI(quad).CreatePrimvar(name, sdf_type, interp).Set(value)
   mat = _convert_mtlx_disp('ND_displacement_float', displacement=disp_expr)
   assert not mat.requires_uv
-  mesh_data = geom_lib.extract_mesh_data(
+  mesh_data = hdmitsuba_ext.extract_mesh_data(
       stage, quad.GetPath(), Usd.TimeCode.Default()
   )
-  (sub,) = geom_lib.process_mesh(
+  (sub,) = hdmitsuba_ext.process_mesh(
       mesh_data,
       0,
       transform,

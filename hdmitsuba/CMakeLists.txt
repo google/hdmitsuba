@@ -155,14 +155,14 @@ set(PLUG_INFO_LIBRARY_PATH "libhdMitsuba${CMAKE_SHARED_LIBRARY_SUFFIX}")
 configure_file(plugInfo.json.in plugInfo.json @ONLY)
 file(COPY resources/curve.txt DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/resources)
 
-# --- Geometry Nanobind Module ---
-nanobind_add_module(geometry_ext
-  mesh/geometry_ext.cc
+# --- Nanobind Module ---
+nanobind_add_module(hdmitsuba_ext
+  hdmitsuba_ext.cc
 )
-target_include_directories(geometry_ext PRIVATE
+target_include_directories(hdmitsuba_ext PRIVATE
   ${HDMITSUBA_COMMON_INCLUDES}
 )
-target_link_libraries(geometry_ext PRIVATE
+target_link_libraries(hdmitsuba_ext PRIVATE
   hdMitsuba
   usd
   usdSkel
@@ -171,9 +171,9 @@ target_link_libraries(geometry_ext PRIVATE
   ${NANOTHREAD_LIBRARY}
 )
 if(MITSUBA_HAS_AD)
-  target_link_libraries(geometry_ext PRIVATE ${DRJIT_EXTRA_LIBRARY})
+  target_link_libraries(hdmitsuba_ext PRIVATE ${DRJIT_EXTRA_LIBRARY})
 endif()
-set_target_properties(geometry_ext PROPERTIES
+set_target_properties(hdmitsuba_ext PROPERTIES
   INSTALL_RPATH "${PLATFORM_ORIGIN}/../../../plugin/usd;${PLATFORM_ORIGIN}/../../../lib"
 )
 
@@ -231,7 +231,7 @@ install(DIRECTORY resources
   DESTINATION plugin/usd
 )
 
-install(TARGETS geometry_ext
+install(TARGETS hdmitsuba_ext
   LIBRARY DESTINATION lib/python/hdmitsuba
   ARCHIVE DESTINATION lib/python/hdmitsuba
   RUNTIME DESTINATION lib/python/hdmitsuba

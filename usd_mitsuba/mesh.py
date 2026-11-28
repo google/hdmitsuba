@@ -28,7 +28,7 @@ from pxr import Usd
 from pxr import UsdGeom
 from pxr import UsdLux
 
-from hdmitsuba import geometry_ext as geom_lib
+from hdmitsuba import hdmitsuba_ext
 from usd_mitsuba import camera
 from usd_mitsuba import light
 from usd_mitsuba import material
@@ -44,7 +44,7 @@ def _to_mitsuba_mesh(
   """Creates a Mitsuba mesh from a sub-mesh object and properties.
 
   Args:
-    sub: The `geometry_ext.SubMeshOutput` to convert.
+    sub: The `hdmitsuba_ext.SubMeshOutput` to convert.
     properties: The properties of the Mitsuba mesh.
     mesh_attributes: `(primvar name, channel count)` pairs of the primvars that
       are attached as vertex attributes. Primvars missing from `sub` are
@@ -80,7 +80,7 @@ def _to_mitsuba_mesh(
       normals=normals,
       texcoords=texcoords,
   )
-  geom_lib.add_mesh_attributes(mi_mesh, sub, mesh_attributes)
+  hdmitsuba_ext.add_mesh_attributes(mi_mesh, sub, mesh_attributes)
   return mi_mesh
 
 
@@ -114,7 +114,7 @@ def convert_mesh(
   if level_primvar and (level := level_primvar.Get()) is not None:
     subdivision_level = level
 
-  mesh_data = geom_lib.extract_mesh_data(stage, path, time)
+  mesh_data = hdmitsuba_ext.extract_mesh_data(stage, path, time)
   # Faces not bound to a GeomSubset use the material of the mesh itself (an
   # empty material path).
   subprims = [
@@ -147,7 +147,7 @@ def convert_mesh(
   elif has_emitter_or_sensor:
     world_transform = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(time)
   else:
-    samples = geom_lib.sample_world_transform(
+    samples = hdmitsuba_ext.sample_world_transform(
         prim, time, motion_interval, uniform=True
     )
     if len(samples) == 1:
@@ -168,7 +168,7 @@ def convert_mesh(
   requested_attrs = {
       name for mat in materials for name, _ in mat.mesh_attributes
   }
-  sub_meshes = geom_lib.process_mesh(
+  sub_meshes = hdmitsuba_ext.process_mesh(
       mesh_data,
       subdivision_level,
       world_transform,

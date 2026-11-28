@@ -23,8 +23,8 @@ import mitsuba as mi
 import numpy as np
 import pytest
 
-# Importing `geometry_ext` loads libhdMitsuba, which registers the `ies` plugin.
-from hdmitsuba import geometry_ext  # pylint: disable=unused-import
+# Importing `hdmitsuba_ext` loads libhdMitsuba, registering the `ies` plugin.
+from hdmitsuba import hdmitsuba_ext  # pylint: disable=unused-import
 from hdmitsuba.tests import test_helpers
 
 

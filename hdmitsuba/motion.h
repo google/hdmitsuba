@@ -112,7 +112,7 @@ std::vector<MotionSamples<GfMatrix4d>> SampleInstanceTransforms(
     const GfVec2f& interval, const std::optional<std::vector<float>>& times,
     int max_samples);
 
-// --- Offline translation (usd_mitsuba, via geometry_ext) ---
+// --- Offline translation (usd_mitsuba, via hdmitsuba_ext) ---
 
 // Like the Hydra `SampleTransform` above, for `prim` at `time`. The motion
 // sample primvar is inherited from ancestors.
