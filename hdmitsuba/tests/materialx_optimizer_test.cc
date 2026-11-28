@@ -158,6 +158,25 @@ TEST(MaterialXOptimizerTest, IrBuilderGvnCanonicalizationAndConstFold) {
   EXPECT_EQ(b.Rgb(b.Chan(tex3, 0), b.Chan(tex3, 1), b.Chan(tex3, 2)), tex3);
   ValueId uv = b.Emit(Op::GeomUV, {}, 0, 2);
   EXPECT_EQ(b.Vec2(b.Chan(uv, 0), b.Chan(uv, 1)), uv);
+
+  // Constant flat normal maps fold to the normalized base normal; inverted
+  // normals (`z < 0.5`) stay unfolded.
+  ValueId n_w = b.Emit(Op::GeomNormalWorld);
+  EXPECT_EQ(b.Emit(Op::NormalMap, {b.ConstRgb(0.5, 0.5, 1.0), b.One()},
+                   kNormalMapDefaultFrame),
+            n_w);
+  EXPECT_EQ(b.Emit(Op::NormalMap, {b.Zero(), b.One()}, kNormalMapDefaultFrame),
+            n_w);
+  EXPECT_NE(b.Emit(Op::NormalMap, {b.ConstRgb(0.5, 0.5, 0.0), b.One()},
+                   kNormalMapDefaultFrame),
+            n_w);
+  ValueId custom_n = b.Emit(Op::Normalize, {tex3}, 3);
+  for (ValueId base_n : {custom_n, tex3}) {
+    EXPECT_EQ(b.Emit(Op::NormalMap, {b.ConstRgb(0.5, 0.5, 1.0), b.One(), base_n,
+                                     b.Emit(Op::GeomTangentWorld),
+                                     b.Emit(Op::GeomBitangentWorld)}),
+              custom_n);
+  }
   ValueId luma = b.ConstRgb(0.2722287, 0.6740818, 0.0536895);
   EXPECT_EQ(b.Emit(Op::Dot, {p0, luma}, 3), p0);
   EXPECT_EQ(b.Emit(Op::Dot, {luma, p0}, 3), p0);
@@ -285,7 +304,7 @@ TEST(MaterialXOptimizerTest,
   // Zero-scale NormalMap folds to GeomNormalWorld in `IrBuilder::Emit`, which
   // `SimplifyClosures` clears to `kInvalidValue`.
   ValueId trivial_n =
-      b.Emit(Op::NormalMap, {b.ConstRgb(0.5, 0.5, 1.0), b.Zero()},
+      b.Emit(Op::NormalMap, {b.ConstRgb(0.6, 0.5, 1.0), b.Zero()},
              kNormalMapDefaultFrame);
   p.closures = {Diffuse(b, top_col, b.One(), trivial_n), Diffuse(b, base_col),
                 ClosureNode::MakeLayer(0, 1)};

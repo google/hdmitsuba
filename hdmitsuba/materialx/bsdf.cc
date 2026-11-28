@@ -285,7 +285,10 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
                 mf.trans, mf.trans_w,
                 m.thin_walled
                     ? -si.to_world(si.wi)
-                    : si.to_world(s.frames[leaf.frame].to_world(mf.wt_local)));
+                    : si.to_world(
+                          IsIdentityFrame(unique_frames_[leaf.frame])
+                              ? mf.wt_local
+                              : s.frames[leaf.frame].to_world(mf.wt_local)));
           }
           update_rough(mf.spec_w, mf.roughness);
         } else if (leaf.hair_idx >= 0) {
@@ -308,17 +311,19 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
           dr::minimum(specular_reflectance, 1.0f) & s.surf_active;
       specular_transmittance = dr::minimum(
           specular_transmittance + (surf_transmittance & s.surf_active), 1.0f);
-      Frame3f f = s.frames[0];
-      if (unique_frames_.size() > 1) {
-        Float best_w(0.0f);
-        for (size_t k = 0; k < leaves_.size(); ++k) {
-          Float sw = SelectionWeight(s.leaf_weight[k]);
-          f = dr::select(sw > best_w, s.frames[leaves_[k].frame], f);
-          best_w = dr::maximum(best_w, sw);
+      if (!s.frames.empty()) {
+        Frame3f f = s.frames[0];
+        if (unique_frames_.size() > 1) {
+          Float best_w(0.0f);
+          for (size_t k = 0; k < leaves_.size(); ++k) {
+            Float sw = SelectionWeight(s.leaf_weight[k]);
+            f = dr::select(sw > best_w, s.frames[leaves_[k].frame], f);
+            best_w = dr::maximum(best_w, sw);
+          }
         }
+        sh_frame = Frame3f(si.sh_frame.to_world(f.s), si.sh_frame.to_world(f.t),
+                           si.sh_frame.to_world(f.n));
       }
-      sh_frame = Frame3f(si.sh_frame.to_world(f.s), si.sh_frame.to_world(f.t),
-                         si.sh_frame.to_world(f.n));
     }
     return {diffuse_albedo, specular_reflectance, specular_transmittance,
             sh_frame,       spec_roughness,       wt};
@@ -403,6 +408,10 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
     return eval_.ReadVal(id, s.eval);
   }
   static Vector3f Xyz(const Val& v) { return dr::head<3>(v); }
+  static bool IsIdentityFrame(const FrameKey& f) {
+    return f.normal == kInvalidValue && !f.need_tangent;
+  }
+
   static uint16_t ScatterMode(const ClosureNode& c) {
     return c.microfacet.mode & kScatterModeMask;
   }
@@ -654,15 +663,31 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
 
     eval_.EvalSurface(si, active, s.eval);
 
-    s.n_geom =
-        detail::SafeNormalize(si.to_local(si.n), Vector3f(0.0f, 0.0f, 1.0f),
-                              detail::kMinLen2<ScalarFloat>);
+    // Restrict geometric-normal clamping and side checks to perturbed normals
+    // so unperturbed BSDFs match built-in Mitsuba BSDFs and avoid reading
+    // `si.n` / `si.sh_frame` in GPU vcalls.
+    if (has_flag(m_flags, BSDFFlags::NormalMapped)) {
+      s.n_geom =
+          detail::SafeNormalize(si.to_local(si.n), Vector3f(0.0f, 0.0f, 1.0f),
+                                detail::kMinLen2<ScalarFloat>);
+    }
     s.wavelengths = si.wavelengths;
 
-    s.frames.resize(unique_frames_.size());
     s.wi_local.resize(unique_frames_.size());
+    if (has_flag(m_flags, BSDFFlags::NeedsTangents)) {
+      s.frames.resize(unique_frames_.size());
+    }
     for (size_t f = 0; f < unique_frames_.size(); ++f) {
       const FrameKey& key = unique_frames_[f];
+      if (IsIdentityFrame(key)) {
+        if (!s.frames.empty()) {
+          s.frames[f] =
+              Frame3f(Vector3f(1.0f, 0.0f, 0.0f), Vector3f(0.0f, 1.0f, 0.0f),
+                      Vector3f(0.0f, 0.0f, 1.0f));
+        }
+        s.wi_local[f] = si.wi;
+        continue;
+      }
       Vector3f nl(0.0f, 0.0f, 1.0f);
       if (key.normal != kInvalidValue) {
         Vector3f nw = Xyz(ReadVal(key.normal, s));
@@ -670,10 +695,10 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
           nw = detail::SafeNormalize(nw, Vector3f(si.sh_frame.n),
                                      detail::kMinLen2<ScalarFloat>);
         }
-        nl = si.to_local(nw);
+        nl = detail::ClampShadingNormal(si, s.n_geom, si.to_local(nw));
       }
       if (!key.need_tangent) {
-        s.frames[f] = Frame3f(detail::ClampShadingNormal(si, s.n_geom, nl));
+        s.frames[f] = Frame3f(nl);
       } else {
         Vector3f t_world;
         if (key.tangent != kInvalidValue) {
@@ -686,7 +711,9 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
           t_world = key.is_curve ? detail::GeomCurveTangentWorld(si)
                                  : detail::GeomTangentWorld(si);
         }
-        s.frames[f] = detail::BuildShadingFrame(si, s.n_geom, nl, t_world);
+        Vector3f s_loc = detail::OrthogonalizeTangent(
+            nl, si.to_local(t_world), coordinate_system(nl).first);
+        s.frames[f] = Frame3f(s_loc, dr::cross(nl, s_loc), nl);
       }
       s.wi_local[f] = s.frames[f].to_local(si.wi);
     }
@@ -904,9 +931,14 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
                     wi_l, sample2,
                     /*same_side=*/c.op != ClosureOp::Translucent);
     }
-    Float cos_o = Frame3f::cos_theta(ls.wo);
-    ls.wo = s.frames[leaf.frame].to_world(ls.wo);
-    ls.valid = ls.valid && (dr::dot(s.n_geom, ls.wo) * cos_o > 0.0f);
+    const FrameKey& fkey = unique_frames_[leaf.frame];
+    if (!IsIdentityFrame(fkey)) {
+      Float cos_o = Frame3f::cos_theta(ls.wo);
+      ls.wo = s.frames[leaf.frame].to_world(ls.wo);
+      if (fkey.normal != kInvalidValue) {
+        ls.valid = ls.valid && (dr::dot(s.n_geom, ls.wo) * cos_o > 0.0f);
+      }
+    }
     return ls;
   }
 
@@ -916,10 +948,15 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
                                                        const State& s) const {
     const Leaf& leaf = leaves_[k];
     const ClosureNode& c = closures_[leaf.node];
+    const FrameKey& fkey = unique_frames_[leaf.frame];
     const Vector3f& wi_l = s.wi_local[leaf.frame];
-    Vector3f wo_l = s.frames[leaf.frame].to_local(wo);
-    Mask same_side = dr::dot(s.n_geom, wo) * Frame3f::cos_theta(wo_l) > 0.0f;
-    if (dr::none_or<false>(same_side)) return {0.0f, 0.0f};
+    Vector3f wo_l =
+        IsIdentityFrame(fkey) ? wo : s.frames[leaf.frame].to_local(wo);
+    Mask same_side(true);
+    if (fkey.normal != kInvalidValue) {
+      same_side = dr::dot(s.n_geom, wo) * Frame3f::cos_theta(wo_l) > 0.0f;
+      if (dr::none_or<false>(same_side)) return {0.0f, 0.0f};
+    }
     UnpolarizedSpectrum f(0.0f);
     Float pdf(0.0f);
     if (leaf.mf_idx >= 0) {
@@ -946,7 +983,10 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
           wi_l, wo_l, s.spectra[leaf.spec[0]],
           ReadClipped01(c.diffuse.roughness, s), c.diffuse.mode != 0);
     }
-    return {dr::select(same_side, f, 0.0f), dr::select(same_side, pdf, 0.0f)};
+    if (fkey.normal != kInvalidValue) {
+      return {dr::select(same_side, f, 0.0f), dr::select(same_side, pdf, 0.0f)};
+    }
+    return {f, pdf};
   }
 
   std::pair<UnpolarizedSpectrum, Float> EvalAndPdfLeaves(

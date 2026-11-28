@@ -309,30 +309,50 @@ def test_image_and_value_colorspaces(tmp_path: pathlib.Path) -> None:
   gray_path = _write_bitmap(
       tmp_path / 'gray.png', [[[128, 128, 128]]], dtype=np.uint8
   )
+  gray_y_path = _write_bitmap(
+      tmp_path / 'gray_y.png', [[[128]]], dtype=np.uint8
+  )
   aces = np.array([0.5, 0.25, 0.1])
   aces_path = _write_bitmap(tmp_path / 'aces.exr', aces[None, None])
   gray = 128.0 / 255.0
+  gray_srgb = ((gray + 0.055) / 1.055) ** 2.4
+  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0))
   img_node = mtlx.define_shader(stage, 'Img', 'ND_image_color3')
   file_in = img_node.CreateInput('file', Sdf.ValueTypeNames.Asset)
-  for path, color_space, expected in [
-      (gray_path, None, (gray,) * 3),
-      (gray_path, 'raw', (gray,) * 3),
-      (gray_path, 'srgb_texture', (((gray + 0.055) / 1.055) ** 2.4,) * 3),
-      (gray_path, 'srgb_tx', (((gray + 0.055) / 1.055) ** 2.4,) * 3),
-      (gray_path, 'g22_rec709', (gray**2.2,) * 3),
-      (aces_path, 'acescg', (0.68875, 0.21902, 0.07105)),
-      (aces_path, 'srgb_texture', ((aces + 0.055) / 1.055) ** 2.4),
+  for path, color_space, expected, exp_dtype, exp_ch in [
+      (gray_path, None, (gray,) * 3, dr.VarType.UInt8, 3),
+      (gray_path, 'raw', (gray,) * 3, dr.VarType.UInt8, 3),
+      (gray_path, 'srgb_texture', (gray_srgb,) * 3, dr.VarType.UInt8, 3),
+      (gray_path, 'srgb_tx', (gray_srgb,) * 3, dr.VarType.UInt8, 3),
+      (gray_y_path, 'srgb_texture', (gray_srgb,) * 3, dr.VarType.UInt8, 1),
+      (gray_path, 'g22_rec709', (gray**2.2,) * 3, dr.VarType.Float32, 3),
+      (
+          aces_path,
+          'acescg',
+          (0.68875, 0.21902, 0.07105),
+          dr.VarType.Float32,
+          3,
+      ),
+      (
+          aces_path,
+          'srgb_texture',
+          ((aces + 0.055) / 1.055) ** 2.4,
+          dr.VarType.Float32,
+          3,
+      ),
   ]:
     file_in.Set(path)
     if color_space:
       file_in.GetAttr().SetColorSpace(color_space)
     else:
       file_in.GetAttr().ClearColorSpace()
-    np.testing.assert_allclose(
-        mtlx.eval_emission_expr(img_node, stage=stage),
-        expected,
-        atol=1e-3,
+    _, em = mtlx.compile_mtlx_material(
+        'ND_surface_unlit', emission_color=img_node, stage=stage
     )
+    assert em is not None
+    data = mi.traverse(em)['radiance.in0.data']
+    assert (dr.type_v(data), data.shape[2]) == (exp_dtype, exp_ch)
+    np.testing.assert_allclose(em.eval(si), mi.Color3f(expected), atol=1e-3)
 
   # Value `<input>` color space conversion to linear Rec.709.
   c_node = mtlx.define_shader(
@@ -344,6 +364,39 @@ def test_image_and_value_colorspaces(tmp_path: pathlib.Path) -> None:
       (1.10155, 0.01291, 0.09055),
       atol=1e-4,
   )
+
+
+def test_srgb_bitmap_spectral_storage(tmp_path: pathlib.Path) -> None:
+  """Verifies spectral sRGB textures keep Y8 native UInt8 and expand RGB8 to Float32.
+
+  Args:
+    tmp_path: Temporary directory fixture.
+  """
+  mtlx.set_variant_or_skip('cuda_ad_spectral', 'llvm_ad_spectral')
+  stage = Usd.Stage.CreateInMemory()
+  img = mtlx.define_shader(stage, 'Img', 'ND_image_color3')
+  file_in = img.CreateInput('file', Sdf.ValueTypeNames.Asset)
+  file_in.GetAttr().SetColorSpace('srgb_texture')
+  expected = ((128.0 / 255.0 + 0.055) / 1.055) ** 2.4
+  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0))
+  for fname, px, exp_dtype, exp_ch in [
+      ('gray.png', [[[128, 128, 128]]], dr.VarType.Float32, 3),
+      ('gray_y.png', [[[128]]], dr.VarType.UInt8, 1),
+  ]:
+    file_in.Set(_write_bitmap(tmp_path / fname, px, dtype=np.uint8))
+    bsdf, _ = mtlx.compile_mtlx_material(
+        'ND_surface',
+        bsdf=('ND_oren_nayar_diffuse_bsdf', {'color': img}),
+        stage=stage,
+    )
+    assert bsdf is not None
+    data = mi.traverse(bsdf)['in0.data']
+    assert (dr.type_v(data), data.shape[2]) == (exp_dtype, exp_ch)
+    np.testing.assert_allclose(
+        bsdf.eval(mi.BSDFContext(), si, mi.Vector3f(0.0, 0.0, 1.0)) * dr.pi,
+        expected,
+        atol=1e-3,
+    )
 
 
 @pytest.mark.parametrize(
@@ -1466,7 +1519,11 @@ def test_default_frame_normalmap() -> None:
   np.testing.assert_allclose(nm_def, nm_exp, atol=1e-5)
   np.testing.assert_allclose(
       mtlx.eval_emission_expr(
-          ('ND_normalmap_float', {'in_': Gf.Vec3f(0.0, 0.0, 0.0)}), si=si
+          (
+              'ND_normalmap_float',
+              {'in_': ('ND_position_vector3', {'space': 'world'})},
+          ),
+          si=si,
       ),
       np.broadcast_to(np.asarray(n0).T, (3, 3)),
       atol=1e-5,
