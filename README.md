@@ -3,7 +3,7 @@
 [![Linux CI](https://github.com/google/hdmitsuba/actions/workflows/ci-linux.yml/badge.svg)](https://github.com/google/hdmitsuba/actions/workflows/ci-linux.yml)
 [![macOS CI](https://github.com/google/hdmitsuba/actions/workflows/ci-macos.yml/badge.svg)](https://github.com/google/hdmitsuba/actions/workflows/ci-macos.yml)
 
-`hdMitsuba` is a USD Hydra render delegate that enables [OpenUSD](https://github.com/PixarAnimationStudios/OpenUSD) to render scenes using [Mitsuba 3](https://github.com/mitsuba-renderer/mitsuba3). It allows integrating Mitsuba rendering into USD-compatible applications (e.g., usdview, Houdini, ...), or using it programmatically via Hydra.
+`hdMitsuba` is a USD Hydra render delegate that enables [OpenUSD](https://github.com/PixarAnimationStudios/OpenUSD) to render scenes using [Mitsuba 3](https://github.com/mitsuba-renderer/mitsuba3). It allows integrating Mitsuba rendering into USD-compatible applications (e.g., usdview, Houdini, Blender, ...), or using it programmatically via Hydra.
 
 <p align="center">
   <img src="docs/usdview_example.gif" alt="Mitsuba in usdview" width="640" />
@@ -28,6 +28,7 @@ This repository provies the following components:
 *   **`hdmitsuba`**: C++ implementation of the Hydra render delegate and its unit tests.
 *   **`usd_mitsuba`**: A Python package for offline USD-to-Mitsuba scene translation. This code provides a reference implementation converting a USD scene to a Mitsuba scene dictionary. This is much slower than the Hydra delegate, but offers a very hackable and easy-to-understand code path. Morever, we use this code as a reference to test the hydra delegate.
 *   **`render_engine`**: A simple USD render engine with Python bindings. This allows rendering using Hydra delegates and directly obtaining the result as NumPy arrays.
+*   **`hosts`**: Host application integrations (Houdini package/parameter definitions and Blender Hydra startup script).
 *   **`nanobind/usd.h`**: A generic Nanobind caster for USD types. This allows writing Nanobind-wrapped functions that interact with USD's Python bindings.
 
 

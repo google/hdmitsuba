@@ -144,12 +144,6 @@ target_compile_definitions(hdMitsuba PRIVATE
 )
 target_link_libraries(hdMitsuba PRIVATE MaterialXCore MaterialXFormat)
 
-# Enable CUDA if needed
-option(HDMITSUBA_ENABLE_CUDA "Enable CUDA support for Mitsuba" OFF)
-if(HDMITSUBA_ENABLE_CUDA)
-  target_compile_definitions(hdMitsuba PRIVATE MI_ENABLE_CUDA)
-endif()
-
 # Copy plugInfo.json and resources to the build directory for runtime loading
 set(PLUG_INFO_LIBRARY_PATH "libhdMitsuba${CMAKE_SHARED_LIBRARY_SUFFIX}")
 configure_file(plugInfo.json.in plugInfo.json @ONLY)
@@ -212,7 +206,7 @@ if(HDMITSUBA_BUILD_TESTS)
 
   add_hdmitsuba_test(camera_test tests/camera_test.cc)
   add_hdmitsuba_test(mesh_test tests/mesh_test.cc)
-  add_hdmitsuba_test(geometry_processor_test mesh/tests/geometry_processor_test.cc)
+  add_hdmitsuba_test(geometry_processor_test tests/geometry_processor_test.cc)
   add_hdmitsuba_test(materialx_optimizer_test tests/materialx_optimizer_test.cc)
 endif()
 

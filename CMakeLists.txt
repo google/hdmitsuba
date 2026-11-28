@@ -240,7 +240,15 @@ if(NOT EXISTS "${MITSUBA_DIR}/ext/nanobind/CMakeLists.txt")
 endif()
 add_subdirectory(${MITSUBA_DIR}/ext/nanobind ${CMAKE_CURRENT_BINARY_DIR}/nanobind)
 if(Houdini_FOUND OR Blender_FOUND)
-  hdmitsuba_setup_houdini_nanobind()
+  # Build nanobind_backend for the host's bundled Python so split-mode Mitsuba
+  # Python bindings can be imported without modifying its site-packages.
+  set(_nb_init "${MITSUBA_DIR}/ext/nanobind/nanobind-backend/src/nanobind_backend/__init__.py")
+  if(COMMAND nanobind_add_backend AND EXISTS "${_nb_init}")
+    nanobind_add_backend(_nb_backend_v1 NB_SUPPRESS_WARNINGS)
+    set_target_properties(_nb_backend_v1 PROPERTIES
+      LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/nanobind_backend")
+    file(COPY "${_nb_init}" DESTINATION "${CMAKE_BINARY_DIR}/nanobind_backend")
+  endif()
 endif()
 
 # Optional: GoogleTest (for C++ unit tests)

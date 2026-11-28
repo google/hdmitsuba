@@ -2,6 +2,7 @@
 norecursedirs = [
     "third_party",
     "build",
+    "build-*",
     "inst",
     "*.egg-info",
     ".git",

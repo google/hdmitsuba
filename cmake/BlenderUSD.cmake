@@ -19,6 +19,8 @@
 # OpenUSD / OpenSubdiv / TBB / OIDN include directory. MaterialX is linked from
 # a standalone MaterialX >= 1.39 installation via find_package(MaterialX).
 
+include(${CMAKE_CURRENT_LIST_DIR}/HostUSD.cmake)
+
 set(BLENDER_DIR "" CACHE PATH "Path to Blender installation (e.g. /Applications/Blender.app)")
 set(BLENDER_HEADERS_DIR "" CACHE PATH "Include directory with matching OpenUSD/OpenSubdiv/TBB/OIDN headers")
 
@@ -78,8 +80,6 @@ macro(hdmitsuba_setup_blender)
 
   find_library(_blender_usd_ms NAMES usd_ms PATHS "${BLENDER_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
   find_library(_blender_tbb NAMES tbb PATHS "${BLENDER_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
-  find_library(_blender_osd NAMES osdCPU PATHS "${BLENDER_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
-  find_library(_blender_oidn NAMES OpenImageDenoise PATHS "${BLENDER_LIB_DIR}" NO_DEFAULT_PATH)
 
   # Detect Blender's custom PXR internal namespace (e.g. pxrBlender_v26_08__pxrReserved__).
   if(APPLE)
@@ -100,12 +100,7 @@ macro(hdmitsuba_setup_blender)
 
   # Generate overlay pxr/pxr.h overriding only PXR_INTERNAL_NS.
   set(_blender_overlay_inc "${CMAKE_BINARY_DIR}/blender-include")
-  file(READ "${BLENDER_HEADERS_DIR}/pxr/pxr.h" _pxr_h)
-  foreach(_v PXR_MAJOR_VERSION PXR_MINOR_VERSION PXR_PATCH_VERSION PXR_VERSION)
-    if(_pxr_h MATCHES "#define[ \t]+${_v}[ \t]+([0-9]+)")
-      set(${_v} "${CMAKE_MATCH_1}")
-    endif()
-  endforeach()
+  hdmitsuba_parse_pxr_version("${BLENDER_HEADERS_DIR}/pxr/pxr.h")
   string(REGEX REPLACE
     "#define[ \t]+PXR_INTERNAL_NS[ \t]+[^\n]+"
     "#define PXR_INTERNAL_NS ${_blender_pxr_ns}"
@@ -153,24 +148,12 @@ macro(hdmitsuba_setup_blender)
       INTERFACE_LINK_OPTIONS "LINKER:SHELL:-undefined dynamic_lookup")
   endif()
 
-  foreach(_lib ar arch cameraUtil gf hd hdsi hdx hio pxOsd sdf sdr tf trace
-               usd usdGeom usdImaging usdLux usdRender usdShade usdSkel usdVol vt)
+  foreach(_lib ${HDMITSUBA_USD_LIBS})
     add_library(${_lib} INTERFACE)
     target_link_libraries(${_lib} INTERFACE blender_usd_ms)
   endforeach()
 
-  add_library(OpenSubdiv::osdCPU SHARED IMPORTED)
-  set_target_properties(OpenSubdiv::osdCPU PROPERTIES
-    IMPORTED_LOCATION "${_blender_osd}"
-    INTERFACE_INCLUDE_DIRECTORIES "${BLENDER_HEADERS_DIR}")
-
-  if(_blender_oidn AND EXISTS "${BLENDER_HEADERS_DIR}/OpenImageDenoise/oidn.hpp")
-    add_library(OpenImageDenoise SHARED IMPORTED)
-    set_target_properties(OpenImageDenoise PROPERTIES
-      IMPORTED_LOCATION "${_blender_oidn}"
-      INTERFACE_INCLUDE_DIRECTORIES "${BLENDER_HEADERS_DIR}")
-    set(OpenImageDenoise_FOUND TRUE)
-  endif()
+  hdmitsuba_setup_host_deps("${BLENDER_LIB_DIR}" "${BLENDER_HEADERS_DIR}")
 
   configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/hosts/blender/hydra_mitsuba.py.in
