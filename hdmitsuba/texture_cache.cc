@@ -204,13 +204,16 @@ mitsuba::ref<mitsuba::Object> CreateUniformTexture(float value,
   return CreateExpandedObject(props, variant, mitsuba::ObjectType::Texture);
 }
 
-mitsuba::ref<mitsuba::Object> CreateBitmapTexture(const TextureKey& key,
-                                                  const mitsuba::Bitmap& bitmap,
-                                                  std::string_view variant) {
+CachedTexture CreateBitmapTexture(const TextureKey& key,
+                                  const mitsuba::Bitmap& bitmap,
+                                  std::string_view variant, bool is_spectral) {
   if (key.channel == 3 && !bitmap.has_alpha() && !IsSingleAlphaBitmap(bitmap)) {
-    return CreateUniformTexture(key.scale[0] + key.bias[0], variant);
+    return CachedTexture{
+        CreateUniformTexture(key.scale[0] + key.bias[0], variant),
+        /*channel_count=*/1, /*has_alpha=*/false};
   }
   mitsuba::ref<mitsuba::Bitmap> view;
+  bool raw = key.raw;
   if (key.channel >= 0 && bitmap.channel_count() > 1) {
     // Alpha is the last channel. Color channels missing from the image
     // (e.g. `g` of a grayscale+alpha image) read the first channel.
@@ -253,23 +256,36 @@ mitsuba::ref<mitsuba::Object> CreateBitmapTexture(const TextureKey& key,
     view->set_srgb_gamma(bitmap.srgb_gamma());
     view->set_premultiplied_alpha(bitmap.premultiplied_alpha());
     if (key.channel < 0 && !key.color_space.empty()) {
-      // Convert raw encoded pixel values to linear Rec.709 Float32 RGB before
-      // Mitsuba builds its bitmap texture so bilinear filtering happens in
-      // linear space and evaluation pays zero per-sample color-space cost.
-      view->set_srgb_gamma(false);
-      view = view->convert(mitsuba::Bitmap::PixelFormat::RGB,
-                           struct_jit::Type::Float32,
-                           /*srgb_gamma=*/false);
-      GfColorSpace(TfToken(key.color_space))
-          .ConvertRGBSpan(GfColorSpace(GfColorSpaceNames->LinearRec709),
-                          TfSpan<float>(static_cast<float*>(view->data()),
-                                        view->pixel_count() * 3));
+      using PF = mitsuba::Bitmap::PixelFormat;
+      // Keep 8-bit `srgb_rec709_scene` images as native sRGB `BitmapTexture`
+      // (hardware sRGB decode, 4x less VRAM). Skip 3-channel RGB/RGBA on
+      // spectral variants so `raw = false` does not allocate an unused
+      // Float32 spectral-upsampling table for MaterialX's `eval_3()`.
+      if (key.color_space == GfColorSpaceNames->SRGBRec709.GetString() &&
+          bitmap.component_format() == struct_jit::Type::UInt8 &&
+          (pixel_format == PF::Y || pixel_format == PF::YA ||
+           (!is_spectral &&
+            (pixel_format == PF::RGB || pixel_format == PF::RGBA)))) {
+        view->set_srgb_gamma(true);
+        raw = false;
+      } else {
+        // Convert raw encoded pixel values to linear Rec.709 Float32 RGB before
+        // Mitsuba builds its bitmap texture so bilinear filtering happens in
+        // linear space and evaluation pays zero per-sample color-space cost.
+        view->set_srgb_gamma(false);
+        view = view->convert(PF::RGB, struct_jit::Type::Float32,
+                             /*srgb_gamma=*/false);
+        GfColorSpace(TfToken(key.color_space))
+            .ConvertRGBSpan(GfColorSpace(GfColorSpaceNames->LinearRec709),
+                            TfSpan<float>(static_cast<float*>(view->data()),
+                                          view->pixel_count() * 3));
+      }
     }
   }
 
   mitsuba::Properties props("bitmap");
   props.set("bitmap", mitsuba::ref<mitsuba::Object>(view.get()));
-  props.set("raw", key.raw);
+  props.set("raw", raw);
   props.set("wrap_mode", key.wrap_mode);
   props.set("filter_type", key.filter_type);
   props.set("max_anisotropy", key.max_anisotropy);
@@ -278,9 +294,13 @@ mitsuba::ref<mitsuba::Object> CreateBitmapTexture(const TextureKey& key,
   if (key.to_uv != TextureKey::kIdentityUv) {
     props.set("to_uv", UvMatrixToTransform(key.to_uv));
   }
-  return ApplyScaleBias(
-      key, CreateExpandedObject(props, variant, mitsuba::ObjectType::Texture),
-      variant);
+  return CachedTexture{
+      ApplyScaleBias(
+          key,
+          CreateExpandedObject(props, variant, mitsuba::ObjectType::Texture),
+          variant),
+      key.channel >= 0 ? 1 : view->channel_count() - view->has_alpha(),
+      bitmap.has_alpha() || IsSingleAlphaBitmap(bitmap)};
 }
 
 struct_jit::Type HioComponentFormat(HioType type) {
@@ -646,14 +666,9 @@ TextureCache<Float, Spectrum>::LoadBitmap(const std::string& filename) {
 MI_VARIANT CachedTexture TextureCache<Float, Spectrum>::LoadTexture(
     const TextureKey& key, const mitsuba::Bitmap& bitmap) {
   try {
-    return CachedTexture{
-        CreateBitmapTexture(key, bitmap,
-                            mitsuba::Texture<Float, Spectrum>::Variant),
-        key.channel >= 0 ? 1
-        : !key.color_space.empty()
-            ? 3
-            : bitmap.channel_count() - bitmap.has_alpha(),
-        bitmap.has_alpha() || IsSingleAlphaBitmap(bitmap)};
+    return CreateBitmapTexture(key, bitmap,
+                               mitsuba::Texture<Float, Spectrum>::Variant,
+                               mitsuba::is_spectral_v<Spectrum>);
   } catch (const std::exception& e) {
     TF_WARN("Failed to load texture '%s': %s.", key.filename.c_str(), e.what());
     return CachedTexture{};

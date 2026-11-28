@@ -529,6 +529,16 @@ ValueId LowerIfCondition(LowerCtx& ctx, const ScopedNode& node,
                          std::string_view cat) {
   ValueId v1 = LowerInputExpr(ctx, node, "value1");
   ValueId v2 = LowerInputExpr(ctx, node, "value2");
+  // Fold leaf `Const`/`Opaque` comparisons (matching `RecordAuthoredTuple`'s
+  // 0/1 baking so shader feature switches prune dead closures/flags; authored
+  // thresholds feeding `if*` cannot cross branches via `mi.traverse()`).
+  if (auto d1 = ctx.b->StaticScalar(v1), d2 = ctx.b->StaticScalar(v2);
+      d1 && d2) {
+    bool c = cat == "ifgreater"     ? *d1 > *d2
+             : cat == "ifgreatereq" ? *d1 >= *d2
+                                    : *d1 == *d2;
+    return c ? ctx.b->One() : ctx.b->Zero();
+  }
   if (cat == "ifgreater") return ctx.b->Emit(mtlx::Op::Lt, {v2, v1});
   if (cat == "ifgreatereq") return ctx.b->Emit(mtlx::Op::Le, {v2, v1});
   return ctx.b->Emit(mtlx::Op::Eq, {v1, v2});

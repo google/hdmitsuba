@@ -370,18 +370,6 @@ Vector<Float, 3> ClampShadingNormal(
       dr::select(n_dot_g > 0.0f, 2.0f * n_dot_g * n_geom - nl, n_geom), nl);
 }
 
-template <typename Float, typename Spectrum>
-Frame<Float> BuildShadingFrame(const SurfaceInteraction<Float, Spectrum>& si,
-                               const Vector<Float, 3>& n_geom,
-                               const Vector<Float, 3>& nl,
-                               const Vector<Float, 3>& t_world) {
-  using Vector3f = Vector<Float, 3>;
-  Vector3f n_loc = ClampShadingNormal(si, n_geom, nl);
-  Vector3f s_loc = OrthogonalizeTangent(n_loc, si.to_local(t_world),
-                                        coordinate_system(n_loc).first);
-  return Frame<Float>(s_loc, dr::cross(n_loc, s_loc), n_loc);
-}
-
 enum class MicrofacetKind : uint8_t {
   Dielectric,
   Conductor,

@@ -116,6 +116,13 @@ class IrBuilder {
   bool IsConstScalar(ValueId id, double* out = nullptr) const {
     return ConstScalar(nodes_, consts_, id, out);
   }
+  // Returns the scalar value when `id` is a leaf `Const` or `Opaque` node.
+  std::optional<double> StaticScalar(ValueId id) const {
+    const Node& n = nodes_[id];
+    if (n.op == Op::Const) return consts_[n.imm];
+    if (n.op == Op::Opaque) return opaques_[n.imm];
+    return std::nullopt;
+  }
   bool IsVarying(ValueId id) const { return varying_[id] != 0; }
   bool IsClipped01(ValueId id) const {
     return (nodes_[id].flags & kNodeClipped01) != 0;
@@ -325,16 +332,18 @@ class IrBuilder {
       case Op::Normalize: {
         const Node& an = nodes_[args[0]];
         if ((an.op == Op::Normalize && an.imm == imm) ||
-            (imm == 3 && an.op >= Op::GeomNormalWorld &&
-             an.op <= Op::GeomIncidentDir)) {
+            (imm == 3 && IsUnitNormal(args[0]))) {
           return args[0];
         }
         break;
       }
-      case Op::NormalMap:
-        if (IsZero(args[1])) {
-          return imm == kNormalMapDefaultFrame ? Emit(Op::GeomNormalWorld)
-                                               : args[2];
+      case Op::NormalMap: {
+        auto c = ConstValue(args[0]);
+        if (IsZero(args[1]) || IsZero(args[0]) ||
+            (c && c->x() == 0.5 && c->y() == 0.5 && c->z() >= 0.5)) {
+          return (imm == kNormalMapDefaultFrame || IsZero(args[2]))
+                     ? Emit(Op::GeomNormalWorld)
+                     : Emit(Op::Normalize, {args[2]}, 3);
         }
         if (imm == 0 && nodes_[args[2]].op == Op::GeomNormalWorld &&
             nodes_[args[3]].op == Op::GeomTangentWorld &&
@@ -343,6 +352,7 @@ class IrBuilder {
                       kNormalMapDefaultFrame);
         }
         break;
+      }
       case Op::HeightToNormal:
         if (IsZero(args[0])) return ConstRgb(0.5, 0.5, 1.0);
         break;

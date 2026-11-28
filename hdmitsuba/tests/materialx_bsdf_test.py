@@ -869,12 +869,12 @@ def test_eval_features() -> None:
   assert dr.allclose(feat.wt, -si.to_world(si.wi), atol=1e-5)
   assert dr.allclose(feat.sh_frame.n, n_tilt, atol=1e-5)
 
-  # Multi-normal mix selects the dominant leaf's shading frame per lane.
-  n_bg = (0.5, 0.0, math.sqrt(0.75))
+  # Multi-normal mix (perturbed fg + unperturbed identity bg) selects the
+  # dominant leaf's shading frame per lane.
   bsdf_mix_n = _compile_bsdf(
       'ND_mix_bsdf',
       fg=('ND_oren_nayar_diffuse_bsdf', {'normal': n_tilt}),
-      bg=('ND_oren_nayar_diffuse_bsdf', {'normal': n_bg}),
+      bg=('ND_oren_nayar_diffuse_bsdf', {}),
       mix=(
           'ND_extract_vector2',
           {'in_': ('ND_texcoord_vector2', {}), 'index': 0},
@@ -885,9 +885,7 @@ def test_eval_features() -> None:
   feat_n = bsdf_mix_n.eval_features(si_uv)
   assert dr.allclose(
       feat_n.sh_frame.n,
-      mi.Vector3f(
-          [n_bg[0], n_tilt[0]], [n_bg[1], n_tilt[1]], [n_bg[2], n_tilt[2]]
-      ),
+      mi.Vector3f([0.0, n_tilt[0]], [0.0, n_tilt[1]], [1.0, n_tilt[2]]),
       atol=1e-5,
   )
 
@@ -1920,6 +1918,50 @@ def test_anisotropic_flag_and_isotropic_frame() -> None:
   )
   feat = bsdf_iso.eval_features(si_grazing)
   assert dr.all(dr.dot(feat.sh_frame.n, si_grazing.wi) > 0.0)
+
+
+def test_usd_preview_surface_flag_pruning() -> None:
+  """Verifies UsdPreviewSurface prunes unused NormalMapped, Null, and Transmission flags."""
+  plastic = mtlx.compile_mtlx_material(
+      'ND_UsdPreviewSurface_surfaceshader',
+      diffuseColor=(0.2, 0.4, 0.7),
+      roughness=0.25,
+  )[0]
+  glass = mtlx.compile_mtlx_material(
+      'ND_UsdPreviewSurface_surfaceshader',
+      diffuseColor=(0.85, 0.95, 0.9),
+      opacity=0.05,
+      roughness=0.05,
+      ior=1.5,
+  )[0]
+  cutout = mtlx.compile_mtlx_material(
+      'ND_UsdPreviewSurface_surfaceshader',
+      opacity=(
+          'ND_extract_vector2',
+          {'in_': ('ND_texcoord_vector2', {}), 'index': 0},
+      ),
+      opacityThreshold=0.3,
+  )[0]
+  assert plastic is not None and glass is not None and cutout is not None
+  for b in (plastic, glass, cutout):
+    assert not mi.has_flag(b.flags(), mi.BSDFFlags.NormalMapped)
+  assert not mi.has_flag(plastic.flags(), mi.BSDFFlags.Transmission)
+  assert mi.has_flag(glass.flags(), mi.BSDFFlags.GlossyTransmission)
+  assert not mi.has_flag(glass.flags(), mi.BSDFFlags.Null)
+  assert mi.has_flag(cutout.flags(), mi.BSDFFlags.Null)
+  assert not mi.has_flag(cutout.flags(), mi.BSDFFlags.GlossyTransmission)
+  assert not mi.has_flag(cutout.flags(), mi.BSDFFlags.DeltaTransmission)
+
+  feat = glass.eval_features(mtlx.make_test_si(wi=(0.2, -0.3, 0.9327379)))
+  assert dr.allclose(feat.sh_frame.n, (0.0, 0.0, 1.0), atol=1e-5)
+  assert dr.allclose(
+      feat.wt,
+      [-0.2 / 1.5, 0.3 / 1.5, -math.sqrt(1.0 - (0.2**2 + 0.3**2) / 1.5**2)],
+      atol=1e-4,
+  )
+  si_cut = mtlx.make_test_si(wi=(0.0, 0.0, 1.0))
+  si_cut.uv = mi.Point2f([0.2, 0.5], [0.5, 0.5])
+  assert dr.allclose(cutout.eval_null(si_cut), mi.Color3f(mi.Float(1.0, 0.0)))
 
 
 @pytest.mark.parametrize(
