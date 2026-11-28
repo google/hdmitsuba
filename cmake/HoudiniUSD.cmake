@@ -16,6 +16,8 @@
 # targets when CMAKE_PREFIX_PATH points to a SideFX Houdini installation
 # (Houdini 22.0+).
 
+include(${CMAKE_CURRENT_LIST_DIR}/HostUSD.cmake)
+
 foreach(_prefix ${CMAKE_PREFIX_PATH})
   find_package(Houdini QUIET NO_DEFAULT_PATH PATHS
     "${_prefix}"
@@ -44,12 +46,7 @@ macro(hdmitsuba_setup_houdini)
     list(APPEND CMAKE_BUILD_RPATH "${_houdini_install_root}/python/lib")
   endif()
 
-  file(READ "${_houdini_include_dir}/pxr/pxr.h" _pxr_h)
-  foreach(_v PXR_MAJOR_VERSION PXR_MINOR_VERSION PXR_PATCH_VERSION PXR_VERSION)
-    if(_pxr_h MATCHES "#define[ \t]+${_v}[ \t]+([0-9]+)")
-      set(${_v} "${CMAKE_MATCH_1}")
-    endif()
-  endforeach()
+  hdmitsuba_parse_pxr_version("${_houdini_include_dir}/pxr/pxr.h")
   set(PXR_CMAKE_DIR "${_houdini_hfs_root}/toolkit/cmake")
   set(pxr_DIR "${_houdini_hfs_root}")
   set(PXR_PYTHON_DIR "${Python_SITELIB}")
@@ -57,8 +54,7 @@ macro(hdmitsuba_setup_houdini)
   find_library(HOUDINI_TBB_LIBRARY NAMES tbb PATHS "${HOUDINI_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
   find_library(HOUDINI_TCMALLOC_LIBRARY NAMES tcmalloc_minimal PATHS "${HOUDINI_LIB_DIR}" NO_DEFAULT_PATH)
 
-  foreach(_lib ar arch cameraUtil gf hd hdsi hdx hio pxOsd python sdf sdr tf trace
-               usd usdGeom usdImaging usdLux usdRender usdShade usdSkel usdVol vt)
+  foreach(_lib ${HDMITSUBA_USD_LIBS} python)
     find_library(_pxr_${_lib} NAMES "pxr_${_lib}" PATHS "${HOUDINI_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
     add_library(${_lib} SHARED IMPORTED)
     set_target_properties(${_lib} PROPERTIES
@@ -72,11 +68,7 @@ macro(hdmitsuba_setup_houdini)
   endif()
   set_property(TARGET hd APPEND PROPERTY INTERFACE_LINK_LIBRARIES cameraUtil gf tf trace vt "${HOUDINI_TBB_LIBRARY}")
 
-  find_library(_osd_lib NAMES osdCPU PATHS "${HOUDINI_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
-  add_library(OpenSubdiv::osdCPU SHARED IMPORTED)
-  set_target_properties(OpenSubdiv::osdCPU PROPERTIES
-    IMPORTED_LOCATION "${_osd_lib}"
-    INTERFACE_INCLUDE_DIRECTORIES "${_houdini_include_dir}")
+  hdmitsuba_setup_host_deps("${HOUDINI_LIB_DIR}" "${_houdini_include_dir}")
 
   if(EXISTS "${_houdini_include_dir}/MaterialXCore/Generated.h")
     file(READ "${_houdini_include_dir}/MaterialXCore/Generated.h" _mtlx_h)
@@ -102,29 +94,8 @@ macro(hdmitsuba_setup_houdini)
     set(MATERIALX_STDLIB_DIR "${_houdini_hfs_root}/houdini/materialx")
   endif()
 
-  find_library(_oidn_lib NAMES OpenImageDenoise PATHS "${HOUDINI_LIB_DIR}" NO_DEFAULT_PATH)
-  if(_oidn_lib AND EXISTS "${_houdini_include_dir}/OpenImageDenoise/oidn.hpp")
-    add_library(OpenImageDenoise SHARED IMPORTED)
-    set_target_properties(OpenImageDenoise PROPERTIES
-      IMPORTED_LOCATION "${_oidn_lib}"
-      INTERFACE_INCLUDE_DIRECTORIES "${_houdini_include_dir}")
-    set(OpenImageDenoise_FOUND TRUE)
-  endif()
-
   configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/hosts/houdini/hdmitsuba.json.in
     ${CMAKE_BINARY_DIR}/hdmitsuba.json
     @ONLY)
-endmacro()
-
-macro(hdmitsuba_setup_houdini_nanobind)
-  # Build nanobind_backend for Houdini's bundled Python so split-mode Mitsuba
-  # Python bindings can be imported without modifying Houdini's site-packages.
-  set(_nb_init "${MITSUBA_DIR}/ext/nanobind/nanobind-backend/src/nanobind_backend/__init__.py")
-  if(COMMAND nanobind_add_backend AND EXISTS "${_nb_init}")
-    nanobind_add_backend(_nb_backend_v1 NB_SUPPRESS_WARNINGS)
-    set_target_properties(_nb_backend_v1 PROPERTIES
-      LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/nanobind_backend")
-    file(COPY "${_nb_init}" DESTINATION "${CMAKE_BINARY_DIR}/nanobind_backend")
-  endif()
 endmacro()
