@@ -14,13 +14,12 @@
 
 #pragma once
 
-#include <functional>
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include <absl/container/flat_hash_set.h>
 #include <mitsuba/core/fwd.h>
 #include <mitsuba/core/object.h>
 #include <mitsuba/core/properties.h>
@@ -28,6 +27,8 @@
 #include <pxr/imaging/hd/material.h>
 #include <pxr/pxr.h>
 
+#include "hdmitsuba/material.h"
+#include "hdmitsuba/materialx/compiler.h"
 #include "hdmitsuba/plugin_builder.h"
 #include "hdmitsuba/spec_types.h"
 #include "hdmitsuba/texture_cache.h"
@@ -36,52 +37,13 @@
 
 PXR_NAMESPACE_OPEN_SCOPE
 
-// Returns `{connection, priority}` (higher = higher priority across
-// `GetMaterialRenderContexts()`) of the highest-priority connected terminal,
-// or `{nullptr, 0}` if none is connected. A displacement terminal driven by a
-// `UsdPreviewSurface` resolves to that shader's `inputs:displacement`
-// connection (`{nullptr, 0}` if unconnected).
-std::pair<const HdMaterialConnection2*, int> FindTerminalConnection(
-    const HdMaterialNetwork2& network, const TfToken& terminal);
-
-struct PreparedMaterialX;
-
-// Invokes `callback` with the key of every texture the material parsers will
-// look up for `network`, so the TextureCache can be preloaded beforehand. If
-// `network` has an active MaterialX surface or displacement shader, returns its
-// prepared network, which must be passed to `BuildMaterial`.
-std::shared_ptr<const PreparedMaterialX> DiscoverTextures(
+// Inserts the `TextureKey` of every texture the material parsers will look up
+// for `network` into `texture_keys`, so the TextureCache can be preloaded
+// beforehand. If `network` has an active MaterialX surface or displacement
+// shader, returns its lowered network, which must be passed to `BuildMaterial`.
+std::optional<LoweredMaterialX> DiscoverTextures(
     const SdfPath& id, const HdMaterialNetwork2& network,
-    const std::function<void(const TextureKey& tex_key)>& callback);
-
-// Displacement texture of a material.
-struct MaterialDisplacement {
-  mitsuba::ref<mitsuba::Object> texture = nullptr;
-  // Whether evaluating `texture` requires UV coordinates ("st") on the mesh.
-  bool requires_uv = true;
-  // Whether `texture` returns a 3D vector displacement in
-  // (dPdu, dPdv, N) tangent space, instead of a scalar along the normal.
-  bool is_vector = false;
-  // Mesh attributes read by `texture`.
-  MeshAttributeRequests attributes;
-
-  bool operator==(const MaterialDisplacement& other) const {
-    return texture == other.texture && requires_uv == other.requires_uv &&
-           is_vector == other.is_vector && attributes == other.attributes;
-  }
-  bool operator!=(const MaterialDisplacement& other) const {
-    return !(*this == other);
-  }
-};
-
-struct TranslatedMaterial {
-  mitsuba::ref<mitsuba::Object> bsdf = nullptr;
-  std::optional<mitsuba::Properties> shape_emitter_props = std::nullopt;
-  MaterialDisplacement displacement;
-  mitsuba::ref<mitsuba::Object> interior_medium = nullptr;
-  // Primvars that the BSDF and shape emitter read as mesh attributes.
-  MeshAttributeRequests mesh_attributes;
-};
+    absl::flat_hash_set<TextureKey>& texture_keys);
 
 // Instantiates a shape emitter from `props`
 // (`TranslatedMaterial::shape_emitter_props`).
@@ -113,7 +75,7 @@ class PrimTranslator {
   static TranslatedMaterial BuildMaterial(
       const MaterialSpec& spec,
       const TextureCache<Float, Spectrum>& texture_cache,
-      const PreparedMaterialX* prepared_mtlx);
+      const LoweredMaterialX* lowered_mtlx);
 
   struct TranslatedLight {
     mitsuba::ref<mitsuba::Shape<Float, Spectrum>> shape = nullptr;

@@ -14,16 +14,19 @@
 
 #include "hdmitsuba/materialx/evaluator.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <absl/container/inlined_vector.h>
+#include <absl/types/span.h>
 #include <mitsuba/core/config.h>
 #include <mitsuba/core/object.h>
 #include <mitsuba/core/plugin.h>
@@ -74,12 +77,6 @@ Vector<Float, 4> EvalNoiseOp(const Node& node, const Vector<Float, 4>* a) {
   }
 }
 
-template <typename Color3f>
-Color3f ClampColor(const Color3f& c, bool unbounded, bool clipped01) {
-  if (unbounded) return dr::maximum(c, 0.0f);
-  return clipped01 ? c : dr::clip(c, 0.0f, 1.0f);
-}
-
 /**!
 
 .. _texture-materialx_expr:
@@ -91,8 +88,7 @@ MaterialX Expression (:monosp:`materialx_expr`)
 
  * - program
    - |any|
-   - Compiled ``mitsuba::mtlx::MtlxValueProgram`` SSA IR and constant/opaque
-     tables.
+   - Compiled ``mitsuba::mtlx::Program`` SSA IR and constant/parameter tables.
 
  * - in0, in1, ...
    - |texture|
@@ -116,13 +112,7 @@ class MtlxExprTexture final : public Texture<Float, Spectrum> {
   MI_IMPORT_TYPES(Texture)
 
   explicit MtlxExprTexture(const Properties& props) : Texture(props) {
-    eval_.Compile(props);
-    if constexpr (is_spectral_v<Spectrum>) {
-      if (eval_.Program().result_root != kInvalidValue) {
-        eval_.AddSpectrum(eval_.Program().result_root, /*unbounded=*/true);
-      }
-    }
-    eval_.FinalizeUniforms();
+    eval_.Init(props);
   }
 
   void traverse(TraversalCallback* cb) override { eval_.Traverse(cb); }
@@ -133,17 +123,11 @@ class MtlxExprTexture final : public Texture<Float, Spectrum> {
 
   UnpolarizedSpectrum eval(const SurfaceInteraction3f& si,
                            Mask active) const override {
-    if constexpr (is_monochromatic_v<Spectrum>) {
-      return eval_1(si, active);
-    } else if constexpr (is_rgb_v<Spectrum>) {
-      return eval_3(si, active);
-    } else {
-      MI_MASKED_FUNCTION(ProfilerPhase::TextureEvaluate, active);
-      if (eval_.Program().result_root == kInvalidValue) return 0.0f;
-      typename MtlxEvaluator<Float, Spectrum>::EvalState state;
-      eval_.EvalSurface(si, active, state);
-      return eval_.EvalSpectrum(0, si.wavelengths, state);
-    }
+    MI_MASKED_FUNCTION(ProfilerPhase::TextureEvaluate, active);
+    typename Evaluator<Float, Spectrum>::EvalState state;
+    eval_.EvalSurface(si, active, state);
+    return eval_.EvalSpectrum(eval_.GetProgram().result_root, si.wavelengths,
+                              state);
   }
 
   std::pair<Wavelength, UnpolarizedSpectrum> sample_spectrum(
@@ -196,19 +180,49 @@ class MtlxExprTexture final : public Texture<Float, Spectrum> {
   }
 
  private:
-  MtlxEvaluator<Float, Spectrum> eval_;
+  Evaluator<Float, Spectrum> eval_;
 };
+
+void TraverseProgramState(const Program& prog, void* payload,
+                          const drjit::TraverseVisitor& cb) {
+  if (!cb.state) return;
+  auto put_span = [&](const auto& vec, const char* name) {
+    size_t n = vec.size();
+    drjit::detail::traverse_state(payload, cb, &n, sizeof(n), name);
+    if (n > 0) {
+      drjit::detail::traverse_state(payload, cb, vec.data(), n * sizeof(vec[0]),
+                                    name);
+    }
+  };
+  put_span(prog.nodes, "nodes");
+  put_span(prog.extra_args, "extra_args");
+  size_t n_regions = prog.regions.size();
+  DR_TRAVERSE_STATE(n_regions)
+  for (const Region& r : prog.regions) {
+    put_span(r.nodes, "region_nodes");
+    put_span(r.extra_args, "region_extra_args");
+    DR_TRAVERSE_STATE(r.height_root)
+    DR_TRAVERSE_STATE(r.tc_root)
+  }
+  put_span(prog.consts, "consts");
+  put_span(prog.uniform_offsets, "uniform_offsets");
+  size_t n_attrs = prog.attr_names.size();
+  DR_TRAVERSE_STATE(n_attrs)
+  for (const std::string& s : prog.attr_names) {
+    put_span(s, "attr_names");
+  }
+  DR_TRAVERSE_STATE(prog.uniform_end)
+  DR_TRAVERSE_STATE(prog.opacity_end)
+  DR_TRAVERSE_STATE(prog.surface_end)
+  DR_TRAVERSE_STATE(prog.result_root)
+  DR_TRAVERSE_STATE(prog.bsdf_root)
+  DR_TRAVERSE_STATE(prog.opacity_root)
+}
 
 }  // namespace
 
 template <typename Float, typename Spectrum>
-void MtlxEvaluator<Float, Spectrum>::Compile(const Properties& props) {
-  Compile(props, props.get_any<MtlxValueProgram>("program"));
-}
-
-template <typename Float, typename Spectrum>
-void MtlxEvaluator<Float, Spectrum>::Compile(const Properties& props,
-                                             MtlxValueProgram prog) {
+void Evaluator<Float, Spectrum>::Init(const Properties& props) {
   inputs_.clear();
   for (size_t i = 0;; ++i) {
     std::string name = "in" + std::to_string(i);
@@ -216,46 +230,29 @@ void MtlxEvaluator<Float, Spectrum>::Compile(const Properties& props,
     inputs_.push_back(props.get_texture<Texture>(name));
   }
 
-  prog_ = std::move(prog);
-  spec_slots_.clear();
-  uniform_specs_.clear();
-  opaques_.clear();
-  opaques_.reserve(prog_.opaques.size());
-  for (double v : prog_.opaques) {
-    opaques_.push_back(dr::opaque<Float>(static_cast<ScalarFloat>(v)));
+  prog_ = props.get_any<Program>("program");
+  params_.clear();
+  params_.reserve(prog_.params.size());
+  for (double v : prog_.params) {
+    params_.push_back(dr::opaque<Float>(static_cast<ScalarFloat>(v)));
   }
-}
 
-template <typename Float, typename Spectrum>
-int MtlxEvaluator<Float, Spectrum>::AddSpectrum(ValueId id, bool unbounded) {
-  for (size_t i = 0; i < spec_slots_.size(); ++i) {
-    if (spec_slots_[i].value == id && spec_slots_[i].unbounded == unbounded) {
-      return static_cast<int>(i);
-    }
-  }
-  int uniform_spec_idx = -1;
   if constexpr (is_spectral_v<Spectrum>) {
-    if (!prog_.IsValueScalar(id)) {
-      srgb_.Load();
-      if (id < prog_.uniform_end) {
-        uniform_spec_idx = static_cast<int>(uniform_specs_.size());
-        uniform_specs_.emplace_back();
-      }
+    bool needs_srgb =
+        prog_.result_root != kInvalidNode && !prog_.ResultScalar();
+    for (uint32_t i = 0; !needs_srgb && i < prog_.surface_end; ++i) {
+      if (prog_.nodes[i].op == Op::ToSpectrum) needs_srgb = true;
     }
+    if (needs_srgb) srgb_.Load();
   }
-  spec_slots_.push_back({id, unbounded, uniform_spec_idx});
-  return static_cast<int>(spec_slots_.size() - 1);
-}
 
-template <typename Float, typename Spectrum>
-void MtlxEvaluator<Float, Spectrum>::FinalizeUniforms() {
   UpdateUniformState();
 }
 
 template <typename Float, typename Spectrum>
-bool MtlxEvaluator<Float, Spectrum>::HasOpaqueGrad() const {
+bool Evaluator<Float, Spectrum>::HasParamGrad() const {
   if constexpr (dr::is_diff_v<Float>) {
-    for (const Float& p : opaques_) {
+    for (const Float& p : params_) {
       if (dr::grad_enabled(p)) return true;
     }
   }
@@ -263,18 +260,30 @@ bool MtlxEvaluator<Float, Spectrum>::HasOpaqueGrad() const {
 }
 
 template <typename Float, typename Spectrum>
-void MtlxEvaluator<Float, Spectrum>::UpdateUniformState() {
-  // Precompute finite-difference UV steps per `HeightToNormal` region.
+void Evaluator<Float, Spectrum>::UpdateUniformState() {
+  // Precompute finite-difference UV steps and hoisted-uniform flags per
+  // `HeightToNormal` region.
   region_eps_.resize(prog_.regions.size());
+  region_uses_hoisted_uniform_.assign(prog_.regions.size(), 0);
   for (size_t r_idx = 0; r_idx < prog_.regions.size(); ++r_idx) {
     const Region& r = prog_.regions[r_idx];
     ScalarVector2i max_res(1);
-    for (uint32_t i = r.begin; i < r.end; ++i) {
-      const Node& n = prog_.nodes[i];
+    bool uses_hoisted = false;
+    auto check_uniform = [&](NodeId id) {
+      if (id != kInvalidNode && id < prog_.uniform_end &&
+          prog_.uniform_offsets[id] != kNoUniformScalar) {
+        uses_hoisted = true;
+      }
+    };
+    for (const Node& n : r.nodes) {
       if (n.op == Op::SampleInput || n.op == Op::SampleInputUV) {
         max_res = dr::maximum(max_res, inputs_[n.imm]->resolution());
       }
+      ForEachValidArg(n, r.extra_args, check_uniform);
     }
+    check_uniform(r.height_root);
+    check_uniform(r.tc_root);
+    region_uses_hoisted_uniform_[r_idx] = uses_hoisted ? 1 : 0;
     // Use an exact multiple of 1/256 texel (`0.125 / res`) when sampling
     // bitmaps so CUDA's 8-bit fixed-point `tex2D` sub-texel interpolation
     // introduces zero quantization error in central differences.
@@ -286,53 +295,32 @@ void MtlxEvaluator<Float, Spectrum>::UpdateUniformState() {
   }
 
   uniform_scalars_.clear();
-  if (prog_.uniform_scalar_count == 0 && uniform_specs_.empty()) return;
+  if (prog_.uniform_scalar_count == 0) return;
 
-  absl::InlinedVector<Val, 32> uvals;
-  EvalUniformNodes(uvals);
+  absl::InlinedVector<Val, 32> uvals = EvalUniformNodes();
 
-  bool scheduled = false;
-  if (prog_.uniform_scalar_count > 0) {
-    uniform_scalars_.reserve(prog_.uniform_scalar_count);
-    for (uint32_t u = 0; u < prog_.uniform_end; ++u) {
-      if (prog_.uniform_offsets[u] == kNoUniformScalar) continue;
-      uint8_t ch = prog_.nodes[u].channels;
-      for (uint8_t c = 0; c < ch; ++c) {
-        uniform_scalars_.push_back(dr::detach(uvals[u][c]));
-      }
-    }
-    if constexpr (dr::is_jit_v<Float>) {
-      for (Float& s : uniform_scalars_) {
-        scheduled |= dr::detail::schedule_force(s);
-      }
-    }
-  }
-  if constexpr (is_spectral_v<Spectrum>) {
-    for (const SpecSlot& slot : spec_slots_) {
-      if (slot.uniform_spec_idx < 0) continue;
-      Color3f c =
-          ClampColor(Color3f(dr::head<3>(uvals[slot.value])), slot.unbounded,
-                     prog_.IsValueClipped01(slot.value));
-      auto [coeff, scale] = srgb_.FetchCoeffs(c, slot.unbounded);
-      UniformSpec& dst = uniform_specs_[slot.uniform_spec_idx];
-      dst.coeff = dr::detach(coeff);
-      dst.scale = dr::detach(scale);
-      if constexpr (dr::is_jit_v<Float>) {
-        scheduled |= dr::detail::schedule_force(dst.coeff);
-        if (slot.unbounded) scheduled |= dr::detail::schedule_force(dst.scale);
-      }
+  uniform_scalars_.reserve(prog_.uniform_scalar_count);
+  for (uint32_t u = 0; u < prog_.uniform_end; ++u) {
+    if (prog_.uniform_offsets[u] == kNoUniformScalar) continue;
+    uint8_t ch = prog_.nodes[u].channels;
+    for (uint8_t c = 0; c < ch; ++c) {
+      uniform_scalars_.push_back(dr::detach(uvals[u][c]));
     }
   }
   if constexpr (dr::is_jit_v<Float>) {
+    bool scheduled = false;
+    for (Float& s : uniform_scalars_) {
+      scheduled |= dr::detail::schedule_force(s);
+    }
     if (scheduled) dr::eval();
   }
 }
 
 template <typename Float, typename Spectrum>
-typename MtlxEvaluator<Float, Spectrum>::Val
-MtlxEvaluator<Float, Spectrum>::LoadUniform(ValueId id) const {
+typename Evaluator<Float, Spectrum>::Val
+Evaluator<Float, Spectrum>::LoadUniform(NodeId id) const {
   const Node& n = prog_.nodes[id];
-  if (n.op == Op::Opaque) return Val(opaques_[n.imm]);
+  if (n.op == Op::Param) return Val(params_[n.imm]);
   uint32_t off = prog_.uniform_offsets[id];
   if (off != kNoUniformScalar) {
     if (n.channels == 1) return Val(uniform_scalars_[off]);
@@ -344,24 +332,37 @@ MtlxEvaluator<Float, Spectrum>::LoadUniform(ValueId id) const {
 }
 
 template <typename Float, typename Spectrum>
-void MtlxEvaluator<Float, Spectrum>::EvalUniformNodes(
-    absl::InlinedVector<Val, 32>& uvals) const {
-  uvals.resize(prog_.uniform_end);
-  EvalScratch scratch;
-  EvalFrame frame{uvals.data(), uvals.data(), scratch};
-  SurfaceInteraction3f si = dr::zeros<SurfaceInteraction3f>();
-  EvalRange(0, prog_.uniform_end, 0, frame, si, Mask(true));
+typename Evaluator<Float, Spectrum>::Val
+Evaluator<Float, Spectrum>::ReadFromFrame(NodeId id,
+                                          const EvalFrame& frame) const {
+  if (id < prog_.uniform_end) {
+    return frame.uniform_vals ? frame.uniform_vals[id] : LoadUniform(id);
+  }
+  return frame.out_vals[id - prog_.uniform_end];
 }
 
 template <typename Float, typename Spectrum>
-void MtlxEvaluator<Float, Spectrum>::EvalUntil(uint32_t end,
-                                               const SurfaceInteraction3f& si,
-                                               Mask active,
-                                               EvalState& state) const {
+absl::InlinedVector<typename Evaluator<Float, Spectrum>::Val, 32>
+Evaluator<Float, Spectrum>::EvalUniformNodes(bool skip_to_spectrum) const {
+  absl::InlinedVector<Val, 32> uvals(prog_.uniform_end);
+  EvalScratch scratch;
+  EvalFrame frame{absl::MakeSpan(uvals), uvals.data(), scratch,
+                  skip_to_spectrum};
+  SurfaceInteraction3f si = dr::zeros<SurfaceInteraction3f>();
+  EvalRange(prog_.nodes, prog_.extra_args, 0, prog_.uniform_end, 0, frame, si,
+            Mask(true));
+  return uvals;
+}
+
+template <typename Float, typename Spectrum>
+void Evaluator<Float, Spectrum>::EvalUntil(uint32_t end,
+                                           const SurfaceInteraction3f& si,
+                                           Mask active,
+                                           EvalState& state) const {
   if (!state.uniform_ready) {
     state.uniform_ready = true;
-    if (prog_.uniform_scalar_count > 0 && HasOpaqueGrad()) {
-      EvalUniformNodes(state.uniform_vals);
+    if (prog_.uniform_scalar_count > 0 && HasParamGrad()) {
+      state.uniform_vals = EvalUniformNodes();
     }
   }
   uint32_t start = std::max(state.evaluated_end, prog_.uniform_end);
@@ -370,29 +371,30 @@ void MtlxEvaluator<Float, Spectrum>::EvalUntil(uint32_t end,
   state.varying_vals.resize(end - prog_.uniform_end);
   const Val* uptr =
       state.uniform_vals.empty() ? nullptr : state.uniform_vals.data();
-  EvalFrame frame{state.varying_vals.data(), uptr, state.scratch};
-  EvalRange(start, end, prog_.uniform_end, frame, si, active);
+  EvalFrame frame{absl::MakeSpan(state.varying_vals), uptr, state.scratch};
+  EvalRange(prog_.nodes, prog_.extra_args, start, end, prog_.uniform_end, frame,
+            si, active);
   state.evaluated_end = end;
 }
 
 template <typename Float, typename Spectrum>
-void MtlxEvaluator<Float, Spectrum>::Traverse(TraversalCallback* cb) {
+void Evaluator<Float, Spectrum>::Traverse(TraversalCallback* cb) {
   for (size_t i = 0; i < inputs_.size(); ++i) {
     cb->put("in" + std::to_string(i), inputs_[i], ParamFlags::Differentiable);
   }
-  for (size_t i = 0; i < opaques_.size(); ++i) {
-    cb->put("param" + std::to_string(i), opaques_[i],
+  for (size_t i = 0; i < params_.size(); ++i) {
+    cb->put("param" + std::to_string(i), params_[i],
             ParamFlags::Differentiable);
   }
 }
 
 template <typename Float, typename Spectrum>
-void MtlxEvaluator<Float, Spectrum>::ParametersChanged() {
+void Evaluator<Float, Spectrum>::ParametersChanged() {
   if constexpr (dr::is_jit_v<Float>) {
     bool scheduled = false;
-    for (Float& p : opaques_) {
+    for (Float& p : params_) {
       if (unlikely(p.size() != 1)) {
-        Throw("MtlxEvaluator: parameter must have size 1 (got %zu)!", p.size());
+        Throw("Evaluator: parameter must have size 1 (got %zu)!", p.size());
       }
       scheduled |= dr::detail::schedule_force(p);
     }
@@ -402,9 +404,9 @@ void MtlxEvaluator<Float, Spectrum>::ParametersChanged() {
 }
 
 template <typename Float, typename Spectrum>
-std::string MtlxEvaluator<Float, Spectrum>::ToString() const {
+std::string Evaluator<Float, Spectrum>::ToString() const {
   std::ostringstream oss;
-  oss << "  code_size = " << prog_.nodes.size() << ",\n";
+  oss << "  code_size = " << prog_.surface_end << ",\n";
   for (size_t i = 0; i < inputs_.size(); ++i) {
     oss << "  in" << i << " = " << string::indent(inputs_[i]) << ",\n";
   }
@@ -412,10 +414,10 @@ std::string MtlxEvaluator<Float, Spectrum>::ToString() const {
 }
 
 template <typename Float, typename Spectrum>
-bool MtlxEvaluator<Float, Spectrum>::IsSpatiallyVarying() const {
-  for (size_t i = prog_.uniform_end; i < prog_.nodes.size(); ++i) {
+bool Evaluator<Float, Spectrum>::IsSpatiallyVarying() const {
+  for (size_t i = prog_.uniform_end; i < prog_.surface_end; ++i) {
     const Node& n = prog_.nodes[i];
-    if (n.op == Op::SampleInput) {
+    if (n.op == Op::SampleInput || n.op == Op::SampleInputUV) {
       if (inputs_[n.imm]->is_spatially_varying()) return true;
     } else if (IsSpatiallyVaryingOp(n.op)) {
       return true;
@@ -425,9 +427,8 @@ bool MtlxEvaluator<Float, Spectrum>::IsSpatiallyVarying() const {
 }
 
 template <typename Float, typename Spectrum>
-typename MtlxEvaluator<Float, Spectrum>::Val
-MtlxEvaluator<Float, Spectrum>::ReadVal(ValueId id,
-                                        const EvalState& state) const {
+typename Evaluator<Float, Spectrum>::Val Evaluator<Float, Spectrum>::ReadVal(
+    NodeId id, const EvalState& state) const {
   if (id < prog_.uniform_end) {
     return state.uniform_vals.empty() ? LoadUniform(id)
                                       : state.uniform_vals[id];
@@ -436,45 +437,25 @@ MtlxEvaluator<Float, Spectrum>::ReadVal(ValueId id,
 }
 
 template <typename Float, typename Spectrum>
-typename MtlxEvaluator<Float, Spectrum>::Val
-MtlxEvaluator<Float, Spectrum>::EvalOpacity(ValueId opacity_root,
-                                            const SurfaceInteraction3f& si,
-                                            Mask active,
-                                            EvalState& state) const {
+Float Evaluator<Float, Spectrum>::EvalOpacity(const SurfaceInteraction3f& si,
+                                              Mask active,
+                                              EvalState& state) const {
   EvalUntil(prog_.opacity_end, si, active, state);
-  return ReadVal(opacity_root, state);
+  return ReadVal(prog_.opacity_root, state).x();
 }
 
 template <typename Float, typename Spectrum>
-void MtlxEvaluator<Float, Spectrum>::EvalSurface(const SurfaceInteraction3f& si,
-                                                 Mask active,
-                                                 EvalState& state) const {
-  EvalUntil(prog_.main_end, si, active, state);
+void Evaluator<Float, Spectrum>::EvalSurface(const SurfaceInteraction3f& si,
+                                             Mask active,
+                                             EvalState& state) const {
+  EvalUntil(prog_.surface_end, si, active, state);
 }
 
 template <typename Float, typename Spectrum>
-typename MtlxEvaluator<Float, Spectrum>::Val
-MtlxEvaluator<Float, Spectrum>::EvalExpr(const SurfaceInteraction3f& si,
-                                         Mask active) const {
-  if (prog_.result_root == kInvalidValue) return Val(0.0f);
-  EvalState state;
-  EvalUntil(prog_.main_end, si, active, state);
-  return ReadVal(prog_.result_root, state);
-}
-
-template <typename Float, typename Spectrum>
-void MtlxEvaluator<Float, Spectrum>::EvalRange(uint32_t begin, uint32_t end,
-                                               uint32_t base_offset,
-                                               EvalFrame& frame,
-                                               const SurfaceInteraction3f& si,
-                                               Mask active) const {
-  uint32_t uniform_end = prog_.uniform_end;
-  auto get = [&](ValueId a) -> Val {
-    if (a < uniform_end) {
-      return frame.uniform_vals ? frame.uniform_vals[a] : LoadUniform(a);
-    }
-    return frame.out_vals[a - base_offset];
-  };
+void Evaluator<Float, Spectrum>::EvalRange(
+    absl::Span<const Node> nodes, absl::Span<const NodeId> extra_args,
+    uint32_t begin, uint32_t end, uint32_t out_offset, EvalFrame& frame,
+    const SurfaceInteraction3f& si, Mask active) const {
   auto xyz = [](const Val& v) -> Vector3f { return dr::head<3>(v); };
   auto val3 = [](const auto& v, const Float& w = 0.0f) {
     return Val(v.x(), v.y(), v.z(), w);
@@ -487,13 +468,16 @@ void MtlxEvaluator<Float, Spectrum>::EvalRange(uint32_t begin, uint32_t end,
 
   Val a[8];
   for (uint32_t i = begin; i < end; ++i) {
-    const Node& n = prog_.nodes[i];
-    auto arg_ids = NodeArgs(n, prog_.extra_args);
-    for (size_t j = 0; j < arg_ids.size(); ++j) a[j] = get(arg_ids[j]);
+    const Node& n = nodes[i];
+    if (n.op == Op::ToSpectrum && frame.skip_to_spectrum) continue;
+    auto arg_ids = NodeArgs(n, extra_args);
+    for (size_t j = 0; j < arg_ids.size(); ++j) {
+      a[j] = ReadFromFrame(arg_ids[j], frame);
+    }
 
     Val out(0.0f);
     if (detail::EvalPureOp<Float>(n, a, out)) {
-      frame.out_vals[i - base_offset] = out;
+      frame.out_vals[i - out_offset] = out;
       continue;
     }
 
@@ -503,8 +487,8 @@ void MtlxEvaluator<Float, Spectrum>::EvalRange(uint32_t begin, uint32_t end,
       case Op::Const:
         out = Val(static_cast<ScalarFloat>(prog_.consts[imm]));
         break;
-      case Op::Opaque:
-        out = Val(opaques_[imm]);
+      case Op::Param:
+        out = Val(params_[imm]);
         break;
       case Op::SampleInput:
         out = eval_input(imm, mono, si);
@@ -586,7 +570,8 @@ void MtlxEvaluator<Float, Spectrum>::EvalRange(uint32_t begin, uint32_t end,
         ScalarFloat inv_2eps_u = 0.5f / eps.x();
         ScalarFloat inv_2eps_v = 0.5f / eps.y();
         constexpr ScalarFloat kSobelScale = 1.0f / 16.0f;
-        bool ad_uniform = (frame.uniform_vals != nullptr);
+        bool ad_uniform = frame.uniform_vals != nullptr &&
+                          region_uses_hoisted_uniform_[imm] != 0;
         using Int32 = dr::int32_array_t<Float>;
         size_t w = dr::width(si, active);
         auto run_h2n = [&](auto zero_acc) {
@@ -595,7 +580,7 @@ void MtlxEvaluator<Float, Spectrum>::EvalRange(uint32_t begin, uint32_t end,
               std::make_tuple(dr::zeros<Int32>(w), zero_acc, zero_acc),
               std::make_tuple(si),
               [](const Int32& k, const auto&...) { return k < 4; },
-              [this, r, ad_uniform, active, eps](
+              [this, &r, ad_uniform, active, eps](
                   Int32& k, Acc& du_acc, Acc& dv_acc,
                   const SurfaceInteraction3f& si_in) {
                 Mask is_v = (k & 2) != 0;
@@ -608,21 +593,25 @@ void MtlxEvaluator<Float, Spectrum>::EvalRange(uint32_t begin, uint32_t end,
                 s.uv += Point2f(du, dv);
                 s.p += du * si_in.dp_du + dv * si_in.dp_dv;
                 absl::InlinedVector<Val, 32> reg_uvals;
-                const Val* uptr = nullptr;
-                if (ad_uniform && prog_.uniform_end > 0) {
-                  EvalUniformNodes(reg_uvals);
-                  uptr = reg_uvals.data();
+                if (ad_uniform) {
+                  reg_uvals = EvalUniformNodes(/*skip_to_spectrum=*/true);
                 }
-                absl::InlinedVector<Val, 64> reg_vals(r.end - r.begin);
+                const Val* uptr =
+                    reg_uvals.empty() ? nullptr : reg_uvals.data();
+                absl::InlinedVector<Val, 64> reg_vals(r.nodes.size());
                 EvalScratch reg_scratch;
-                EvalFrame reg_frame{reg_vals.data(), uptr, reg_scratch};
-                EvalRange(r.begin, r.end, r.begin, reg_frame, s, active);
-                Val v = reg_vals[r.root - r.begin];
+                EvalFrame reg_frame{absl::MakeSpan(reg_vals), uptr,
+                                    reg_scratch};
+                EvalRange(r.nodes, r.extra_args, 0,
+                          static_cast<uint32_t>(r.nodes.size()), 0, reg_frame,
+                          s, active);
+                Val hv = ReadFromFrame(r.height_root, reg_frame);
                 Acc val;
                 if constexpr (std::is_same_v<Acc, Float>) {
-                  val = v.x();
+                  val = hv.x();
                 } else {
-                  val = Vector3f(v.x(), v.y(), v.z());
+                  Val tcv = ReadFromFrame(r.tc_root, reg_frame);
+                  val = Vector3f(hv.x(), tcv.x(), tcv.y());
                 }
                 du_acc += dr::select(is_v, Acc(0.0f), sgn * val);
                 dv_acc += dr::select(is_v, sgn * val, Acc(0.0f));
@@ -632,7 +621,7 @@ void MtlxEvaluator<Float, Spectrum>::EvalRange(uint32_t begin, uint32_t end,
           return std::make_pair(d_u, d_v);
         };
         Vector3f norm;
-        if (r.has_texcoord) {
+        if (r.tc_root != kInvalidNode) {
           auto [d_u, d_v] = run_h2n(dr::zeros<Vector3f>(w));
           Float dh_du = d_u.x() * (inv_2eps_u * kSobelScale) * scale;
           Float dh_dv = d_v.x() * (inv_2eps_v * kSobelScale) * scale;
@@ -642,7 +631,7 @@ void MtlxEvaluator<Float, Spectrum>::EvalRange(uint32_t begin, uint32_t end,
           norm = detail::SafeNormalize(
               dr::select(norm.z() < 0.0f, -norm, norm),
               Vector3f(0.0f, 0.0f, 1.0f),
-              static_cast<ScalarFloat>(kMtlxFloatEps * kMtlxFloatEps));
+              static_cast<ScalarFloat>(kFloatEps * kFloatEps));
         } else {
           auto [d_u, d_v] = run_h2n(dr::zeros<Float>(w));
           Float dh_du = d_u * (inv_2eps_u * kSobelScale) * scale;
@@ -650,6 +639,23 @@ void MtlxEvaluator<Float, Spectrum>::EvalRange(uint32_t begin, uint32_t end,
           norm = dr::normalize(Vector3f(-dh_du, -dh_dv, 1.0f));
         }
         out = val3(norm * 0.5f + 0.5f);
+        break;
+      }
+
+      case Op::ToSpectrum: {
+        bool unbounded = imm != 0;
+        Color3f c(dr::head<3>(a[0]));
+        if (!unbounded && !prog_.IsClipped01(arg_ids[0])) {
+          c = dr::clip(c, 0.0f, 1.0f);
+        }
+        if constexpr (is_spectral_v<Spectrum>) {
+          auto [coeff, scale] = srgb_.FetchCoeffs(c, unbounded);
+          out = val3(coeff, scale);
+        } else if constexpr (is_monochromatic_v<Spectrum>) {
+          out = Val(luminance(c));
+        } else {
+          out = val3(c);
+        }
         break;
       }
 
@@ -671,65 +677,62 @@ void MtlxEvaluator<Float, Spectrum>::EvalRange(uint32_t begin, uint32_t end,
       default:  // Pure ops are handled above.
         break;
     }
-    frame.out_vals[i - base_offset] = out;
+    frame.out_vals[i - out_offset] = out;
   }
 }
 
 template <typename Float, typename Spectrum>
-Float MtlxEvaluator<Float, Spectrum>::Eval1(const SurfaceInteraction3f& si,
-                                            Mask active) const {
+Float Evaluator<Float, Spectrum>::Eval1(const SurfaceInteraction3f& si,
+                                        Mask active) const {
   Color3f c = Eval3(si, active);
   return prog_.ResultScalar() ? c.x() : luminance(c);
 }
 
 template <typename Float, typename Spectrum>
-typename MtlxEvaluator<Float, Spectrum>::Color3f
-MtlxEvaluator<Float, Spectrum>::Eval3(const SurfaceInteraction3f& si,
-                                      Mask active) const {
+typename Evaluator<Float, Spectrum>::Color3f Evaluator<Float, Spectrum>::Eval3(
+    const SurfaceInteraction3f& si, Mask active) const {
   MI_MASKED_FUNCTION(ProfilerPhase::TextureEvaluate, active);
-  Val v = EvalExpr(si, active);
-  return Color3f(v.x(), v.y(), v.z());
+  EvalState state;
+  EvalUntil(prog_.surface_end, si, active, state);
+  NodeId root = prog_.result_root;
+  if (prog_.nodes[root].op == Op::ToSpectrum) root = prog_.nodes[root].args[0];
+  return Color3f(dr::head<3>(ReadVal(root, state)));
 }
 
 template <typename Float, typename Spectrum>
-typename MtlxEvaluator<Float, Spectrum>::UnpolarizedSpectrum
-MtlxEvaluator<Float, Spectrum>::EvalSpectrum(size_t slot_idx,
-                                             const Wavelength& wavelengths,
-                                             const EvalState& state) const {
-  const SpecSlot& slot = spec_slots_[slot_idx];
-  if constexpr (is_spectral_v<Spectrum>) {
-    if (slot.uniform_spec_idx >= 0 && !HasOpaqueGrad()) {
-      const UniformSpec& u = uniform_specs_[slot.uniform_spec_idx];
-      return detail::SrgbUpsampler<Float, Spectrum>::EvalCoeffs(
-          u.coeff, u.scale, wavelengths, slot.unbounded);
+typename Evaluator<Float, Spectrum>::UnpolarizedSpectrum
+Evaluator<Float, Spectrum>::EvalSpectrum(NodeId id,
+                                         const Wavelength& wavelengths,
+                                         const EvalState& state) const {
+  Val v = ReadVal(id, state);
+  const Node& n = prog_.nodes[id];
+  if constexpr (is_monochromatic_v<Spectrum>) {
+    return UnpolarizedSpectrum(n.op == Op::ToSpectrum || n.channels == 1
+                                   ? v.x()
+                                   : luminance(Color3f(dr::head<3>(v))));
+  } else if constexpr (is_rgb_v<Spectrum>) {
+    return Color3f(dr::head<3>(v));
+  } else {
+    if (n.channels == 1) return UnpolarizedSpectrum(v.x());
+    if (n.op != Op::ToSpectrum) {
+      return srgb_.Upsample(Color3f(dr::head<3>(v)), wavelengths, true);
     }
+    return detail::SrgbUpsampler<Float, Spectrum>::EvalCoeffs(
+        dr::head<3>(v), v.w(), wavelengths, n.imm != 0);
   }
-  Val v = ReadVal(slot.value, state);
-  bool clipped01 = prog_.IsValueClipped01(slot.value);
-  if (prog_.IsValueScalar(slot.value)) {
-    return UnpolarizedSpectrum(
-        slot.unbounded ? dr::maximum(v.x(), 0.0f)
-                       : (clipped01 ? v.x() : dr::clip(v.x(), 0.0f, 1.0f)));
-  }
-  return srgb_.Upsample(
-      ClampColor(Color3f(dr::head<3>(v)), slot.unbounded, clipped01),
-      wavelengths, slot.unbounded);
 }
 
 template <typename Float, typename Spectrum>
-void MtlxEvaluator<Float, Spectrum>::TraverseCb(
-    void* payload, const drjit::TraverseVisitor& cb) {
+void Evaluator<Float, Spectrum>::TraverseCb(void* payload,
+                                            const drjit::TraverseVisitor& cb) {
   DR_TRAVERSE_MEMBER(inputs_)
-  DR_TRAVERSE_MEMBER(opaques_)
+  DR_TRAVERSE_MEMBER(params_)
   DR_TRAVERSE_MEMBER(uniform_scalars_)
-  if constexpr (is_spectral_v<Spectrum>) {
-    DR_TRAVERSE_MEMBER(uniform_specs_)
-  }
   srgb_.TraverseCb(payload, cb);
-  prog_.TraverseState(payload, cb);
+  TraverseProgramState(prog_, payload, cb);
 }
 
-MI_INSTANTIATE_CLASS(MtlxEvaluator)
+MI_INSTANTIATE_CLASS(Evaluator)
 
 void RegisterMaterialXExprTexture() {
   static const bool registered = [] {

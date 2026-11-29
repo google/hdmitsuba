@@ -2049,3 +2049,34 @@ def test_bsdf_freeze_traverse_and_ad(variants: tuple[str, str]) -> None:
     ) / (2.0 * eps)
     assert dr.allclose(grad, fd, rtol=5e-3, atol=1e-4)
     assert dr.all(dr.abs(grad) > 1e-4)
+
+
+def test_layered_conductor_mix_albedo_and_sampling() -> None:
+  """Verifies conductor under Layer(Mix(Conductor, Dielectric), Diffuse)."""
+  cond = _compile_bsdf('ND_conductor_bsdf', **_CONDUCTOR_KW)
+  layered = _compile_bsdf(
+      'ND_layer_bsdf',
+      top=(
+          'ND_mix_bsdf',
+          {
+              'fg': ('ND_conductor_bsdf', _CONDUCTOR_KW),
+              'bg': ('ND_dielectric_bsdf', _diel_kw('R', 0.1, ior=1.0)),
+              'mix': 0.5,
+          },
+      ),
+      base=('ND_oren_nayar_diffuse_bsdf', {'color': (0.4, 0.5, 0.6)}),
+  )
+  si = mtlx.make_test_si(wi=(0.3, 0.0, 0.9539392))
+  cond_feat = cond.eval_features(si)
+  feat = layered.eval_features(si)
+  assert dr.allclose(
+      feat.specular_reflectance, 0.5 * cond_feat.specular_reflectance, rtol=1e-5
+  )
+  glossy_ctx = mi.BSDFContext(
+      mi.TransportMode.Radiance, mi.BSDFFlags.GlossyReflection
+  )
+  bs, weight = layered.sample(glossy_ctx, si, 0.25, mi.Point2f(0.4, 0.6))
+  assert dr.all(bs.pdf > 0.0)
+  val, pdf = layered.eval_pdf(glossy_ctx, si, bs.wo)
+  assert dr.allclose(bs.pdf, pdf, rtol=1e-5)
+  assert dr.allclose(weight * pdf, val, rtol=1e-5)

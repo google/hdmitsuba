@@ -28,10 +28,13 @@ add_library(hdMitsuba SHARED
   instancer.cc
   materialx/bsdf.cc
   materialx/compiler.cc
+  materialx/document_builder.cc
   materialx/evaluator.cc
   materialx/expr_lower.cc
+  materialx/graph_resolver.cc
+  materialx/ir_builder.cc
   materialx/optimizer.cc
-  materialx/translator.cc
+  materialx/shader_lower.cc
   mesh.cc
   mesh/geometry_processor.cc
   mesh/subdivision.cc

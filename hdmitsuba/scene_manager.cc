@@ -1095,16 +1095,12 @@ class SceneModel final : public SceneManager {
     if (pending_specs.empty()) return;
 
     // Discover and pre-load all textures in parallel for reuse, keeping any
-    // flattened MaterialX networks for the build pass below.
-    absl::flat_hash_map<SdfPath, std::shared_ptr<const PreparedMaterialX>,
-                        SdfPath::Hash>
-        prepared_mtlx;
+    // lowered MaterialX networks for the build pass below.
+    absl::flat_hash_map<SdfPath, LoweredMaterialX, SdfPath::Hash> lowered_mtlx;
     absl::flat_hash_set<TextureKey> keys;
     for (const MaterialSpec* spec : pending_specs) {
-      if (auto prepared = DiscoverTextures(
-              spec->id, spec->network2,
-              [&](const TextureKey& key) { keys.insert(key); })) {
-        prepared_mtlx.emplace(spec->id, std::move(prepared));
+      if (auto lowered = DiscoverTextures(spec->id, spec->network2, keys)) {
+        lowered_mtlx.emplace(spec->id, std::move(*lowered));
       }
     }
     texture_cache_.Preload(keys);
@@ -1112,10 +1108,10 @@ class SceneModel final : public SceneManager {
     ParallelCommit<decltype(material_specs_), TranslatedMaterial>(
         material_specs_,
         [&](MaterialSpec* spec, TranslatedMaterial& res) {
-          auto it = prepared_mtlx.find(spec->id);
+          auto it = lowered_mtlx.find(spec->id);
           res = PrimTranslator::BuildMaterial(
               *spec, texture_cache_,
-              it != prepared_mtlx.end() ? it->second.get() : nullptr);
+              it != lowered_mtlx.end() ? &it->second : nullptr);
         },
         [&](MaterialSpec* spec, TranslatedMaterial& trans) {
           if (auto* bsdf = dynamic_cast<BSDF*>(trans.bsdf.get())) {

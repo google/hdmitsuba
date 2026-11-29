@@ -309,9 +309,7 @@ bool EvalPureOp(const Node& node, const Vector<Float, 4>* a,
   auto xy = [](const Val& v) -> Vector<Float, 2> { return dr::head<2>(v); };
   auto xyz = [](const Val& v) -> Vector<Float, 3> { return dr::head<3>(v); };
   auto val2 = [](const auto& v) { return Val(v.x(), v.y(), 0.0f, 0.0f); };
-  auto val3 = [](const auto& v, const Float& w = 0.0f) {
-    return Val(v.x(), v.y(), v.z(), w);
-  };
+  auto val3 = [](const auto& v) { return Val(v.x(), v.y(), v.z(), 0.0f); };
 
   if (ElementwiseArity(node.op) != 0) {
     out = EvalElementwise<Float>(node.op, node.channels, a);
@@ -319,15 +317,11 @@ bool EvalPureOp(const Node& node, const Vector<Float, 4>* a,
   }
   uint16_t imm = node.imm;
   switch (node.op) {
-    case Op::Rgb:
-      out = Val(a[0].x(), a[1].x(), a[2].x(), 0.0f);
+    case Op::MakeVec: {
+      out = Val(0.0f);
+      for (uint8_t c = 0; c < node.arity; ++c) out[c] = a[c].x();
       return true;
-    case Op::Vec2:
-      out = Val(a[0].x(), a[1].x(), 0.0f, 0.0f);
-      return true;
-    case Op::Vec4:
-      out = val3(a[0], a[1].x());
-      return true;
+    }
     case Op::Chan:
       out = Val(a[0].entry(imm));
       return true;

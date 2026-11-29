@@ -40,13 +40,16 @@ contributors). See [README.md](README.md) for build and test instructions and
     statically disabled branches explicitly since `dr::none_or<false>` does not
     short-circuit in JIT variants.
 *   **MaterialX (`hdmitsuba/materialx/`):**
-    *   Use `namespace mitsuba::mtlx` (or `::detail`) for runtime/IR files and
-        `PXR_NAMESPACE_OPEN_SCOPE` for USD-facing files (`compiler.*`,
-        `translator.*`).
-    *   Keep `MtlxValueProgram` single-output flat SSA (`Node -> Val`),
-        separated from `MtlxBsdfProgram` (`closures[]`); bottom-up rewrites live
-        in `IrBuilder::Emit`, whole-graph passes (`SimplifyClosures`,
-        `PruneAndSchedule`, `Verify*`, `Dump*`) live in `optimizer.cc`.
+    *   Use `namespace mitsuba::mtlx` (or `::detail`) for runtime/IR files
+        (`program.h`, `ir_builder.*`, `optimizer.*`, `evaluator.*`, `bsdf.cc`,
+        `bsdf_detail.h`) and `PXR_NAMESPACE_OPEN_SCOPE` for USD/MaterialX-facing
+        files (`document_builder.*`, `graph_resolver.*`, `expr_lower.*`,
+        `shader_lower.*`, `compiler.*`).
+    *   Follow [hdmitsuba/materialx/ir_spec.md](hdmitsuba/materialx/ir_spec.md):
+        keep a single unified flat SSA IR (`Program`) with op metadata in
+        `kOpInfo[]`; bottom-up rewrites live in `IrBuilder::Emit`, pure IR
+        passes (`SimplifyClosures`, `ExpandClosureParams`, `PruneAndSchedule`,
+        `VerifyProgram`, `DumpProgram`) live in `optimizer.cc`.
     *   All BSDF lobe kernels in `bsdf_detail.h` are free functions
         (`detail::<Lobe>*`); only lobes with cached per-hit precomputation
         define a plain `<Lobe>Params` data struct (no methods), and `>2`-field

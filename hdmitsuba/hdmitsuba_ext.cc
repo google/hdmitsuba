@@ -60,7 +60,7 @@
 #include <pxr/usd/usdSkel/utils.h>
 
 #include "hdmitsuba/ies_emitter.h"
-#include "hdmitsuba/materialx/translator.h"
+#include "hdmitsuba/materialx/compiler.h"
 #include "hdmitsuba/mesh/displacement.h"
 #include "hdmitsuba/mesh/geometry_processor.h"
 #include "hdmitsuba/mesh/subdivision.h"

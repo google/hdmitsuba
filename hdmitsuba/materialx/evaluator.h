@@ -14,12 +14,13 @@
 
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include <absl/container/inlined_vector.h>
+#include <absl/types/span.h>
 #include <mitsuba/core/object.h>
 #include <mitsuba/core/properties.h>
 #include <mitsuba/core/spectrum.h>
@@ -32,11 +33,11 @@
 
 namespace mitsuba::mtlx {
 
-// Evaluates a flat SSA `MtlxValueProgram` for the variant `Float`/`Spectrum`,
-// given its texture inputs. Used standalone by `MtlxExprTexture` and embedded
-// by `MtlxBsdf`.
+// Evaluates the value bands `[0 .. surface_end)` and `regions` of a scheduled
+// flat SSA `Program` for the variant `Float`/`Spectrum`, given its texture
+// inputs. Used standalone by `MtlxExprTexture` and embedded by `MtlxBsdf`.
 template <typename Float, typename Spectrum>
-class MtlxEvaluator {
+class Evaluator {
  public:
   MI_IMPORT_TYPES(Texture)
   // Values have up to four channels. A 1-channel value is replicated to all
@@ -54,10 +55,10 @@ class MtlxEvaluator {
   };
 
   // Per-query evaluation buffers shared across the opacity and surface stages
-  // of a BSDF query. Only varying nodes (`main_end - uniform_end`) are stored
-  // per ray; uniform nodes `[0 .. uniform_end)` live in `uniform_scalars_`
-  // (except under AD on `opaques_`, where width-1 attached values are stored
-  // in `uniform_vals`).
+  // of a BSDF query. Only varying nodes (`surface_end - uniform_end`) are
+  // stored per ray; uniform nodes `[0 .. uniform_end)` live in
+  // `uniform_scalars_` (except under AD on `params_`, where width-1 attached
+  // values are stored in `uniform_vals`).
   struct EvalState {
     absl::InlinedVector<Val, 32> uniform_vals;
     absl::InlinedVector<Val, 64> varying_vals;
@@ -66,30 +67,21 @@ class MtlxEvaluator {
     bool uniform_ready = false;
   };
 
-  void Compile(const Properties& props);
-  void Compile(const Properties& props, MtlxValueProgram prog);
-  // Registers a deduplicated spectrum slot (loading the sRGB LUT and reserving
-  // a hoisted uniform slot when spatially invariant on spectral variants).
-  // Call `FinalizeUniforms()` once all slots are registered.
-  int AddSpectrum(ValueId id, bool unbounded = false);
-  size_t NumSpectra() const { return spec_slots_.size(); }
-  void FinalizeUniforms();
+  void Init(const Properties& props);
 
-  const MtlxValueProgram& Program() const { return prog_; }
+  const Program& GetProgram() const { return prog_; }
   void Traverse(TraversalCallback* cb);
   void ParametersChanged();
   std::string ToString() const;
   bool IsSpatiallyVarying() const;
 
-  Val ReadVal(ValueId id, const EvalState& state) const;
-  UnpolarizedSpectrum EvalSpectrum(size_t slot_idx,
-                                   const Wavelength& wavelengths,
+  Val ReadVal(NodeId id, const EvalState& state) const;
+  UnpolarizedSpectrum EvalSpectrum(NodeId id, const Wavelength& wavelengths,
                                    const EvalState& state) const;
-  Val EvalOpacity(ValueId opacity_root, const SurfaceInteraction3f& si,
-                  Mask active, EvalState& state) const;
+  Float EvalOpacity(const SurfaceInteraction3f& si, Mask active,
+                    EvalState& state) const;
   void EvalSurface(const SurfaceInteraction3f& si, Mask active,
                    EvalState& state) const;
-  Val EvalExpr(const SurfaceInteraction3f& si, Mask active) const;
 
   // Returns the luminance of 3-channel results, like Mitsuba's `bitmap`.
   Float Eval1(const SurfaceInteraction3f& si, Mask active) const;
@@ -98,50 +90,49 @@ class MtlxEvaluator {
   void TraverseCb(void* payload, const drjit::TraverseVisitor& cb);
 
  private:
-  struct SpecSlot {
-    ValueId value;
-    bool unbounded;
-    // Index into `uniform_specs_` for spatially-invariant non-scalar spectral
-    // slots, or -1 otherwise.
-    int uniform_spec_idx = -1;
-  };
-
-  struct UniformSpec {
-    dr::Array<Float, 3> coeff;
-    Float scale;
-    DRJIT_STRUCT(UniformSpec, coeff, scale)
-  };
-
   struct EvalFrame {
-    Val* out_vals;
+    absl::Span<Val> out_vals;
     const Val* uniform_vals;
     EvalScratch& scratch;
+    bool skip_to_spectrum = false;
   };
 
-  bool HasOpaqueGrad() const;
-  Val LoadUniform(ValueId id) const;
+  bool HasParamGrad() const;
+  Val LoadUniform(NodeId id) const;
+  Val ReadFromFrame(NodeId id, const EvalFrame& frame) const;
   void UpdateUniformState();
-  void EvalUniformNodes(absl::InlinedVector<Val, 32>& uvals) const;
+  absl::InlinedVector<Val, 32> EvalUniformNodes(
+      bool skip_to_spectrum = false) const;
   void EvalUntil(uint32_t end, const SurfaceInteraction3f& si, Mask active,
                  EvalState& state) const;
-  void EvalRange(uint32_t begin, uint32_t end, uint32_t base_offset,
-                 EvalFrame& frame, const SurfaceInteraction3f& si,
-                 Mask active) const;
+  void EvalRange(absl::Span<const Node> nodes,
+                 absl::Span<const NodeId> extra_args, uint32_t begin,
+                 uint32_t end, uint32_t out_offset, EvalFrame& frame,
+                 const SurfaceInteraction3f& si, Mask active) const;
 
-  MtlxValueProgram prog_;
+  Program prog_;
   std::vector<ref<Texture>> inputs_;
-  // Opaque scalars (`dr::opaque`), passed as kernel inputs rather than
-  // literals.
-  std::vector<Float> opaques_;
-  // Hoisted size-1 evaluated spatially-invariant scalars.
+  // Runtime scalar parameters (`dr::opaque`), passed as kernel inputs rather
+  // than literals.
+  std::vector<Float> params_;
+  // Hoisted size-1 evaluated spatially-invariant scalars (including hoisted
+  // `Op::ToSpectrum` polynomial coefficients on spectral variants).
   std::vector<Float> uniform_scalars_;
-  // Deduplicated spectral slots and hoisted detached upsampling coefficients
-  // (spectral variants only).
-  std::vector<SpecSlot> spec_slots_;
-  std::vector<UniformSpec> uniform_specs_;
   // Precomputed finite-difference UV step per `HeightToNormal` region.
   std::vector<ScalarPoint2f> region_eps_;
+  // Whether each `HeightToNormal` region reads any hoisted uniform node
+  // (`uniform_offsets[id] != kNoUniformScalar`), requiring uniform
+  // re-evaluation inside its `while_loop` under AD.
+  std::vector<uint8_t> region_uses_hoisted_uniform_;
   detail::SrgbUpsampler<Float, Spectrum> srgb_;
 };
+
+// Registers the `materialx_expr` texture and `materialx_bsdf` BSDF with
+// Mitsuba's plugin manager. Idempotent and thread-safe. Must be called before
+// creating the corresponding plugin; deliberately not done in a static
+// initializer to avoid depending on the initialization order of Mitsuba's
+// `PluginManager` singleton.
+void RegisterMaterialXExprTexture();
+void RegisterMaterialXBsdf();
 
 }  // namespace mitsuba::mtlx

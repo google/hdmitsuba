@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -87,7 +88,7 @@
 #include "hdmitsuba/debug_codes.h"
 #include "hdmitsuba/ies_emitter.h"
 #include "hdmitsuba/material.h"
-#include "hdmitsuba/materialx/translator.h"
+#include "hdmitsuba/materialx/compiler.h"
 #include "hdmitsuba/motion.h"
 #include "hdmitsuba/plugin_builder.h"
 #include "hdmitsuba/spec_types.h"
@@ -187,39 +188,9 @@ bool IsTexturedPreviewSurfaceInput(const TfToken& input_name) {
 
 }  // namespace
 
-std::pair<const HdMaterialConnection2*, int> FindTerminalConnection(
-    const HdMaterialNetwork2& network, const TfToken& terminal) {
-  const TfTokenVector contexts = GetMaterialRenderContexts();
-  for (size_t i = 0; i < contexts.size(); ++i) {
-    TfToken key = contexts[i].IsEmpty()
-                      ? terminal
-                      : TfToken(SdfPath::JoinIdentifier(contexts[i], terminal));
-    auto it = network.terminals.find(key);
-    if (it == network.terminals.end() || it->second.upstreamNode.IsEmpty()) {
-      continue;
-    }
-    const HdMaterialConnection2* conn = &it->second;
-    if (terminal == HdMaterialTerminalTokens->displacement) {
-      auto node_it = network.nodes.find(conn->upstreamNode);
-      if (node_it != network.nodes.end() &&
-          node_it->second.nodeTypeId == TfToken("UsdPreviewSurface")) {
-        auto conn_it =
-            node_it->second.inputConnections.find(TfToken("displacement"));
-        if (conn_it == node_it->second.inputConnections.end() ||
-            conn_it->second.empty()) {
-          return {nullptr, 0};
-        }
-        conn = &conn_it->second[0];
-      }
-    }
-    return {conn, static_cast<int>(contexts.size() - i)};
-  }
-  return {nullptr, 0};
-}
-
-std::shared_ptr<const PreparedMaterialX> DiscoverTextures(
+std::optional<LoweredMaterialX> DiscoverTextures(
     const SdfPath& id, const HdMaterialNetwork2& network,
-    const std::function<void(const TextureKey& tex_key)>& callback) {
+    absl::flat_hash_set<TextureKey>& texture_keys) {
   absl::flat_hash_set<SdfPath, SdfPath::Hash> visited_nodes;
   std::function<void(const HdMaterialConnection2&, const TfToken&)> visit =
       [&](const HdMaterialConnection2& conn, const TfToken& input_name) {
@@ -233,7 +204,7 @@ std::shared_ptr<const PreparedMaterialX> DiscoverTextures(
           // intentionally not deduplicated via visited_nodes.
           if (auto key_opt = ExtractTextureKey(network, node, input_name,
                                                conn.upstreamOutputName)) {
-            callback(*key_opt);
+            texture_keys.insert(*key_opt);
           }
           return;
         }
@@ -257,20 +228,24 @@ std::shared_ptr<const PreparedMaterialX> DiscoverTextures(
         }
       };
 
-  auto prepared = PrepareMaterialXNetwork(id, network, callback);
+  std::optional<LoweredMaterialX> lowered = LowerMaterialXNetwork(id, network);
+  if (lowered) {
+    texture_keys.insert(lowered->texture_keys.begin(),
+                        lowered->texture_keys.end());
+  }
   auto visit_terminal = [&](const TfToken& terminal) {
     if (const auto* conn = FindTerminalConnection(network, terminal).first) {
       visit(*conn, terminal);
     }
   };
-  if (!prepared || !HasMaterialXSurface(*prepared)) {
+  if (!lowered || !lowered->has_surface) {
     visit_terminal(HdMaterialTerminalTokens->surface);
   }
-  if (!prepared || !HasMaterialXDisplacement(*prepared)) {
+  if (!lowered || !lowered->has_displacement) {
     visit_terminal(HdMaterialTerminalTokens->displacement);
   }
   visit_terminal(HdMaterialTerminalTokens->volume);
-  return prepared;
+  return lowered;
 }
 
 namespace {
@@ -725,15 +700,15 @@ mitsuba::ref<mitsuba::Object> CreateMaterialEmitter(mitsuba::Properties props,
 MI_VARIANT TranslatedMaterial PrimTranslator<Float, Spectrum>::BuildMaterial(
     const MaterialSpec& spec,
     const TextureCache<Float, Spectrum>& texture_cache,
-    const PreparedMaterialX* prepared_mtlx) {
+    const LoweredMaterialX* lowered_mtlx) {
   TranslatedMaterial res;
   const HdMaterialNetwork2& network2 = spec.network2;
   const std::string id_str = spec.id.GetAsString();
   absl::flat_hash_map<SdfPath, mitsuba::ref<mitsuba::Object>, SdfPath::Hash>
       cache;
 
-  bool mtlx_surf = prepared_mtlx && HasMaterialXSurface(*prepared_mtlx);
-  bool mtlx_disp = prepared_mtlx && HasMaterialXDisplacement(*prepared_mtlx);
+  bool mtlx_surf = lowered_mtlx && lowered_mtlx->has_surface;
+  bool mtlx_disp = lowered_mtlx && lowered_mtlx->has_displacement;
   if (!mtlx_surf) {
     if (const auto* surf_conn =
             FindTerminalConnection(network2, HdMaterialTerminalTokens->surface)
@@ -751,9 +726,9 @@ MI_VARIANT TranslatedMaterial PrimTranslator<Float, Spectrum>::BuildMaterial(
       }
     }
   }
-  if (prepared_mtlx) {
-    TranslatedMaterial mtlx = TranslateMaterialXNetwork(
-        spec.id, *prepared_mtlx,
+  if (lowered_mtlx) {
+    TranslatedMaterial mtlx = CompileMaterialXNetwork(
+        spec.id, *lowered_mtlx,
         [&](const TextureKey& key) { return texture_cache.Find(key); },
         mitsuba::BSDF<Float, Spectrum>::Variant);
     if (mtlx_surf) {
