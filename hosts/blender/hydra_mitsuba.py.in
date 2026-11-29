@@ -22,10 +22,12 @@ import bpy
 _INTEGRATOR_ITEMS = [
     ("path", "Path Tracer (path)", ""),
     ("volpath", "Volumetric Path Tracer (volpath)", ""),
+    ("volpathmis", "Volumetric Path Tracer MIS (volpathmis)", ""),
     ("direct", "Direct Illumination (direct)", ""),
     ("ptracer", "Particle Tracer (ptracer)", ""),
-    ("ao", "Ambient Occlusion (ao)", ""),
 ]
+
+_DEPTH_INTEGRATORS = frozenset({"path", "volpath", "volpathmis", "ptracer"})
 
 _SAMPLER_ITEMS = [
     ("independent", "Independent", ""),
@@ -106,6 +108,20 @@ class MitsubaSceneProperties(bpy.types.PropertyGroup):
   integrator_type: bpy.props.EnumProperty(
       name="Integrator", items=_INTEGRATOR_ITEMS, default="path"
   )
+  max_depth: bpy.props.IntProperty(
+      name="Max Depth",
+      description="Maximum path length (-1 for unlimited)",
+      default=12,
+      min=-1,
+      soft_max=64,
+  )
+  rr_depth: bpy.props.IntProperty(
+      name="RR Depth",
+      description="Path depth at which Russian roulette termination begins",
+      default=2,
+      min=1,
+      soft_max=64,
+  )
   variant: bpy.props.EnumProperty(
       name="Variant", items=_VARIANT_ITEMS, default="AUTO"
   )
@@ -132,6 +148,8 @@ class MitsubaHydraRenderEngine(bpy.types.HydraRenderEngine):
     if engine_type == "PREVIEW":
       return {
           "mitsuba:sampler:sample_count": 16,
+          "mitsuba:integrator:max_depth": 8,
+          "mitsuba:integrator:rr_depth": 2,
           "mitsuba:denoise": True,
           "enableInteractive": False,
           "aovToken:Combined": "color",
@@ -151,6 +169,9 @@ class MitsubaHydraRenderEngine(bpy.types.HydraRenderEngine):
         "mitsuba:use_kernel_freezing": props.use_kernel_freezing,
         "enableInteractive": True if is_viewport else sampling.use_progressive,
     }
+    if props.integrator_type in _DEPTH_INTEGRATORS:
+      result["mitsuba:integrator:max_depth"] = props.max_depth
+      result["mitsuba:integrator:rr_depth"] = props.rr_depth
     if props.variant != "AUTO":
       result["mitsuba:variant"] = props.variant
     if not is_viewport:
@@ -218,6 +239,23 @@ class MITSUBA_HYDRA_RENDER_PT_sampling_render(_MitsubaPanel):
     layout.prop(settings, "denoise")
 
 
+class MITSUBA_HYDRA_RENDER_PT_light_paths(_MitsubaPanel):
+  bl_label = "Light Paths"
+
+  @classmethod
+  def poll(cls, context):
+    return (
+        super().poll(context)
+        and context.scene.hydra_mitsuba.integrator_type in _DEPTH_INTEGRATORS
+    )
+
+  def draw(self, context):
+    layout = self._split_layout()
+    props = context.scene.hydra_mitsuba
+    layout.prop(props, "max_depth")
+    layout.prop(props, "rr_depth")
+
+
 class MITSUBA_HYDRA_RENDER_PT_mitsuba(_MitsubaPanel):
   bl_label = "Mitsuba"
   bl_options = {"DEFAULT_CLOSED"}
@@ -283,6 +321,7 @@ _register_classes, _unregister_classes = bpy.utils.register_classes_factory((
     MITSUBA_HYDRA_RENDER_PT_sampling,
     MITSUBA_HYDRA_RENDER_PT_sampling_viewport,
     MITSUBA_HYDRA_RENDER_PT_sampling_render,
+    MITSUBA_HYDRA_RENDER_PT_light_paths,
     MITSUBA_HYDRA_RENDER_PT_mitsuba,
     MITSUBA_HYDRA_RENDER_PT_passes,
 ))

@@ -86,11 +86,11 @@
         parmtag { "usdvaluetype"   "string" }
         help    "Mitsuba integrator plugin type."
         menureplace {
-            "path"    "Path Tracer (path)"
-            "volpath" "Volumetric Path Tracer (volpath)"
-            "direct"  "Direct Illumination (direct)"
-            "ptracer" "Particle Tracer (ptracer)"
-            "ao"      "Ambient Occlusion (ao)"
+            "path"       "Path Tracer (path)"
+            "volpath"    "Volumetric Path Tracer (volpath)"
+            "volpathmis" "Volumetric Path Tracer MIS (volpathmis)"
+            "direct"     "Direct Illumination (direct)"
+            "ptracer"    "Particle Tracer (ptracer)"
         }
     }
 

@@ -176,7 +176,7 @@ mkdir -p ~/Library/Application\ Support/Blender/5.3/scripts/startup
 cp build-blender/hydra_mitsuba.py ~/Library/Application\ Support/Blender/5.3/scripts/startup/
 ```
 
-Launch Blender, select **Hydra Mitsuba** under **Render Properties $\rightarrow$ Render Engine**, and switch the 3D Viewport to **Rendered** shading (or press **F12** for a final render). Viewport and final render sampling settings (samples, denoising, progressive/batch mode) and Mitsuba options (integrator, variant, seed, kernel freezing) are exposed in **Render Properties**. On macOS, use `metal_ad_rgb` (default) or `scalar_*` rather than `llvm_*`, as Blender's bundled `liboslexec.dylib` exports LLVM symbols that conflict with Dr.Jit's dynamic `libLLVM`.
+Launch Blender, select **Hydra Mitsuba** under **Render Properties $\rightarrow$ Render Engine**, and switch the 3D Viewport to **Rendered** shading (or press **F12** for a final render). Viewport and final render sampling settings (samples, denoising, progressive/batch mode), Light Paths (`max_depth`, `rr_depth`), and Mitsuba options (integrator, variant, seed, kernel freezing) are exposed in **Render Properties**. On macOS, use `metal_ad_rgb` (default) or `scalar_*` rather than `llvm_*`, as Blender's bundled `liboslexec.dylib` exports LLVM symbols that conflict with Dr.Jit's dynamic `libLLVM`.
 
 ## Static Type Checking (Pyrefly)
 
