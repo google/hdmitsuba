@@ -332,15 +332,15 @@ template <typename Float, typename Spectrum>
 typename MtlxEvaluator<Float, Spectrum>::Val
 MtlxEvaluator<Float, Spectrum>::LoadUniform(ValueId id) const {
   const Node& n = prog_.nodes[id];
-  if (n.op == Op::Const) {
-    return Val(static_cast<ScalarFloat>(prog_.consts[n.imm]));
-  }
   if (n.op == Op::Opaque) return Val(opaques_[n.imm]);
   uint32_t off = prog_.uniform_offsets[id];
-  if (n.channels == 1) return Val(uniform_scalars_[off]);
-  Val out(0.0f);
-  for (uint8_t c = 0; c < n.channels; ++c) out[c] = uniform_scalars_[off + c];
-  return out;
+  if (off != kNoUniformScalar) {
+    if (n.channels == 1) return Val(uniform_scalars_[off]);
+    Val out(0.0f);
+    for (uint8_t c = 0; c < n.channels; ++c) out[c] = uniform_scalars_[off + c];
+    return out;
+  }
+  return Val(static_cast<ScalarFloat>(prog_.consts[n.imm]));
 }
 
 template <typename Float, typename Spectrum>
@@ -512,6 +512,8 @@ void MtlxEvaluator<Float, Spectrum>::EvalRange(uint32_t begin, uint32_t end,
       case Op::SampleInputUV:
         if (!frame.scratch.si_uv) {
           frame.scratch.si_uv.emplace(dr::zeros<SurfaceInteraction3f>());
+          frame.scratch.si_uv->footprint = si.footprint;
+          frame.scratch.si_uv->footprint_scale = si.footprint_scale;
         }
         frame.scratch.si_uv->uv = Point2f(a[0].x(), a[1].x());
         out = eval_input(imm, mono, *frame.scratch.si_uv);

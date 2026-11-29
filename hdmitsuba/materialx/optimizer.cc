@@ -432,12 +432,43 @@ OptimizeResult PruneAndSchedule(MtlxValueProgram& prog, MtlxBsdfProgram* bsdf) {
     if (live_region[k]) region_remap[k] = next_region++;
   }
 
+  auto hoisted_arg = [](const Node& n) -> int {
+    if (n.op == Op::NormalMap) return 1;
+    if (n.op == Op::HeightToNormal) return 0;
+    return -1;
+  };
+  uint32_t hoisted_const_begin = kMaxImm;
+  ValueId hoisted_zero = kInvalidValue;
+  ValueId hoisted_one = kInvalidValue;
+  auto hoist_unit_const = [&](ValueId id) -> ValueId {
+    if (id == kInvalidValue || id >= hoisted_const_begin) return id;
+    const Node& n = out.nodes[id];
+    if (n.op != Op::Const) return id;
+    double v = out.consts[n.imm];
+    if (v != 0.0 && v != 1.0) return id;
+    ValueId& slot = (v == 0.0) ? hoisted_zero : hoisted_one;
+    if (slot == kInvalidValue) {
+      if (out.nodes.size() >= kMaxImm) {
+        throw std::runtime_error("materialx_expr: too many SSA nodes");
+      }
+      slot = static_cast<ValueId>(out.nodes.size());
+      out.nodes.push_back(n);
+    }
+    return slot;
+  };
+
   auto emit = [&](uint32_t i) -> ValueId {
     const Node& n = prog.nodes[i];
     if (n.op == Op::Const) return b.Const(prog.consts[n.imm]);
     if (n.op == Op::Opaque) return b.OpaqueRef(n.imm);
     absl::InlinedVector<ValueId, 8> args;
-    for (ValueId a : NodeArgs(n, prog.extra_args)) args.push_back(remap[a]);
+    int hoist_j = varying[i] ? hoisted_arg(n) : -1;
+    auto orig_args = NodeArgs(n, prog.extra_args);
+    for (size_t j = 0; j < orig_args.size(); ++j) {
+      ValueId a = remap[orig_args[j]];
+      if (static_cast<int>(j) == hoist_j) a = hoist_unit_const(a);
+      args.push_back(a);
+    }
     uint16_t imm = n.op == Op::HeightToNormal ? region_remap[n.imm] : n.imm;
     return b.EmitRaw(n.op, args, imm, n.channels, n.flags);
   };
@@ -449,6 +480,28 @@ OptimizeResult PruneAndSchedule(MtlxValueProgram& prog, MtlxBsdfProgram* bsdf) {
     if (!live_region[k]) continue;
     for (uint32_t i = prog.regions[k].begin; i < prog.regions[k].end; ++i) {
       if (live[i] && !varying[i]) remap[i] = emit(i);
+    }
+  }
+  // Clone literal 0.0/1.0 `Op::Const` operands used in parameter slots where
+  // boundary values should deduplicate with interior values (`NormalMap` /
+  // `HeightToNormal` scale, microfacet roughness) into dedicated uniform nodes
+  // so shared literal 0.0/1.0 elsewhere (e.g. Lambertian `OrenNayarDiffuse`
+  // roughness, unit weights) keep folding algebraically.
+  hoisted_const_begin = static_cast<uint32_t>(out.nodes.size());
+  for (uint32_t i = 0; i < prog.nodes.size(); ++i) {
+    if (!live[i] || !varying[i]) continue;
+    int j = hoisted_arg(prog.nodes[i]);
+    if (j >= 0) {
+      (void)hoist_unit_const(
+          remap[NodeArgs(prog.nodes[i], prog.extra_args)[j]]);
+    }
+  }
+  if (bsdf) {
+    for (const ClosureNode& c : bsdf->closures) {
+      if (c.op == ClosureOp::Dielectric || c.op == ClosureOp::Conductor ||
+          c.op == ClosureOp::GeneralizedSchlick) {
+        (void)hoist_unit_const(remap[c.microfacet.roughness]);
+      }
     }
   }
   out.uniform_end = static_cast<uint32_t>(out.nodes.size());
@@ -485,6 +538,10 @@ OptimizeResult PruneAndSchedule(MtlxValueProgram& prog, MtlxBsdfProgram* bsdf) {
     }
     for (ClosureNode& c : bsdf->closures) {
       ForEachClosureValueId(c, [&](ValueId& id) { id = remap[id]; });
+      if (c.op == ClosureOp::Dielectric || c.op == ClosureOp::Conductor ||
+          c.op == ClosureOp::GeneralizedSchlick) {
+        c.microfacet.roughness = hoist_unit_const(c.microfacet.roughness);
+      }
     }
   }
 
@@ -531,7 +588,12 @@ OptimizeResult PruneAndSchedule(MtlxValueProgram& prog, MtlxBsdfProgram* bsdf) {
     }
   }
 
-  // Pack only computed uniform values read outside `[0 .. uniform_end)`.
+  // Pack uniform values read outside `[0 .. uniform_end)` into opaque
+  // `uniform_scalars_` so instances differing only in constant parameter values
+  // (e.g. IOR, roughness, normal scale, UV scale/offset) deduplicate in Dr.Jit
+  // vcalls. Keep literal 0.0 and 1.0 outside `[hoisted_const_begin ..
+  // uniform_end)` so algebraic folds (Lambertian `OrenNayarDiffuse`, unit
+  // weights, `Clip(x, 0, 1)`) stay intact.
   std::vector<uint8_t> escaped(out.uniform_end, 0);
   auto mark_esc = [&](ValueId id) {
     if (id != kInvalidValue && id < out.uniform_end) escaped[id] = 1;
@@ -549,7 +611,11 @@ OptimizeResult PruneAndSchedule(MtlxValueProgram& prog, MtlxBsdfProgram* bsdf) {
   out.uniform_offsets.assign(out.uniform_end, kNoUniformScalar);
   for (uint32_t u = 0; u < out.uniform_end; ++u) {
     Op op = out.nodes[u].op;
-    if (!escaped[u] || op == Op::Const || op == Op::Opaque) continue;
+    if (!escaped[u] || op == Op::Opaque) continue;
+    if (op == Op::Const && u < hoisted_const_begin) {
+      double v = out.consts[out.nodes[u].imm];
+      if (v == 0.0 || v == 1.0) continue;
+    }
     out.uniform_offsets[u] = out.uniform_scalar_count;
     out.uniform_scalar_count += out.nodes[u].channels;
   }

@@ -532,21 +532,64 @@ TextureKey MakeAlphaKey(TextureKey key) {
 
 bool CollectLiveImages(const mtlx::MtlxValueProgram& prog,
                        const mtlx::MtlxBsdfProgram* bsdf,
-                       absl::Span<const SymbolicImage> images,
+                       std::vector<SymbolicImage>& images,
                        const std::function<void(const TextureKey&)>& callback) {
   if (images.empty()) return false;
   mtlx::LiveMask live = mtlx::ComputeLiveMask(prog, bsdf);
-  std::vector<uint8_t> live_img(images.size(), 0);
-  bool any_live = false;
+  // Track consumers per image: -2 = dead, 0..3 = only `Op::Chan(k)`,
+  // -1 = multi-channel or non-`Chan` consumer.
+  std::vector<int> img_single_ch(images.size(), -2);
+  auto record_use = [&](ValueId id, int ch) {
+    if (id == kInvalidValue || !live.node[id] ||
+        prog.nodes[id].op != mtlx::Op::SampleInput) {
+      return;
+    }
+    int& slot = img_single_ch[prog.nodes[id].imm];
+    if (ch < 0 || ch > 3) {
+      slot = -1;
+    } else if (slot == -2) {
+      slot = ch;
+    } else if (slot != ch) {
+      slot = -1;
+    }
+  };
   for (size_t i = 0; i < prog.nodes.size(); ++i) {
-    if (live.node[i] && prog.nodes[i].op == mtlx::Op::SampleInput) {
-      live_img[prog.nodes[i].imm] = 1;
-      any_live = true;
+    if (!live.node[i]) continue;
+    const mtlx::Node& n = prog.nodes[i];
+    if (n.op == mtlx::Op::Chan) {
+      record_use(n.args[0], static_cast<int>(n.imm));
+    } else {
+      for (ValueId a : mtlx::NodeArgs(n, prog.extra_args)) record_use(a, -1);
     }
   }
+  record_use(prog.result_root, -1);
+  if (bsdf) {
+    record_use(bsdf->opacity_root, -1);
+    for (const mtlx::ClosureNode& c : bsdf->closures) {
+      mtlx::ForEachClosureValueId(c, [&](ValueId id) { record_use(id, -1); });
+    }
+  }
+  for (const mtlx::Region& r : prog.regions) record_use(r.root, -1);
+
+  bool any_live = false;
   for (size_t idx = 0; idx < images.size(); ++idx) {
-    if (!live_img[idx]) continue;
-    const SymbolicImage& img = images[idx];
+    int ch = img_single_ch[idx];
+    if (ch == -2) continue;
+    any_live = true;
+    SymbolicImage& img = images[idx];
+    // Narrow multi-channel images consumed through a single `Op::Chan(k)` to a
+    // single-channel texture (4x less VRAM and uniform 1-channel IR): raw
+    // images for RGB channels (e.g. Blender's `ND_image_vector4 ->
+    // ND_extract_vector4(0)` roughness/metalness), and alpha-only reads even on
+    // color-spaced images (alpha is always linear).
+    if (img.color_key.channel < 0 &&
+        ((ch >= 0 && ch <= 2 && img.color_key.color_space.empty()) ||
+         (ch == 3 && img.has_alpha))) {
+      if (ch == 3) img.color_key = MakeAlphaKey(img.color_key);
+      img.color_key.channel = ch;
+      img.has_alpha = false;
+      img.is_vector2 = false;
+    }
     callback(img.color_key);
     if (img.has_alpha) callback(MakeAlphaKey(img.color_key));
   }
@@ -565,12 +608,15 @@ ValueId ResolveSymbolicImage(mtlx::IrBuilder& b, const SymbolicImage& img,
                              ValueId tc, ValueId def_val,
                              const LookupTextureFn& lookup_texture,
                              std::vector<ref<Object>>& inputs) {
+  ValueId def_out = img.color_key.channel >= 0
+                        ? b.Chan(def_val, img.color_key.channel)
+                        : def_val;
   const CachedTexture* cached_color = lookup_texture(img.color_key);
-  if (!cached_color || !cached_color->texture) return def_val;
+  if (!cached_color || !cached_color->texture) return def_out;
   const CachedTexture* cached_alpha = nullptr;
   if (img.has_alpha && cached_color->has_alpha) {
     cached_alpha = lookup_texture(MakeAlphaKey(img.color_key));
-    if (!cached_alpha || !cached_alpha->texture) return def_val;
+    if (!cached_alpha || !cached_alpha->texture) return def_out;
   }
 
   bool has_oob = IsOobMode(img.u_mode) || IsOobMode(img.v_mode);
@@ -622,7 +668,7 @@ ValueId ResolveSymbolicImage(mtlx::IrBuilder& b, const SymbolicImage& img,
                    b.Emit(mtlx::Op::Lt, {b.One(), c}));
     };
     auto oob_val = [&](AddressMode mode) {
-      return mode == AddressMode::Black ? b.Zero() : def_val;
+      return mode == AddressMode::Black ? b.Zero() : def_out;
     };
     if (img.u_mode == img.v_mode) {
       result = b.Select(b.Add(oob_axis(b.Chan(tc, 0)), oob_axis(b.Chan(tc, 1))),

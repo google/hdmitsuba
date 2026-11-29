@@ -19,7 +19,12 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <mitsuba/core/properties.h>
+#include <mitsuba/core/spectrum.h>
+#include <mitsuba/render/interaction.h>
+#include <mitsuba/render/texture.h>
 
+#include "hdmitsuba/materialx/evaluator.h"
 #include "hdmitsuba/materialx/ir_builder.h"
 #include "hdmitsuba/materialx/optimizer.h"
 #include "hdmitsuba/materialx/program.h"
@@ -559,6 +564,63 @@ TEST(MaterialXOptimizerTest, DumpProgramFormatsBandsRegionsAndClosures) {
   EXPECT_THAT(dump, HasSubstr("[needs_tp]"));
   EXPECT_THAT(dump, HasSubstr("opacity = %"));
   EXPECT_THAT(dump, HasSubstr("thin_walled = true"));
+}
+
+TEST(MaterialXOptimizerTest, SelectiveConstHoistingMatchesBoundaryAndInterior) {
+  auto build = [](double nm_scale, double rough, double ior) {
+    MtlxBsdfProgram p;
+    IrBuilder b(p.values);
+    ValueId nm = b.Emit(Op::NormalMap, {Tex3(b, 1), b.Const(nm_scale)},
+                        kNormalMapDefaultFrame);
+    p.closures = {
+        Diffuse(b, Tex3(b, 0), b.One(), nm),
+        Dielectric(b, kScatterR, b.Const(ior), b.Const(rough)),
+        ClosureNode::MakeLayer(1, 0),
+    };
+    SetMainEnd(p.values);
+    OptimizeBsdfProgram(p);
+    return p;
+  };
+  MtlxBsdfProgram boundary = build(1.0, 0.0, 1.5);
+  MtlxBsdfProgram interior = build(0.5, 0.2, 1.33);
+  // Both hoist only `(nm_scale, rough, ior)`, keeping unit weights and
+  // Lambertian `OrenNayarDiffuse` roughness (`0.0`) unhoisted.
+  EXPECT_EQ(boundary.values.uniform_scalar_count, 3u);
+  EXPECT_EQ(interior.values.uniform_scalar_count, 3u);
+}
+
+TEST(MaterialXOptimizerTest, SampleInputUvPreservesFootprint) {
+  using Spectrum = Color<float, 3>;
+  using SI = SurfaceInteraction<float, Spectrum>;
+  class ProbeTex final : public Texture<float, Spectrum> {
+   public:
+    ProbeTex() : Texture(Properties()) {}
+    Spectrum eval_3(const SI& si, bool) const override {
+      return {si.footprint(0, 0), si.footprint(1, 1), si.footprint_scale};
+    }
+    bool is_spatially_varying() const override { return true; }
+  };
+
+  MtlxValueProgram prog;
+  IrBuilder b(prog);
+  prog.result_root =
+      b.Emit(Op::SampleInputUV, {b.Const(0.25), b.Const(0.75)}, 0, 3, 3);
+  SetMainEnd(prog);
+  OptimizeValueProgram(prog);
+
+  Properties props("materialx_expr");
+  props.set("in0", ref<Object>(new ProbeTex()));
+  MtlxEvaluator<float, Spectrum> eval;
+  eval.Compile(props, std::move(prog));
+  eval.FinalizeUniforms();
+
+  SI si = dr::zeros<SI>();
+  si.footprint = dr::Matrix<float, 2>(0.2f, 0.0f, 0.0f, 0.4f);
+  si.footprint_scale = 0.5f;
+  Spectrum out = eval.Eval3(si, true);
+  EXPECT_NEAR(out.x(), 0.2f, 1e-5f);
+  EXPECT_NEAR(out.y(), 0.4f, 1e-5f);
+  EXPECT_NEAR(out.z(), 0.5f, 1e-5f);
 }
 
 }  // namespace

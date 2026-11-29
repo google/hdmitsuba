@@ -1590,3 +1590,102 @@ def test_heighttonormal_traverse_freeze_and_ad() -> None:
   params.update()
   dr.backward(em.eval(si).x)
   np.testing.assert_allclose(dr.grad(params[key]), -0.5 / 5.0**1.5, rtol=1e-3)
+
+
+def test_single_channel_image_narrowing(tmp_path: pathlib.Path) -> None:
+  """Verifies single-channel raw/alpha extraction narrows textures to 1 channel.
+
+  Args:
+    tmp_path: Temporary directory fixture.
+  """
+  rgba = [51, 102, 153, 204]
+  rgba_path = _write_bitmap(tmp_path / 'rgba.png', [[rgba]], dtype=np.uint8)
+  missing_path = Sdf.AssetPath((tmp_path / 'missing_rgba.png').as_posix())
+  expected = [c / 255.0 for c in rgba]
+  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0))
+  si.uv = mi.Point2f(0.5, 0.5)
+
+  def extract(
+      img: object, ch: int, node_id: str = 'ND_extract_vector4', **kw: object
+  ) -> mi.Emitter:
+    _, em = mtlx.compile_mtlx_material(
+        'ND_surface_unlit',
+        emission_color=(
+            'ND_convert_float_color3',
+            {'in_': (node_id, {'in_': img, 'index': ch})},
+        ),
+        **kw,
+    )
+    assert em is not None
+    return em
+
+  for ch in (0, 2, 3):
+    em = extract(('ND_image_vector4', {'file': rgba_path}), ch)
+    data = mi.traverse(em)['radiance.in0.data']
+    assert (dr.type_v(data), data.shape[2]) == (dr.VarType.UInt8, 1)
+    np.testing.assert_allclose(em.eval(si), mi.Color3f(expected[ch]), atol=1e-3)
+
+  # Alpha-only extraction on sRGB `ND_image_color4` stays 1 linear channel.
+  stage = Usd.Stage.CreateInMemory()
+  srgb_img = mtlx.define_shader(stage, 'SrgbImg', 'ND_image_color4')
+  file_in = srgb_img.CreateInput('file', Sdf.ValueTypeNames.Asset)
+  file_in.Set(rgba_path)
+  file_in.GetAttr().SetColorSpace('srgb_texture')
+  em_a = extract(srgb_img, 3, 'ND_extract_color4', stage=stage)
+  assert mi.traverse(em_a)['radiance.in0.data'].shape[2] == 1
+  np.testing.assert_allclose(em_a.eval(si), mi.Color3f(expected[3]), atol=1e-3)
+
+  # `constant` OOB and missing-file fallbacks read the extracted default channel.
+  default_vec = (0.1, 0.25, 0.5, 0.75)
+  em_oob = extract(
+      (
+          'ND_image_vector4',
+          {
+              'file': rgba_path,
+              'uaddressmode': 'constant',
+              'vaddressmode': 'constant',
+              'default': default_vec,
+          },
+      ),
+      2,
+  )
+  si_oob = mtlx.make_test_si(wi=(0.0, 0.0, 1.0))
+  si_oob.uv = mi.Point2f([0.5, 1.5], [0.5, 0.5])
+  np.testing.assert_allclose(
+      em_oob.eval(si_oob), mi.Color3f(mi.Float(expected[2], 0.5)), atol=1e-3
+  )
+  em_miss = extract(
+      ('ND_image_vector4', {'file': missing_path, 'default': default_vec}), 2
+  )
+  np.testing.assert_allclose(em_miss.eval(si), mi.Color3f(0.5), atol=1e-5)
+
+  # Multi-channel extraction from the same image preserves both channels.
+  stage_m = Usd.Stage.CreateInMemory()
+  m_img = mtlx.define_shader(stage_m, 'MultiImg', 'ND_image_vector4')
+  m_img.CreateInput('file', Sdf.ValueTypeNames.Asset).Set(rgba_path)
+  np.testing.assert_allclose(
+      mtlx.eval_emission_expr(
+          (
+              'ND_convert_float_color3',
+              {
+                  'in_': (
+                      'ND_add_float',
+                      {
+                          'in1': (
+                              'ND_extract_vector4',
+                              {'in_': m_img, 'index': 0},
+                          ),
+                          'in2': (
+                              'ND_extract_vector4',
+                              {'in_': m_img, 'index': 1},
+                          ),
+                      },
+                  )
+              },
+          ),
+          stage=stage_m,
+          si=si,
+      ),
+      expected[0] + expected[1],
+      atol=1e-3,
+  )
