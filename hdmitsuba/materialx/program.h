@@ -16,27 +16,25 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
-#include <utility>
 #include <vector>
 
 #include <absl/types/span.h>
-#include <drjit/array.h>
-#include <drjit/traversable_base.h>
 
 namespace mitsuba::mtlx {
 
-using ValueId = uint16_t;
-inline constexpr ValueId kInvalidValue = std::numeric_limits<ValueId>::max();
+using NodeId = uint16_t;
+inline constexpr NodeId kInvalidNode = std::numeric_limits<NodeId>::max();
 inline constexpr size_t kMaxImm = std::numeric_limits<uint16_t>::max();
 inline constexpr uint32_t kNoUniformScalar =
     std::numeric_limits<uint32_t>::max();
 
 // Matches MaterialX's `M_FLOAT_EPS`.
-inline constexpr double kMtlxFloatEps = 1e-8;
+inline constexpr double kFloatEps = 1e-8;
 
 // `Node::imm` flag for `Op::NormalMap`: takes 2 operands `(in, scale)` and
 // evaluates against the shading frame's default world basis.
@@ -68,29 +66,63 @@ constexpr uint16_t FractalOctaves(uint16_t imm) {
   return static_cast<uint16_t>(imm >> kFractalOctavesShift);
 }
 
-// Per-node flags stored in `Node::flags`: low bits hold the read channel count
-// (1 or 3) for `SampleInput`, `SampleInputUV`, and `Attr`; high bits persist
-// proven value bounds from `IrBuilder`.
+// Microfacet closure `Node::imm` scatter mode values (`kScatterModeMask`) and
+// flags. `kScatterPairedRefl` is used internally by `SimplifyClosures` to keep
+// paired reflection-only dielectrics one-sided and cleared before exiting.
+inline constexpr uint16_t kScatterR = 0, kScatterT = 1, kScatterRT = 2;
+inline constexpr uint16_t kScatterModeMask = 3, kScatterThinWalled = 4,
+                          kScatterTwoSided = 8, kScatterRetroreflective = 16,
+                          kScatterPairedRefl = 32;
+
+inline constexpr uint16_t kSheenContyKulla = 0, kSheenZeltner = 1;
+
+// Per-node flags stored in `Node::flags`:
+// - Low 2 bits: read channel count (1 or 3) for `SampleInput`,
+//   `SampleInputUV`, and `Attr` (part of the LVN key).
+// - High bits: proven value and closure properties.
 enum NodeFlag : uint8_t {
   kNodeReadChannelsMask = 0x3,
   // Value is guaranteed in `[0, 1]` on all active channels.
   kNodeClipped01 = 1 << 2,
   // 3-channel vector is guaranteed finite unit length.
   kNodeUnitNormal = 1 << 3,
+  // Closure layer throughput is identically 0.
+  kNodeClosureOpaque = 1 << 4,
+  // Closure throughput contributes to a `ClosureLayer` top above a scattering
+  // base (set by `SimplifyClosures`).
+  kNodeClosureNeedsTp = 1 << 5,
+};
+
+enum class OpKind : uint8_t { Symbolic, Value, Closure };
+enum class ImmKind : uint8_t {
+  None,
+  Const,
+  Param,
+  Image,
+  Input,
+  Attr,
+  Region,
+  Literal
+};
+
+enum class ProgramStage : uint8_t {
+  Unresolved,  // May contain `Op::Image`; unscheduled.
+  Resolved,    // Zero `Op::Image`; closures may be raw or simplified.
+  Scheduled,   // Legalized, pruned, and partitioned into 4 bands + regions.
 };
 
 enum class Op : uint8_t {
-  Const,
-  // Opaque scalar (`dr::opaque`), not baked as a literal into compiled kernels.
-  Opaque,
-  SampleInput,
+  // Symbolic (compile-time only; eliminated by `ResolveImages`).
+  Image,
 
-  // Spatially varying ops: re-parameterized input sampling, named shape
-  // attributes (`Attr`, taking a default operand used on shapes lacking the
-  // attribute; `flags` holds the read channel count 1 or 3), geometric
-  // intrinsics, and normal perturbation.
+  // Runtime leaves and inputs.
+  Const,
+  Param,
+  SampleInput,
   SampleInputUV,
   Attr,
+
+  // Spatially varying geometric intrinsics and normal perturbation.
   GeomUV,
   GeomPosWorld,
   GeomNormalWorld,
@@ -137,443 +169,376 @@ enum class Op : uint8_t {
   Clip,
   Fma,
 
-  // Non-element-wise pure color & vector ops (`Dot` and `Normalize` take
-  // `imm = 2` for 2D and `imm = 4` for 4D; `Vec4` appends a fourth channel to a
-  // 3-channel value).
+  // Non-element-wise pure vector & color ops.
   Chan,
+  MakeVec,
   Dot,
-  Vec2,
-  Rotate2D,
   Normalize,
-  Rgb,
   Cross,
+  Rotate2D,
   Rotate3D,
   RgbToHsv,
   HsvToRgb,
   Blackbody,
-  Vec4,
+
+  // Variant-dependent spectral conversion (`imm = 0` bounded [0,1], `1`
+  // unbounded).
+  ToSpectrum,
 
   // Procedural noise ops (see `PackNoiseImm`).
   CellNoise,
   Noise,
   Worley,
-  Fractal
+  Fractal,
+
+  // BSDF closure ops (executed by `MtlxBsdf` over
+  // `[surface_end..nodes.size())`).
+  ClosureNull,
+  ClosureOpaqueBlocker,
+  ClosureDiffuse,
+  ClosureBurley,
+  ClosureSheen,
+  ClosureTranslucent,
+  ClosureDielectric,
+  ClosureConductor,
+  ClosureGenSchlick,
+  ClosureChiangHair,
+  ClosureLayer,
+  ClosureMix,
+  ClosureAdd,
+  ClosureMultiply,
 };
 
-constexpr int ElementwiseArity(Op op) {
-  if (op >= Op::Neg && op <= Op::Fract) return 1;
-  if (op >= Op::Add && op <= Op::Atan2) return 2;
-  if (op >= Op::Select && op <= Op::Fma) return 3;
-  return 0;
-}
-constexpr bool IsSpatiallyVaryingOp(Op op) {
-  return op >= Op::SampleInputUV && op <= Op::HeightToNormal;
-}
-constexpr bool IsPureOp(Op op) { return op >= Op::Neg && op <= Op::Vec4; }
-constexpr bool IsCommutativeOp(Op op) { return op >= Op::Add && op <= Op::Max; }
+struct OpInfo {
+  const char* name;
+  OpKind kind;
+  ImmKind imm_kind;
+  uint8_t elementwise_arity;
+  bool is_pure;
+  bool is_varying;
+  bool is_commutative;
+};
 
-// Flat SSA IR node stored in `MtlxValueProgram::nodes`.
+inline constexpr OpInfo kOpInfo[] = {
+    // Symbolic
+    {"image", OpKind::Symbolic, ImmKind::Image, 0, false, true, false},
+
+    // Leaves & inputs
+    {"const", OpKind::Value, ImmKind::Const, 0, false, false, false},
+    {"param", OpKind::Value, ImmKind::Param, 0, false, false, false},
+    {"sample", OpKind::Value, ImmKind::Input, 0, false, true, false},
+    {"sample_uv", OpKind::Value, ImmKind::Input, 0, false, true, false},
+    {"attr", OpKind::Value, ImmKind::Attr, 0, false, true, false},
+
+    // Geometric & normal ops
+    {"uv", OpKind::Value, ImmKind::None, 0, false, true, false},
+    {"pos_w", OpKind::Value, ImmKind::None, 0, false, true, false},
+    {"n_w", OpKind::Value, ImmKind::None, 0, false, true, false},
+    {"t_w", OpKind::Value, ImmKind::None, 0, false, true, false},
+    {"b_w", OpKind::Value, ImmKind::None, 0, false, true, false},
+    {"wi_w", OpKind::Value, ImmKind::None, 0, false, true, false},
+    {"normalmap", OpKind::Value, ImmKind::Literal, 0, false, true, false},
+    {"h2n", OpKind::Value, ImmKind::Region, 0, false, true, false},
+
+    // 1-ary pure element-wise
+    {"neg", OpKind::Value, ImmKind::None, 1, true, false, false},
+    {"abs", OpKind::Value, ImmKind::None, 1, true, false, false},
+    {"sin", OpKind::Value, ImmKind::None, 1, true, false, false},
+    {"cos", OpKind::Value, ImmKind::None, 1, true, false, false},
+    {"tan", OpKind::Value, ImmKind::None, 1, true, false, false},
+    {"exp", OpKind::Value, ImmKind::None, 1, true, false, false},
+    {"round", OpKind::Value, ImmKind::None, 1, true, false, false},
+    {"floor", OpKind::Value, ImmKind::None, 1, true, false, false},
+    {"ceil", OpKind::Value, ImmKind::None, 1, true, false, false},
+    {"sqrt", OpKind::Value, ImmKind::None, 1, true, false, false},
+    {"log", OpKind::Value, ImmKind::None, 1, true, false, false},
+    {"asin", OpKind::Value, ImmKind::None, 1, true, false, false},
+    {"acos", OpKind::Value, ImmKind::None, 1, true, false, false},
+    {"fract", OpKind::Value, ImmKind::None, 1, true, false, false},
+
+    // 2-ary commutative pure element-wise
+    {"add", OpKind::Value, ImmKind::None, 2, true, false, true},
+    {"mul", OpKind::Value, ImmKind::None, 2, true, false, true},
+    {"eq", OpKind::Value, ImmKind::None, 2, true, false, true},
+    {"min", OpKind::Value, ImmKind::None, 2, true, false, true},
+    {"max", OpKind::Value, ImmKind::None, 2, true, false, true},
+
+    // 2-ary non-commutative pure element-wise
+    {"sub", OpKind::Value, ImmKind::None, 2, true, false, false},
+    {"div", OpKind::Value, ImmKind::None, 2, true, false, false},
+    {"lt", OpKind::Value, ImmKind::None, 2, true, false, false},
+    {"le", OpKind::Value, ImmKind::None, 2, true, false, false},
+    {"pow", OpKind::Value, ImmKind::None, 2, true, false, false},
+    {"atan2", OpKind::Value, ImmKind::None, 2, true, false, false},
+
+    // 3-ary pure element-wise
+    {"select", OpKind::Value, ImmKind::None, 3, true, false, false},
+    {"mix", OpKind::Value, ImmKind::None, 3, true, false, false},
+    {"clip", OpKind::Value, ImmKind::None, 3, true, false, false},
+    {"fma", OpKind::Value, ImmKind::None, 3, true, false, false},
+
+    // Vector & color pure ops
+    {"chan", OpKind::Value, ImmKind::Literal, 0, true, false, false},
+    {"vec", OpKind::Value, ImmKind::None, 0, true, false, false},
+    {"dot", OpKind::Value, ImmKind::Literal, 0, true, false, true},
+    {"normalize", OpKind::Value, ImmKind::Literal, 0, true, false, false},
+    {"cross", OpKind::Value, ImmKind::None, 0, true, false, false},
+    {"rot2d", OpKind::Value, ImmKind::None, 0, true, false, false},
+    {"rot3d", OpKind::Value, ImmKind::None, 0, true, false, false},
+    {"rgb2hsv", OpKind::Value, ImmKind::None, 0, true, false, false},
+    {"hsv2rgb", OpKind::Value, ImmKind::None, 0, true, false, false},
+    {"blackbody", OpKind::Value, ImmKind::None, 0, true, false, false},
+
+    // Spectral conversion
+    {"to_spec", OpKind::Value, ImmKind::Literal, 0, false, false, false},
+
+    // Procedural noise
+    {"cellnoise", OpKind::Value, ImmKind::Literal, 0, false, false, false},
+    {"noise", OpKind::Value, ImmKind::Literal, 0, false, false, false},
+    {"worley", OpKind::Value, ImmKind::Literal, 0, false, false, false},
+    {"fractal", OpKind::Value, ImmKind::Literal, 0, false, false, false},
+
+    // Closures
+    {"null", OpKind::Closure, ImmKind::None, 0, false, false, false},
+    {"opaque_blocker", OpKind::Closure, ImmKind::None, 0, false, false, false},
+    {"diffuse", OpKind::Closure, ImmKind::Literal, 0, false, false, false},
+    {"burley", OpKind::Closure, ImmKind::None, 0, false, false, false},
+    {"sheen", OpKind::Closure, ImmKind::Literal, 0, false, false, false},
+    {"translucent", OpKind::Closure, ImmKind::None, 0, false, false, false},
+    {"dielectric", OpKind::Closure, ImmKind::Literal, 0, false, false, false},
+    {"conductor", OpKind::Closure, ImmKind::Literal, 0, false, false, false},
+    {"gen_schlick", OpKind::Closure, ImmKind::Literal, 0, false, false, false},
+    {"chiang_hair", OpKind::Closure, ImmKind::None, 0, false, false, false},
+    {"layer", OpKind::Closure, ImmKind::None, 0, false, false, false},
+    {"closure_mix", OpKind::Closure, ImmKind::None, 0, false, false, false},
+    {"closure_add", OpKind::Closure, ImmKind::None, 0, false, false, false},
+    {"closure_mul", OpKind::Closure, ImmKind::None, 0, false, false, false},
+};
+static_assert(std::size(kOpInfo) ==
+              static_cast<size_t>(Op::ClosureMultiply) + 1);
+
+constexpr const OpInfo& GetOpInfo(Op op) {
+  return kOpInfo[static_cast<size_t>(op)];
+}
+constexpr int ElementwiseArity(Op op) {
+  return GetOpInfo(op).elementwise_arity;
+}
+constexpr bool IsPureOp(Op op) { return GetOpInfo(op).is_pure; }
+constexpr bool IsSpatiallyVaryingOp(Op op) { return GetOpInfo(op).is_varying; }
+constexpr bool IsCommutativeOp(Op op) { return GetOpInfo(op).is_commutative; }
+constexpr bool IsClosureOp(Op op) {
+  return GetOpInfo(op).kind == OpKind::Closure;
+}
+constexpr bool IsDiffuseClosure(Op op) {
+  return op >= Op::ClosureDiffuse && op <= Op::ClosureTranslucent;
+}
+constexpr bool IsMicrofacetClosure(Op op) {
+  return op >= Op::ClosureDielectric && op <= Op::ClosureGenSchlick;
+}
+constexpr bool IsLeafClosure(Op op) {
+  return op >= Op::ClosureDiffuse && op <= Op::ClosureChiangHair;
+}
+constexpr bool IsCombinatorClosure(Op op) {
+  return op >= Op::ClosureLayer && op <= Op::ClosureMultiply;
+}
+
+// Named operand indices for BSDF closure ops.
+namespace DiffuseArg {
+enum : size_t { kWeight = 0, kColor, kRoughness, kNormal, kCount };
+}  // namespace DiffuseArg
+
+namespace MicrofacetArg {
+enum : size_t {
+  kWeight = 0,
+  kRoughness,
+  kNormal,
+  kTangent,
+  kTfThickness,
+  kTfIor,
+  kBaseCount
+};
+}  // namespace MicrofacetArg
+
+namespace DielectricArg {
+enum : size_t {
+  kReflTint = MicrofacetArg::kBaseCount,
+  kIor,
+  kTransTint,
+  kCount
+};
+}  // namespace DielectricArg
+
+namespace ConductorArg {
+enum : size_t { kIor = MicrofacetArg::kBaseCount, kExt, kCount };
+}  // namespace ConductorArg
+
+namespace GenSchlickArg {
+enum : size_t {
+  kColor0 = MicrofacetArg::kBaseCount,
+  kColor82,
+  kColor90,
+  kExponent,
+  kIor,
+  kCount
+};
+}  // namespace GenSchlickArg
+
+namespace HairArg {
+enum : size_t {
+  kTintR = 0,
+  kTintTt,
+  kTintTrt,
+  kRoughR,
+  kRoughTt,
+  kRoughTrt,
+  kIor,
+  kAbsorption,
+  kCuticleAngle,
+  kNormal,
+  kCurveDir,
+  kCount
+};
+}  // namespace HairArg
+
+namespace CombArg {
+enum : size_t { kFirst = 0, kSecond = 1, kFactor = 1, kWeight = 2 };
+}  // namespace CombArg
+
+// Flat SSA IR node stored in `Program::nodes`.
 //
 // Operands are stored inline in `args[0..arity-1]` when `arity <= 3`, or as a
 // slice `extra_args[args[0] .. args[0] + arity)` when `arity > 3`.
 struct Node {
   Op op = Op::Const;
-  // Output active channel count (1..4).
+  // Output active channel count (1..4 for value/symbolic ops, 0 for closures).
   uint8_t channels = 1;
   uint8_t arity = 0;
   // Bitmask of `NodeFlag` values.
   uint8_t flags = 0;
   uint16_t imm = 0;
-  uint16_t args[3] = {};
+  NodeId args[3] = {};
 };
 static_assert(sizeof(Node) == 12);
 static_assert(std::has_unique_object_representations_v<Node>);
 
-inline absl::Span<const ValueId> NodeArgs(
-    const Node& n, absl::Span<const ValueId> extra_args) {
+inline absl::Span<const NodeId> NodeArgs(const Node& n,
+                                         absl::Span<const NodeId> extra_args) {
   return n.arity <= 3 ? absl::MakeConstSpan(n.args, n.arity)
                       : extra_args.subspan(n.args[0], n.arity);
 }
 
-inline bool IsConstZero(absl::Span<const Node> nodes, ValueId id) {
-  return nodes[id].op == Op::Const && nodes[id].imm == 0;
-}
-inline bool IsConstOne(absl::Span<const Node> nodes, ValueId id) {
-  return nodes[id].op == Op::Const && nodes[id].imm == 1;
-}
-inline bool ConstScalar(absl::Span<const Node> nodes,
-                        absl::Span<const double> consts, ValueId id,
-                        double* out = nullptr) {
-  if (nodes[id].op != Op::Const) return false;
-  if (out) *out = consts[nodes[id].imm];
-  return true;
+inline Node PackNode(std::vector<NodeId>& extra_args, Op op, uint8_t ch,
+                     uint8_t flags, uint16_t imm,
+                     absl::Span<const NodeId> args) {
+  Node n{op, ch, static_cast<uint8_t>(args.size()), flags, imm, {}};
+  if (args.size() <= 3) {
+    for (size_t i = 0; i < args.size(); ++i) n.args[i] = args[i];
+  } else {
+    if (extra_args.size() + args.size() > kMaxImm) {
+      throw std::runtime_error("materialx: too many SSA operands");
+    }
+    n.args[0] = static_cast<uint16_t>(extra_args.size());
+    extra_args.insert(extra_args.end(), args.begin(), args.end());
+  }
+  return n;
 }
 
-// Self-contained SSA slice in `MtlxValueProgram::nodes[begin .. end)` evaluated
-// at perturbed surface interactions by `Op::HeightToNormal`. Nodes in a region
-// may reference uniform values (`< uniform_end`) or earlier nodes in the same
-// region (`[begin .. i)`). Evaluates `root` to `h` when `has_texcoord == 0`, or
-// `(h, tc.x, tc.y)` otherwise.
+template <typename Fn>
+inline void ForEachValidArg(const Node& n, absl::Span<const NodeId> extra_args,
+                            Fn&& fn) {
+  for (NodeId a : NodeArgs(n, extra_args)) {
+    if (a != kInvalidNode) fn(a);
+  }
+}
+
+constexpr bool LeafHasLayerThroughput(Op op, uint16_t imm) {
+  return op == Op::ClosureSheen ||
+         ((op == Op::ClosureDielectric || op == Op::ClosureGenSchlick) &&
+          (imm & kScatterModeMask) == kScatterR);
+}
+
+inline bool LeafHasLayerThroughput(const Node& n) {
+  return LeafHasLayerThroughput(n.op, n.imm);
+}
+
+inline NodeId LeafWeightId(const Node& n, absl::Span<const NodeId> extra_args) {
+  static_assert(DiffuseArg::kWeight == 0 && MicrofacetArg::kWeight == 0);
+  if (IsDiffuseClosure(n.op) || IsMicrofacetClosure(n.op)) {
+    return NodeArgs(n, extra_args)[0];
+  }
+  return kInvalidNode;
+}
+
+// Self-contained SSA slice evaluated at perturbed surface interactions by
+// `Op::HeightToNormal`.
+// - Before scheduling (`prog.uniform_end == 0`): region-local `NodeId`s are
+//   `0 .. nodes.size() - 1`.
+// - After scheduling: operands `< prog.uniform_end` reference hoisted uniform
+//   values in `prog.nodes`, and `>= prog.uniform_end` reference
+//   `nodes[id - prog.uniform_end]`.
 struct Region {
-  uint32_t begin = 0;
-  uint32_t end = 0;
-  ValueId root = kInvalidValue;
-  uint16_t has_texcoord = 0;
-};
-static_assert(sizeof(Region) == 12);
-static_assert(std::has_unique_object_representations_v<Region>);
-
-// Pure flat SSA value program owned by `MtlxEvaluator` and used standalone by
-// `MtlxExprTexture` (emission and displacement) with no BSDF knowledge.
-//
-// After `OptimizeValueProgram` / `OptimizeBsdfProgram`, `nodes` is laid out as:
-//   [0 .. uniform_end)          : spatially-invariant nodes (main + regions)
-//   [uniform_end .. opacity_end): varying nodes for the early opacity prefix
-//   [opacity_end .. main_end)   : remaining varying main nodes
-//   [r.begin .. r.end)          : varying nodes of each `HeightToNormal` region
-struct MtlxValueProgram {
   std::vector<Node> nodes;
-  std::vector<ValueId> extra_args;
+  std::vector<NodeId> extra_args;
+  NodeId height_root = kInvalidNode;
+  NodeId tc_root = kInvalidNode;
+};
+
+// Unified flat SSA program for MaterialX textures (`MtlxExprTexture`) and
+// BSDFs (`MtlxBsdf`). See `hdmitsuba/materialx/ir_spec.md`.
+//
+// After `PruneAndSchedule`, `nodes` is laid out as:
+//   [0 .. uniform_end)          : spatially-invariant values (main + regions)
+//   [uniform_end .. opacity_end): varying values for early cutout opacity
+//   [opacity_end .. surface_end): remaining varying values (surface / expr)
+//   [surface_end .. nodes.size()): BSDF closure DAG in topological post-order
+struct Program {
+  std::vector<Node> nodes;
+  std::vector<NodeId> extra_args;
   std::vector<Region> regions;
   std::vector<double> consts = {0.0, 1.0};
-  std::vector<double> opaques;
+  std::vector<double> params;
   std::vector<std::string> attr_names;
 
   // For each `id < uniform_end`, the offset into
-  // `MtlxEvaluator::uniform_scalars_` if `id` is a computed uniform read
-  // outside `[0 .. uniform_end)`, or `kNoUniformScalar` otherwise (`Const`,
-  // `Opaque`, or internal-only uniform).
+  // `Evaluator::uniform_scalars_` if `id` is hoisted, or
+  // `kNoUniformScalar` otherwise.
   std::vector<uint32_t> uniform_offsets;
   uint32_t uniform_scalar_count = 0;
 
   uint32_t uniform_end = 0;
   uint32_t opacity_end = 0;
-  uint32_t main_end = 0;
-  // Root expression for `MtlxExprTexture`, or `kInvalidValue` for BSDFs.
-  ValueId result_root = kInvalidValue;
+  uint32_t surface_end = 0;
 
-  bool IsValueScalar(ValueId id) const { return nodes[id].channels == 1; }
-  bool IsValueClipped01(ValueId id) const {
+  // Program roots (`kInvalidNode` when absent).
+  NodeId result_root = kInvalidNode;
+  NodeId bsdf_root = kInvalidNode;
+  NodeId opacity_root = kInvalidNode;
+  bool thin_walled = false;
+
+  bool HasBsdf() const { return bsdf_root != kInvalidNode; }
+  bool IsZero(NodeId id) const {
+    return nodes[id].op == Op::Const && nodes[id].imm == 0;
+  }
+  bool IsOne(NodeId id) const {
+    return nodes[id].op == Op::Const && nodes[id].imm == 1;
+  }
+  bool IsScalar(NodeId id) const { return nodes[id].channels == 1; }
+  bool IsClipped01(NodeId id) const {
     return (nodes[id].flags & kNodeClipped01) != 0;
   }
-  bool IsValueUnitNormal(ValueId id) const {
+  bool IsUnitNormal(NodeId id) const {
     return (nodes[id].flags & kNodeUnitNormal) != 0;
   }
-  bool ResultScalar() const {
-    return result_root != kInvalidValue && IsValueScalar(result_root);
+  bool IsClosureOpaque(NodeId id) const {
+    return (nodes[id].flags & kNodeClosureOpaque) != 0;
   }
-
-  // Appends a self-contained region node buffer (with 0-based local ValueIds)
-  // as a contiguous `Region` slice after `main_end`.
-  void AppendRegion(absl::Span<const Node> reg_nodes,
-                    absl::Span<const ValueId> reg_extra_args, ValueId reg_root,
-                    uint16_t has_texcoord) {
-    uint32_t base = static_cast<uint32_t>(nodes.size());
-    uint32_t extra_base = static_cast<uint32_t>(extra_args.size());
-    if (base + reg_nodes.size() >= kMaxImm) {
-      throw std::runtime_error("materialx_expr: too many SSA nodes");
-    }
-    if (extra_base + reg_extra_args.size() > kMaxImm) {
-      throw std::runtime_error("materialx_expr: too many SSA operands");
-    }
-    for (ValueId a : reg_extra_args) {
-      extra_args.push_back(static_cast<ValueId>(a + base));
-    }
-    for (Node n : reg_nodes) {
-      if (n.arity <= 3) {
-        for (uint8_t j = 0; j < n.arity; ++j) {
-          n.args[j] = static_cast<ValueId>(n.args[j] + base);
-        }
-      } else {
-        n.args[0] = static_cast<uint16_t>(n.args[0] + extra_base);
-      }
-      nodes.push_back(n);
-    }
-    Region r;
-    r.begin = base;
-    r.end = static_cast<uint32_t>(nodes.size());
-    r.root = static_cast<ValueId>(base + reg_root);
-    r.has_texcoord = has_texcoord;
-    regions.push_back(r);
+  bool ResultScalar() const { return IsScalar(result_root); }
+  absl::Span<const NodeId> Args(const Node& n) const {
+    return NodeArgs(n, extra_args);
   }
-
-  void TraverseState(void* payload, const drjit::TraverseVisitor& cb) const {
-    if (!cb.state) return;
-    auto put_span = [&](const auto& vec, const char* name) {
-      size_t n = vec.size();
-      drjit::detail::traverse_state(payload, cb, &n, sizeof(n), name);
-      if (n > 0) {
-        drjit::detail::traverse_state(payload, cb, vec.data(),
-                                      n * sizeof(vec[0]), name);
-      }
-    };
-    put_span(nodes, "nodes");
-    put_span(extra_args, "extra_args");
-    put_span(regions, "regions");
-    put_span(consts, "consts");
-    put_span(uniform_offsets, "uniform_offsets");
-    size_t n_attrs = attr_names.size();
-    DR_TRAVERSE_STATE(n_attrs)
-    for (const std::string& s : attr_names) {
-      put_span(s, "attr_names");
-    }
-    DR_TRAVERSE_STATE(uniform_end)
-    DR_TRAVERSE_STATE(opacity_end)
-    DR_TRAVERSE_STATE(main_end)
-    DR_TRAVERSE_STATE(result_root)
+  absl::Span<const NodeId> Args(NodeId id) const {
+    return NodeArgs(nodes[id], extra_args);
   }
 };
-
-inline bool IsConstZero(const MtlxValueProgram& prog, ValueId id) {
-  return IsConstZero(prog.nodes, id);
-}
-inline bool IsConstOne(const MtlxValueProgram& prog, ValueId id) {
-  return IsConstOne(prog.nodes, id);
-}
-inline bool ConstScalar(const MtlxValueProgram& prog, ValueId id,
-                        double* out = nullptr) {
-  return ConstScalar(prog.nodes, prog.consts, id, out);
-}
-
-// Microfacet `ClosureNode::Microfacet::mode` scatter mode values
-// (`kScatterModeMask`) and flags.
-inline constexpr uint16_t kScatterR = 0, kScatterT = 1, kScatterRT = 2;
-inline constexpr uint16_t kScatterModeMask = 3, kScatterThinWalled = 4,
-                          kScatterTwoSided = 8, kScatterRetroreflective = 16;
-
-inline constexpr uint16_t kSheenContyKulla = 0, kSheenZeltner = 1;
-
-enum ClosureFlag : uint8_t {
-  kClosureNone = 0,
-  // Set by `SimplifyClosures` on closures whose throughput contributes to a
-  // `Layer.top` above a scattering base.
-  kClosureNeedsTp = 1 << 0,
-};
-
-enum class ClosureOp : uint16_t {
-  Null,
-  OpaqueBlocker,
-  OrenNayarDiffuse,
-  BurleyDiffuse,
-  Sheen,
-  Translucent,
-  Dielectric,
-  Conductor,
-  GeneralizedSchlick,
-  ChiangHair,
-  Layer,
-  Mix,
-  Add,
-  Multiply
-};
-
-constexpr bool IsLeaf(ClosureOp op) {
-  return op > ClosureOp::OpaqueBlocker && op < ClosureOp::Layer;
-}
-constexpr bool IsCombinator(ClosureOp op) { return op >= ClosureOp::Layer; }
-
-// Tagged POD closure node stored in `MtlxBsdfProgram::closures`. Unless noted
-// as a literal or closure index, each field is a `ValueId` (`kInvalidValue` if
-// absent).
-struct ClosureNode {
-  // Shared by `OrenNayarDiffuse` (`mode = energy_comp`), `BurleyDiffuse`,
-  // `Sheen` (`mode = kSheen*`), and `Translucent` (`roughness =
-  // kInvalidValue`).
-  struct Diffuse {
-    ValueId weight, color, roughness, normal;
-    uint16_t mode;
-    uint16_t _pad[7] = {};
-  };
-  // Shared by `Dielectric` (`p = {refl_tint, ior, trans_tint}`, with
-  // `trans_tint == kInvalidValue` when equal to `refl_tint`), `Conductor`
-  // (`p = {ior, ext}`), and `GeneralizedSchlick`
-  // (`p = {color0, color82, color90, exponent}`).
-  struct Microfacet {
-    ValueId weight, roughness, normal, tangent, tf_thickness, tf_ior;
-    ValueId p[4];
-    uint16_t mode;
-    uint16_t _pad = 0;
-  };
-  struct ChiangHair {
-    ValueId tint_r, tint_tt, tint_trt, roughness_r, roughness_tt, roughness_trt,
-        ior, absorption, cuticle_angle, normal, curve_direction;
-    uint16_t _pad = 0;
-  };
-  // Combinator args: `first`/`second` index `MtlxBsdfProgram::closures` — Layer
-  // (top, base), Mix (fg, bg), Add (in1, in2), Multiply (in1, -1); `weight` is
-  // the `ValueId` of the Mix weight or Multiply factor (`kInvalidValue`
-  // otherwise).
-  struct Comb {
-    int32_t first, second;
-    ValueId weight;
-    uint16_t _pad[7] = {};
-  };
-
-  ClosureOp op = ClosureOp::Null;
-  uint8_t flags = 0;
-  uint8_t _pad = 0;
-  union {
-    uint16_t raw[12] = {};
-    Diffuse diffuse;
-    Microfacet microfacet;
-    ChiangHair hair;
-    Comb comb;
-  };
-
-  ClosureNode() = default;
-
-  static ClosureNode MakeNull() { return ClosureNode(ClosureOp::Null); }
-
-  static ClosureNode MakeOpaqueBlocker() {
-    return ClosureNode(ClosureOp::OpaqueBlocker);
-  }
-
-  static ClosureNode MakeDiffuse(ValueId weight, ValueId color,
-                                 ValueId roughness, uint16_t energy_comp,
-                                 ValueId normal) {
-    ClosureNode n(ClosureOp::OrenNayarDiffuse);
-    n.diffuse = {weight, color, roughness, normal, energy_comp};
-    return n;
-  }
-
-  static ClosureNode MakeBurleyDiffuse(ValueId weight, ValueId color,
-                                       ValueId roughness, ValueId normal) {
-    ClosureNode n(ClosureOp::BurleyDiffuse);
-    n.diffuse = {weight, color, roughness, normal, 0};
-    return n;
-  }
-
-  static ClosureNode MakeSheen(ValueId weight, ValueId color, ValueId roughness,
-                               uint16_t mode, ValueId normal) {
-    ClosureNode n(ClosureOp::Sheen);
-    n.diffuse = {weight, color, roughness, normal, mode};
-    return n;
-  }
-
-  static ClosureNode MakeTranslucent(ValueId weight, ValueId color,
-                                     ValueId normal) {
-    ClosureNode n(ClosureOp::Translucent);
-    n.diffuse = {weight, color, kInvalidValue, normal, 0};
-    return n;
-  }
-
-  static ClosureNode MakeMicrofacet(ClosureOp op, ValueId weight,
-                                    ValueId roughness, uint16_t mode,
-                                    ValueId normal, ValueId tangent,
-                                    ValueId tf_thickness, ValueId tf_ior,
-                                    ValueId p0, ValueId p1,
-                                    ValueId p2 = kInvalidValue,
-                                    ValueId p3 = kInvalidValue) {
-    ClosureNode n(op);
-    n.microfacet = {weight,       roughness, normal,           tangent,
-                    tf_thickness, tf_ior,    {p0, p1, p2, p3}, mode};
-    return n;
-  }
-
-  static ClosureNode MakeChiangHair(ValueId tint_r, ValueId tint_tt,
-                                    ValueId tint_trt, ValueId roughness_r,
-                                    ValueId roughness_tt, ValueId roughness_trt,
-                                    ValueId ior, ValueId absorption,
-                                    ValueId cuticle_angle, ValueId normal,
-                                    ValueId curve_direction) {
-    ClosureNode n(ClosureOp::ChiangHair);
-    n.hair = {tint_r,         tint_tt, tint_trt,   roughness_r,   roughness_tt,
-              roughness_trt,  ior,     absorption, cuticle_angle, normal,
-              curve_direction};
-    return n;
-  }
-
-  static ClosureNode MakeLayer(int32_t top, int32_t base) {
-    ClosureNode n(ClosureOp::Layer);
-    n.comb = {top, base, kInvalidValue};
-    return n;
-  }
-
-  static ClosureNode MakeMix(int32_t fg, int32_t bg, ValueId weight) {
-    ClosureNode n(ClosureOp::Mix);
-    n.comb = {fg, bg, weight};
-    return n;
-  }
-
-  static ClosureNode MakeAdd(int32_t in1, int32_t in2) {
-    ClosureNode n(ClosureOp::Add);
-    n.comb = {in1, in2, kInvalidValue};
-    return n;
-  }
-
-  static ClosureNode MakeMultiply(int32_t in1, ValueId factor) {
-    ClosureNode n(ClosureOp::Multiply);
-    n.comb = {in1, -1, factor};
-    return n;
-  }
-
- private:
-  explicit ClosureNode(ClosureOp op) : op(op) {}
-};
-static_assert(sizeof(ClosureNode) == 28);
-static_assert(std::has_unique_object_representations_v<ClosureNode>);
-
-// Returns true if a leaf BSDF closure transmits energy to an underlying `layer`
-// base (sheen or reflection-only dielectric / generalized Schlick).
-constexpr bool LeafHasLayerThroughput(const ClosureNode& c) {
-  return c.op == ClosureOp::Sheen ||
-         ((c.op == ClosureOp::Dielectric ||
-           c.op == ClosureOp::GeneralizedSchlick) &&
-          (c.microfacet.mode & kScatterModeMask) == kScatterR);
-}
-
-constexpr ValueId LeafWeightId(const ClosureNode& c) {
-  if (c.op >= ClosureOp::OrenNayarDiffuse && c.op <= ClosureOp::Translucent) {
-    return c.diffuse.weight;
-  }
-  if (c.op >= ClosureOp::Dielectric && c.op <= ClosureOp::GeneralizedSchlick) {
-    return c.microfacet.weight;
-  }
-  return kInvalidValue;
-}
-
-// Invokes `fn(id)` for every valid (`!= kInvalidValue`) `ValueId` referenced by
-// `c`.
-template <typename ClosureT, typename Fn>
-void ForEachClosureValueId(ClosureT& c, Fn&& fn) {
-  auto visit = [&](auto&... ids) {
-    ((ids != kInvalidValue ? (void)fn(ids) : (void)0), ...);
-  };
-  if (c.op >= ClosureOp::OrenNayarDiffuse && c.op <= ClosureOp::Translucent) {
-    visit(c.diffuse.weight, c.diffuse.color, c.diffuse.roughness,
-          c.diffuse.normal);
-  } else if (c.op >= ClosureOp::Dielectric &&
-             c.op <= ClosureOp::GeneralizedSchlick) {
-    visit(c.microfacet.weight, c.microfacet.roughness, c.microfacet.normal,
-          c.microfacet.tangent, c.microfacet.tf_thickness, c.microfacet.tf_ior,
-          c.microfacet.p[0], c.microfacet.p[1], c.microfacet.p[2],
-          c.microfacet.p[3]);
-  } else if (c.op == ClosureOp::ChiangHair) {
-    visit(c.hair.tint_r, c.hair.tint_tt, c.hair.tint_trt, c.hair.roughness_r,
-          c.hair.roughness_tt, c.hair.roughness_trt, c.hair.ior,
-          c.hair.absorption, c.hair.cuticle_angle, c.hair.normal,
-          c.hair.curve_direction);
-  } else if (c.op == ClosureOp::Mix || c.op == ClosureOp::Multiply) {
-    visit(c.comb.weight);
-  }
-}
-
-// Compiled MaterialX BSDF program embedding a value program plus a closure DAG,
-// optional cutout opacity root, and material-wide thin-walled flag.
-struct MtlxBsdfProgram {
-  MtlxValueProgram values;
-  // Topological post-order closure DAG; non-empty with root at `back()`.
-  std::vector<ClosureNode> closures;
-  ValueId opacity_root = kInvalidValue;
-  bool thin_walled = false;
-};
-
-// Register the `materialx_expr` texture and `materialx_bsdf` BSDF with
-// Mitsuba's plugin manager. Idempotent and thread-safe. Must be called before
-// creating the corresponding plugin; deliberately not done in a static
-// initializer to avoid depending on the initialization order of Mitsuba's
-// `PluginManager` singleton.
-void RegisterMaterialXExprTexture();
-void RegisterMaterialXBsdf();
 
 }  // namespace mitsuba::mtlx

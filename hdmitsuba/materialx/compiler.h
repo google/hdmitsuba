@@ -16,55 +16,67 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string_view>
+#include <utility>
+#include <vector>
 
-#include <MaterialXCore/Node.h>
-#include <mitsuba/core/object.h>
+#include <pxr/imaging/hd/material.h>
 #include <pxr/pxr.h>
+#include <pxr/usd/sdf/path.h>
+#include <pxr/usd/usd/prim.h>
+#include <pxr/usd/usd/timeCode.h>
 
-#include "hdmitsuba/prim_translator.h"
+#include "hdmitsuba/material.h"
 #include "hdmitsuba/texture_cache.h"
-#include "hdmitsuba/utils.h"
 
 PXR_NAMESPACE_OPEN_SCOPE
 
-// Opaque variant-independent symbolic SSA programs lowered once from a
-// MaterialX document (BSDF, optional emission, and optional displacement).
-struct PreparedMaterialX;
+namespace mtlx_detail {
+struct LoweredDocument;
+}  // namespace mtlx_detail
 
-// Instantiated Mitsuba objects and mesh attribute requests produced from a
-// `PreparedMaterialX` for a specific Mitsuba variant.
-struct CompiledMaterialXResult {
-  // Compiled `materialx_bsdf` BSDF (including cutout opacity), or null.
-  mitsuba::ref<mitsuba::Object> bsdf;
-  // Emitted radiance `materialx_expr` texture, or null if there is no emission.
-  mitsuba::ref<mitsuba::Object> radiance_texture;
-  // Primvars read as mesh attributes by the BSDF and radiance shaders.
-  MeshAttributeRequests mesh_attributes;
-  // Compiled displacement texture and metadata (empty if no displacement).
-  MaterialDisplacement displacement;
+// Variant-independent lowered MaterialX shading network passed between texture
+// preloading (`LowerMaterialXNetwork`) and variant compilation
+// (`CompileMaterialXNetwork`).
+struct LoweredMaterialX {
+  bool has_surface = false;
+  // True when MaterialX owns the displacement terminal (even if a zero-scale
+  // displacement folds away), suppressing fallback to non-MaterialX USD
+  // displacement parsers.
+  bool has_displacement = false;
+  std::vector<TextureKey> texture_keys;
+  std::unique_ptr<mtlx_detail::LoweredDocument> doc;
+
+  LoweredMaterialX();
+  ~LoweredMaterialX();
+  LoweredMaterialX(LoweredMaterialX&&) noexcept;
+  LoweredMaterialX& operator=(LoweredMaterialX&&) noexcept;
 };
 
-// Lowers the MaterialX surface (BSDF + EDF) and displacement shaders once into
-// variant-independent symbolic SSA programs, sharing a single graph resolver,
-// and invokes `callback` with the `TextureKey` of every live bitmap texture
-// consumed by the lowered programs.
-//
-// If `check_surface_displacement` is true and `surface_out` is a material
-// output that unwraps to a `displacementshader` (via `surfacematerial`), lowers
-// that displacement shader as well. Returns nullptr if neither surface nor
-// displacement is present.
-std::shared_ptr<const PreparedMaterialX> LowerMaterialXShaders(
-    const MaterialX::OutputPtr& surface_out,
-    const MaterialX::OutputPtr& displacement_out,
-    bool check_surface_displacement,
-    const std::function<void(const TextureKey&)>& callback);
+// Builds and lowers a Hydra MaterialX shading network once into
+// variant-independent symbolic SSA programs, recording the `TextureKey` of
+// every live bitmap texture it consumes in `LoweredMaterialX::texture_keys` for
+// parallel preloading. Returns `std::nullopt` if `network` has no valid
+// MaterialX surface or displacement shader.
+std::optional<LoweredMaterialX> LowerMaterialXNetwork(
+    const SdfPath& id, const HdMaterialNetwork2& network);
 
-// Resolves symbolic image samples against `lookup_texture`, optimizes, and
-// instantiates the Mitsuba plugins for `variant`. Does not mutate `prepared`.
-CompiledMaterialXResult InstantiateMaterialXShaders(
-    const PreparedMaterialX& prepared, std::string_view variant,
+// Resolves symbolic texture samples against `lookup_texture`, optimizes, and
+// instantiates the Mitsuba BSDF, optional emitter, and optional displacement
+// texture for `variant`.
+TranslatedMaterial CompileMaterialXNetwork(
+    const SdfPath& id, const LoweredMaterialX& lowered,
     const std::function<const CachedTexture*(const TextureKey&)>&
-        lookup_texture);
+        lookup_texture,
+    std::string_view variant);
+
+// --- Offline translation (usd_mitsuba, via hdmitsuba_ext) ---
+
+// Translates a `UsdShadeMaterial` prim for `variant`, returning
+// `{material, has_displacement}`, or `std::nullopt` if `prim` has no valid
+// MaterialX surface or displacement shader.
+std::optional<std::pair<TranslatedMaterial, bool>> TranslateUsdMaterialX(
+    const UsdPrim& prim, UsdTimeCode time, std::string_view variant);
 
 PXR_NAMESPACE_CLOSE_SCOPE

@@ -12,13 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "hdmitsuba/materialx/translator.h"
+#include "hdmitsuba/materialx/document_builder.h"
 
 #include <algorithm>
 #include <cstddef>
-#include <exception>
-#include <functional>
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -39,9 +36,6 @@
 #include <absl/strings/str_format.h>
 #include <absl/strings/strip.h>
 #include <absl/synchronization/mutex.h>
-#include <mitsuba/core/config.h>
-#include <mitsuba/core/properties.h>
-#include <mitsuba/core/spectrum.h>
 #include <pxr/base/gf/matrix3d.h>
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/base/gf/vec2d.h>
@@ -55,22 +49,14 @@
 #include <pxr/base/tf/token.h>
 #include <pxr/base/vt/value.h>
 #include <pxr/imaging/hd/material.h>
-#include <pxr/imaging/hd/materialSchema.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/pxr.h>
-#include <pxr/usd/ar/resolverContextBinder.h>
-#include <pxr/usd/ar/resolverScopedCache.h>
 #include <pxr/usd/sdf/assetPath.h>
+#include <pxr/usd/sdf/path.h>
 #include <pxr/usd/sdr/registry.h>
 #include <pxr/usd/sdr/shaderNode.h>
-#include <pxr/usd/usd/stage.h>
-#include <pxr/usdImaging/usdImaging/dataSourceMaterial.h>
-#include <pxr/usdImaging/usdImaging/dataSourceStageGlobals.h>
 
 #include "hdmitsuba/material.h"
-#include "hdmitsuba/materialx/compiler.h"
-#include "hdmitsuba/prim_translator.h"
-#include "hdmitsuba/texture_cache.h"
 #include "hdmitsuba/utils.h"
 
 PXR_NAMESPACE_OPEN_SCOPE
@@ -180,8 +166,7 @@ bool IsMaterialXTerminal(const HdMaterialNetwork2& network,
 // `std::nullopt` if `val` holds an unsupported type.
 std::optional<std::pair<std::string, std::string>> FormatMtlxParam(
     const mx::NodeDef* nd, const HdMaterialNode2& hd_node,
-    const std::string& name, const VtValue& val,
-    std::string_view forced_type = {}) {
+    const std::string& name, const VtValue& val, std::string_view forced_type) {
   std::string explicit_type(forced_type);
   if (explicit_type.empty() && nd) {
     if (mx::InputPtr p = nd->getActiveInput(name)) explicit_type = p->getType();
@@ -439,12 +424,21 @@ void UpgradeMaterialXDocument(const mx::DocumentPtr& doc,
   }
 }
 
-// Populates a standalone, upgraded `mx::Document` with the MaterialX subgraphs
-// rooted at `surface_conn` and `disp_conn`, attached to `std_libs`.
-mx::DocumentPtr BuildMaterialXDocument(
-    const HdMaterialNetwork2& network, const mx::ConstDocumentPtr& std_libs,
-    const HdMaterialConnection2* surface_conn,
-    const HdMaterialConnection2* disp_conn) {
+}  // namespace
+
+namespace mtlx_detail {
+
+std::pair<mx::DocumentPtr, bool> BuildMaterialXDocument(
+    const HdMaterialNetwork2& network) {
+  auto [surface_conn, surf_rank] =
+      FindTerminalConnection(network, HdMaterialTerminalTokens->surface);
+  auto [disp_conn, disp_rank] =
+      FindTerminalConnection(network, HdMaterialTerminalTokens->displacement);
+  if (!IsMaterialXTerminal(network, surface_conn)) surface_conn = nullptr;
+  if (!IsMaterialXTerminal(network, disp_conn)) disp_conn = nullptr;
+  if (!surface_conn && !disp_conn) return {};
+
+  const mx::ConstDocumentPtr& std_libs = GetMaterialXStdLibraries();
   const std::string* version = GetMtlxVersion(network);
   DocBuildCtx ctx{network, std_libs, mx::createDocument()};
   ctx.doc->setVersionString(version ? *version : "1.38");
@@ -459,7 +453,7 @@ mx::DocumentPtr BuildMaterialXDocument(
   };
   bool ok = add_terminal("out_surface", surface_conn);
   ok |= add_terminal("out_displacement", disp_conn);
-  if (!ok) return nullptr;
+  if (!ok) return {};
 
   // Upgrade the small standalone user graph BEFORE attaching `std_libs`.
   UpgradeMaterialXDocument(ctx.doc, version != nullptr);
@@ -474,108 +468,9 @@ mx::DocumentPtr BuildMaterialXDocument(
     }
     ctx.doc->setDataLibrary(overlay);
   }
-  return std::move(ctx.doc);
+  return {std::move(ctx.doc), disp_rank < surf_rank};
 }
 
-template <typename Float, typename Spectrum>
-TranslatedMaterial TranslateWithTextureCache(
-    const SdfPath& id, const PreparedMaterialX& prepared,
-    const absl::flat_hash_set<TextureKey>& keys, std::string_view variant) {
-  TextureCache<Float, Spectrum> texture_cache;
-  texture_cache.Preload(keys);
-  return TranslateMaterialXNetwork(
-      id, prepared, [&](const TextureKey& k) { return texture_cache.Find(k); },
-      variant);
-}
-
-}  // namespace
-
-std::shared_ptr<const PreparedMaterialX> PrepareMaterialXNetwork(
-    const SdfPath& id, const HdMaterialNetwork2& network,
-    const std::function<void(const TextureKey&)>& callback) {
-  auto [surface_conn, surf_rank] =
-      FindTerminalConnection(network, HdMaterialTerminalTokens->surface);
-  auto [disp_conn, disp_rank] =
-      FindTerminalConnection(network, HdMaterialTerminalTokens->displacement);
-  if (!IsMaterialXTerminal(network, surface_conn)) surface_conn = nullptr;
-  if (!IsMaterialXTerminal(network, disp_conn)) disp_conn = nullptr;
-  if (!surface_conn && !disp_conn) return nullptr;
-  try {
-    mx::DocumentPtr doc = BuildMaterialXDocument(
-        network, GetMaterialXStdLibraries(), surface_conn, disp_conn);
-    if (!doc) return nullptr;
-    return LowerMaterialXShaders(doc->getOutput("out_surface"),
-                                 doc->getOutput("out_displacement"),
-                                 disp_rank < surf_rank, callback);
-  } catch (const std::exception& e) {
-    TF_WARN("Failed to translate MaterialX network '%s': %s", id.GetText(),
-            e.what());
-    return nullptr;
-  }
-}
-
-TranslatedMaterial TranslateMaterialXNetwork(
-    const SdfPath& id, const PreparedMaterialX& prepared,
-    const std::function<const CachedTexture*(const TextureKey&)>&
-        lookup_texture,
-    std::string_view variant) {
-  TranslatedMaterial res;
-  try {
-    CompiledMaterialXResult compiled =
-        InstantiateMaterialXShaders(prepared, variant, lookup_texture);
-    res.bsdf = std::move(compiled.bsdf);
-    res.mesh_attributes = std::move(compiled.mesh_attributes);
-    res.displacement = std::move(compiled.displacement);
-    if (compiled.radiance_texture) {
-      mitsuba::ref<mitsuba::Object> radiance =
-          std::move(compiled.radiance_texture);
-      if (absl::StrContains(variant, "spectral")) {
-        // Linear sRGB colors are relative to the D65 white point. As for
-        // Mitsuba's own RGB emitter colors, multiply the upsampled color by
-        // the D65 spectrum.
-        mitsuba::Properties d65_props("d65");
-        d65_props.set("nested", radiance);
-        radiance = CreateExpandedObject(d65_props, variant,
-                                        mitsuba::ObjectType::Texture);
-      }
-      mitsuba::Properties emitter_props("area");
-      emitter_props.set("radiance", radiance);
-      res.shape_emitter_props = std::move(emitter_props);
-    }
-  } catch (const std::exception& e) {
-    TF_WARN("Failed to translate MaterialX network '%s': %s", id.GetText(),
-            e.what());
-  }
-  return res;
-}
-
-std::optional<std::pair<TranslatedMaterial, bool>> TranslateUsdMaterialX(
-    const UsdPrim& prim, UsdTimeCode time, std::string_view variant) {
-  if (!prim) return std::nullopt;
-  ArResolverContextBinder binder(prim.GetStage()->GetPathResolverContext());
-  ArResolverScopedCache resolver_cache;
-
-  struct Globals final : UsdImagingDataSourceStageGlobals {
-    UsdTimeCode time;
-    explicit Globals(UsdTimeCode t) : time(t) {}
-    UsdTimeCode GetTime() const override { return time; }
-    void FlagAsTimeVarying(const SdfPath&,
-                           const HdDataSourceLocator&) const override {}
-    void FlagAsAssetPathDependent(const SdfPath&) const override {}
-  } globals(time);
-
-  HdMaterialNetwork2 net = ConvertMaterialSchema(
-      HdMaterialSchema(UsdImagingDataSourceMaterial::New(prim, globals)));
-  absl::flat_hash_set<TextureKey> keys;
-  auto prepared = PrepareMaterialXNetwork(
-      prim.GetPath(), net, [&](const TextureKey& k) { keys.insert(k); });
-  if (!prepared) return std::nullopt;
-  using namespace mitsuba;
-  TranslatedMaterial trans =
-      MI_INVOKE_VARIANT(variant, TranslateWithTextureCache, prim.GetPath(),
-                        *prepared, keys, variant);
-  if (trans.bsdf) trans.bsdf->set_id(prim.GetPath().GetAsString());
-  return std::make_pair(std::move(trans), HasMaterialXDisplacement(*prepared));
-}
+}  // namespace mtlx_detail
 
 PXR_NAMESPACE_CLOSE_SCOPE

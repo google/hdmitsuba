@@ -27,6 +27,7 @@
 #include <pxr/imaging/hd/materialSchema.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/imaging/hd/sceneIndex.h>
+#include <pxr/imaging/hd/tokens.h>
 #include <pxr/imaging/hd/types.h>
 #include <pxr/pxr.h>
 #include <pxr/usd/sdf/path.h>
@@ -156,6 +157,36 @@ HdMaterialNetwork2 ConvertMaterialSchema(const HdMaterialSchema& schema) {
     }
   }
   return network2;
+}
+
+std::pair<const HdMaterialConnection2*, int> FindTerminalConnection(
+    const HdMaterialNetwork2& network, const TfToken& terminal) {
+  const TfTokenVector contexts = GetMaterialRenderContexts();
+  for (size_t i = 0; i < contexts.size(); ++i) {
+    TfToken key = contexts[i].IsEmpty()
+                      ? terminal
+                      : TfToken(SdfPath::JoinIdentifier(contexts[i], terminal));
+    auto it = network.terminals.find(key);
+    if (it == network.terminals.end() || it->second.upstreamNode.IsEmpty()) {
+      continue;
+    }
+    const HdMaterialConnection2* conn = &it->second;
+    if (terminal == HdMaterialTerminalTokens->displacement) {
+      auto node_it = network.nodes.find(conn->upstreamNode);
+      if (node_it != network.nodes.end() &&
+          node_it->second.nodeTypeId == TfToken("UsdPreviewSurface")) {
+        auto conn_it =
+            node_it->second.inputConnections.find(TfToken("displacement"));
+        if (conn_it == node_it->second.inputConnections.end() ||
+            conn_it->second.empty()) {
+          return {nullptr, 0};
+        }
+        conn = &conn_it->second[0];
+      }
+    }
+    return {conn, static_cast<int>(contexts.size() - i)};
+  }
+  return {nullptr, 0};
 }
 
 HdMitsubaMaterial::HdMitsubaMaterial(const SdfPath& id) : HdMaterial(id) {}

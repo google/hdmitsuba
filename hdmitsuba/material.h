@@ -14,6 +14,11 @@
 
 #pragma once
 
+#include <optional>
+#include <utility>
+
+#include <mitsuba/core/object.h>
+#include <mitsuba/core/properties.h>
 #include <pxr/imaging/hd/material.h>
 #include <pxr/imaging/hd/materialSchema.h>
 #include <pxr/imaging/hd/sprim.h>
@@ -21,10 +26,49 @@
 #include <pxr/pxr.h>
 #include <pxr/usd/sdf/path.h>
 
+#include "hdmitsuba/utils.h"
+
 PXR_NAMESPACE_OPEN_SCOPE
+
+// Displacement texture of a material.
+struct MaterialDisplacement {
+  mitsuba::ref<mitsuba::Object> texture = nullptr;
+  // Whether evaluating `texture` requires UV coordinates ("st") on the mesh.
+  bool requires_uv = true;
+  // Whether `texture` returns a 3D vector displacement in
+  // (dPdu, dPdv, N) tangent space, instead of a scalar along the normal.
+  bool is_vector = false;
+  // Mesh attributes read by `texture`.
+  MeshAttributeRequests attributes;
+
+  bool operator==(const MaterialDisplacement& other) const {
+    return texture == other.texture && requires_uv == other.requires_uv &&
+           is_vector == other.is_vector && attributes == other.attributes;
+  }
+  bool operator!=(const MaterialDisplacement& other) const {
+    return !(*this == other);
+  }
+};
+
+struct TranslatedMaterial {
+  mitsuba::ref<mitsuba::Object> bsdf = nullptr;
+  std::optional<mitsuba::Properties> shape_emitter_props = std::nullopt;
+  MaterialDisplacement displacement;
+  mitsuba::ref<mitsuba::Object> interior_medium = nullptr;
+  // Primvars that the BSDF and shape emitter read as mesh attributes.
+  MeshAttributeRequests mesh_attributes;
+};
 
 TfTokenVector GetMaterialRenderContexts();
 HdMaterialNetwork2 ConvertMaterialSchema(const HdMaterialSchema& schema);
+
+// Returns `{connection, priority}` (higher = higher priority across
+// `GetMaterialRenderContexts()`) of the highest-priority connected terminal,
+// or `{nullptr, 0}` if none is connected. A displacement terminal driven by a
+// `UsdPreviewSurface` resolves to that shader's `inputs:displacement`
+// connection (`{nullptr, 0}` if unconnected).
+std::pair<const HdMaterialConnection2*, int> FindTerminalConnection(
+    const HdMaterialNetwork2& network, const TfToken& terminal);
 
 class HdMitsubaMaterial final : public HdMaterial {
  public:

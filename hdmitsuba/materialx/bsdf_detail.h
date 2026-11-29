@@ -180,12 +180,6 @@ Spectrum GgxReflAlbedo(const Float& n_dot_v, const Float& alpha,
   return dr::minimum(dr::fmadd(f_nv, k, 1.0f) * e_ss, 1.0f);
 }
 
-template <typename Float>
-Float F0ToIor(const Float& f0) {
-  Float s = dr::sqrt(dr::clip(f0, 0.01f, 0.99f));
-  return (1.0f + s) / (1.0f - s);
-}
-
 // Hoffman-Schlick generalized Fresnel (MaterialX `mx_fresnel_hoffman_schlick`).
 template <typename Float, typename Spectrum>
 Spectrum FresnelHoffmanSchlick(const Float& cos_theta, const Spectrum& f0,
@@ -329,20 +323,6 @@ template <typename Float>
 Float GgxG2OverG1(const Float& g1_i, const Float& g1_o) {
   return g1_o /
          dr::maximum(dr::fmadd(g1_o, 1.0f - g1_i, g1_i), dr::Epsilon<Float>);
-}
-
-// Clamps IOR positive, and away from 1 for solid transmission to avoid the
-// `wi + eta * wo == 0` half-vector singularity.
-template <typename Float>
-Float SafeDielectricIor(const Float& ior_raw, bool solid_trans) {
-  using ScalarFloat = dr::scalar_t<Float>;
-  constexpr ScalarFloat kIorEps = 1e-4f;
-  Float ior = dr::maximum(ior_raw, kIorEps);
-  if (!solid_trans) return ior;
-  return dr::select(
-      dr::abs(ior - 1.0f) < kIorEps,
-      dr::select(ior < 1.0f, Float(1.0f - kIorEps), Float(1.0f + kIorEps)),
-      ior);
 }
 
 // Clamps conductor `ior` away from zero to avoid `0 / 0` in

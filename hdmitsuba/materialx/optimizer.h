@@ -16,47 +16,42 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
+
+#include "hdmitsuba/materialx/program.h"
 
 namespace mitsuba::mtlx {
 
-struct MtlxValueProgram;
-struct MtlxBsdfProgram;
+// Reachability masks `{live_nodes, live_regions}` from program roots.
+// `live_regions[k]` is empty when region `k` is dead, otherwise parallel to
+// `prog.regions[k].nodes`.
+std::pair<std::vector<uint8_t>, std::vector<std::vector<uint8_t>>>
+ComputeLiveMask(const Program& prog);
 
-// Reachability mask over `prog.nodes` and `prog.regions` from program roots.
-struct LiveMask {
-  std::vector<uint8_t> node;
-  std::vector<uint8_t> region;
-};
-
-LiveMask ComputeLiveMask(const MtlxValueProgram& prog,
-                         const MtlxBsdfProgram* bsdf = nullptr);
-
-// Compaction tables returned by `OptimizeValueProgram` / `OptimizeBsdfProgram`
-// so the compiler can compact parallel input textures and mesh attribute
-// requests to only live entries in original order.
+// Scheduled program and compaction tables returned by `OptimizeProgram` so the
+// compiler can compact parallel input textures and mesh attribute requests to
+// only live entries in original order.
 struct OptimizeResult {
+  Program prog;
   // Maps compacted texture input index -> original texture input index.
   std::vector<uint16_t> live_inputs;
   // Maps compacted mesh attribute index -> original mesh attribute index.
   std::vector<uint16_t> live_attrs;
 };
 
-// Runs `PruneAndSchedule` and verifies the resulting SSA value program.
-OptimizeResult OptimizeValueProgram(MtlxValueProgram& prog);
+// Runs IR optimization and scheduling (`SimplifyClosures ->
+// ExpandClosureParams -> PruneAndSchedule`), verifying stage invariants along
+// the way. When `spectral_result` is true, wraps `prog.result_root` in
+// unbounded `Op::ToSpectrum`.
+OptimizeResult OptimizeProgram(Program prog, bool spectral_result = false);
 
-// Runs `SimplifyClosures -> PruneAndSchedule` and verifies the resulting SSA
-// BSDF program.
-OptimizeResult OptimizeBsdfProgram(MtlxBsdfProgram& prog);
-
-// Validates SSA, region, schedule, and closure invariants. Throws
+// Validates SSA, region, closure, and stage invariants. Throws
 // `std::logic_error` on any violation.
-void VerifyValueProgram(const MtlxValueProgram& prog, bool scheduled = true);
-void VerifyBsdfProgram(const MtlxBsdfProgram& prog, bool scheduled = true);
+void VerifyProgram(const Program& prog, ProgramStage stage);
 
-// Formats a value or BSDF program in human-readable SSA form grouped by
-// `[uniform]` / `[opacity]` / `[surface]` / `[region]` / `[closures]` bands.
-std::string DumpValueProgram(const MtlxValueProgram& prog);
-std::string DumpBsdfProgram(const MtlxBsdfProgram& prog);
+// Formats a program in human-readable SSA form grouped by
+// `[uniform]` / `[opacity]` / `[surface]` / `[closures]` / `[region]` bands.
+std::string DumpProgram(const Program& prog);
 
 }  // namespace mitsuba::mtlx
