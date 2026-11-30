@@ -577,9 +577,8 @@ void CompactVec(Vec& vec, absl::Span<const uint16_t> live) {
 }
 
 // Monotonically compacts `params`, `attr_names`, and texture `inputs`,
-// returning `{live_inputs, live_attrs}`.
-std::pair<std::vector<uint16_t>, std::vector<uint16_t>> CompactProgramTables(
-    Program& out) {
+// returning the final `OptimizeResult`.
+OptimizeResult CompactProgramTables(Program out) {
   auto for_each_node = [&](auto&& fn) {
     for (Node& n : out.nodes) fn(n);
     for (Region& r : out.regions) {
@@ -624,7 +623,8 @@ std::pair<std::vector<uint16_t>, std::vector<uint16_t>> CompactProgramTables(
         break;
     }
   });
-  return {std::move(live_inputs), std::move(live_attrs)};
+  return {std::move(out), std::move(live_inputs), std::move(live_attrs),
+          std::move(param_map)};
 }
 
 // Packs uniform values read outside `[0 .. uniform_end)` into opaque
@@ -849,9 +849,8 @@ OptimizeResult PruneAndSchedule(Program prog) {
   out.bsdf_root = remap_root(prog.bsdf_root);
   out.opacity_root = remap_root(prog.opacity_root);
 
-  auto [live_inputs, live_attrs] = CompactProgramTables(out);
   PackUniformScalars(out, hoisted_const_begin);
-  return {std::move(out), std::move(live_inputs), std::move(live_attrs)};
+  return CompactProgramTables(std::move(out));
 }
 
 // --- Verification & Dumping ---

@@ -38,6 +38,8 @@ struct OptimizeResult {
   std::vector<uint16_t> live_inputs;
   // Maps compacted mesh attribute index -> original mesh attribute index.
   std::vector<uint16_t> live_attrs;
+  // Maps original parameter index -> compacted index (`kMaxImm` if dead).
+  std::vector<uint16_t> param_remap;
 };
 
 // Runs IR optimization and scheduling (`SimplifyClosures ->

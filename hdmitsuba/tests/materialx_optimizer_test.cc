@@ -15,6 +15,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -33,11 +36,22 @@
 #include <mitsuba/render/interaction.h>
 #include <mitsuba/render/srgb.h>
 #include <mitsuba/render/texture.h>
+#include <pxr/base/gf/matrix3d.h>
+#include <pxr/base/gf/vec3f.h>
+#include <pxr/base/gf/vec4f.h>
+#include <pxr/base/tf/token.h>
+#include <pxr/base/vt/value.h>
+#include <pxr/imaging/hd/material.h>
+#include <pxr/pxr.h>
+#include <pxr/usd/sdf/path.h>
 
+#include "hdmitsuba/material.h"
+#include "hdmitsuba/materialx/compiler.h"
 #include "hdmitsuba/materialx/evaluator.h"
 #include "hdmitsuba/materialx/ir_builder.h"
 #include "hdmitsuba/materialx/optimizer.h"
 #include "hdmitsuba/materialx/program.h"
+#include "hdmitsuba/texture_cache.h"
 
 namespace mitsuba::mtlx {
 namespace {
@@ -416,6 +430,7 @@ TEST(MaterialXOptimizerTest,
   EXPECT_EQ(p.Args(p.bsdf_root)[DiffuseArg::kNormal], kInvalidNode);
   EXPECT_EQ(res.live_inputs, (std::vector<uint16_t>{1}));
   EXPECT_EQ(res.live_attrs, (std::vector<uint16_t>{1}));
+  EXPECT_EQ(res.param_remap, (std::vector<uint16_t>{kMaxImm, 0}));
   ASSERT_EQ(p.params.size(), 1u);
   EXPECT_DOUBLE_EQ(p.params[0], 0.9);
   EXPECT_EQ(p.attr_names, (std::vector<std::string>{"live_attr"}));
@@ -951,5 +966,265 @@ TEST(MaterialXOptimizerTest, SpectralResultUnwrapsEval3AndUpsamplesRawRoot) {
   MI_INVOKE_VARIANT(variant, RunSpectralResultTest);
 }
 
+TEST(MaterialXOptimizerTest, OptimizeProgramReturnsParamRemapAcrossRegions) {
+  Program p;
+  IrBuilder b(p);
+  b.Param(0.1);  // Dead param 0.
+  NodeId p1 = b.Param(0.2);
+  b.Param(0.3);  // Dead param 2.
+  p.result_root = b.Emit(Op::HeightToNormal, {p1}, 0);
+
+  Region reg;
+  IrBuilder rb(reg, p);
+  reg.height_root = rb.Mul(rb.Chan(rb.GeomUV(), 0), rb.Param(0.4));
+  p.regions.push_back(std::move(reg));
+
+  OptimizeResult res = OptimizeProgram(std::move(p));
+  EXPECT_EQ(res.param_remap, (std::vector<uint16_t>{kMaxImm, 0, kMaxImm, 1}));
+  EXPECT_EQ(res.prog.params, (std::vector<double>{0.2, 0.4}));
+}
+
 }  // namespace
 }  // namespace mitsuba::mtlx
+
+PXR_NAMESPACE_OPEN_SCOPE
+namespace {
+
+class MaterialXParamDiffTest : public ::testing::Test {
+ protected:
+  static void SetUpTestSuite() {
+    mitsuba::Thread::static_initialization();
+    mitsuba::Logger::static_initialization();
+  }
+  static void TearDownTestSuite() {
+    mitsuba::Logger::static_shutdown();
+    mitsuba::Thread::static_shutdown();
+  }
+};
+
+TranslatedMaterial CompileTestNetwork(const HdMaterialNetwork2& net) {
+  SdfPath id("/Mat");
+  std::optional<LoweredMaterialX> lowered = LowerMaterialXNetwork(id, net);
+  EXPECT_TRUE(lowered.has_value());
+  if (!lowered) return {};
+  TranslatedMaterial tm = CompileMaterialXNetwork(
+      id, *lowered, [](const TextureKey&) { return nullptr; }, "scalar_rgb");
+  EXPECT_NE(tm.bsdf, nullptr);
+  return tm;
+}
+
+void AddNode(
+    HdMaterialNetwork2& net, const char* path, const char* type_id,
+    std::initializer_list<std::pair<const char*, VtValue>> params = {},
+    std::initializer_list<std::pair<const char*, const char*>> conns = {},
+    const char* terminal = nullptr) {
+  HdMaterialNode2& n = net.nodes[SdfPath(path)];
+  n.nodeTypeId = TfToken(type_id);
+  for (const auto& [k, v] : params) n.parameters[TfToken(k)] = v;
+  for (const auto& [k, src] : conns) {
+    n.inputConnections[TfToken(k)] = {{SdfPath(src), TfToken("out")}};
+  }
+  if (terminal) {
+    net.terminals[TfToken(terminal)] = {SdfPath(path), TfToken("out")};
+  }
+}
+
+template <typename T>
+std::optional<MaterialXParamPatch> DiffWithParam(const TranslatedMaterial& tm,
+                                                 const HdMaterialNetwork2& net,
+                                                 const char* path,
+                                                 const char* param, T val) {
+  EXPECT_NE(tm.mtlx_param_state, nullptr);
+  if (!tm.mtlx_param_state) return std::nullopt;
+  HdMaterialNetwork2 next = net;
+  next.nodes[SdfPath(path)].parameters[TfToken(param)] =
+      VtValue(std::move(val));
+  return DiffMaterialXParams(*tm.mtlx_param_state, net, next);
+}
+
+TEST_F(MaterialXParamDiffTest, SlotRoutingColorSpaceAndRejections) {
+  HdMaterialNetwork2 net;
+  AddNode(net, "/Mat/OpenPBR", "ND_open_pbr_surface_surfaceshader",
+          {{"base_color", VtValue(GfVec3f(0.5f, 0.25f, 0.1f))},
+           {"colorSpace:base_color", VtValue(TfToken("srgb_texture"))},
+           {"coat_weight", VtValue(0.0f)},
+           {"base_weight", VtValue(1.0f)},
+           {"emission_luminance", VtValue(2.0f)},
+           {"geometry_opacity", VtValue(0.5f)}},
+          {}, "mtlx:surface");
+  TranslatedMaterial tm = CompileTestNetwork(net);
+  ASSERT_NE(tm.mtlx_param_state, nullptr);
+  ASSERT_NE(tm.edf_texture, nullptr);
+  auto diff = [&](const char* param, auto val) {
+    return DiffWithParam(tm, net, "/Mat/OpenPBR", param, std::move(val));
+  };
+
+  auto noop = DiffMaterialXParams(*tm.mtlx_param_state, net, net);
+  ASSERT_TRUE(noop.has_value());
+  EXPECT_TRUE(noop->Empty());
+
+  // sRGB `base_color` converts to linear Rec.709 and updates BSDF only.
+  auto bsdf_only = diff("base_color", GfVec3f(0.6f, 0.0f, 1.0f));
+  ASSERT_TRUE(bsdf_only.has_value());
+  ASSERT_EQ(bsdf_only->bsdf_updates.size(), 3u);
+  EXPECT_TRUE(bsdf_only->edf_updates.empty());
+  EXPECT_NEAR(bsdf_only->bsdf_updates[0].second, 0.318547f, 1e-4f);
+  EXPECT_NEAR(bsdf_only->bsdf_updates[1].second, 0.0f, 1e-6f);
+  EXPECT_NEAR(bsdf_only->bsdf_updates[2].second, 1.0f, 1e-5f);
+
+  // `emission_luminance` updates EDF only; `geometry_opacity` updates both.
+  auto edf_only = diff("emission_luminance", 5.0f);
+  ASSERT_TRUE(edf_only.has_value());
+  EXPECT_TRUE(edf_only->bsdf_updates.empty());
+  ASSERT_EQ(edf_only->edf_updates.size(), 1u);
+  EXPECT_FLOAT_EQ(edf_only->edf_updates[0].second, 5.0f);
+
+  auto dual = diff("geometry_opacity", 0.75f);
+  ASSERT_TRUE(dual.has_value());
+  ASSERT_EQ(dual->bsdf_updates.size(), 1u);
+  ASSERT_EQ(dual->edf_updates.size(), 1u);
+  EXPECT_FLOAT_EQ(dual->bsdf_updates[0].second, 0.75f);
+  EXPECT_FLOAT_EQ(dual->edf_updates[0].second, 0.75f);
+
+  // Baked 0/1, non-finite, metadata, and added-param edits require rebuild.
+  EXPECT_FALSE(diff("coat_weight", 0.25f));
+  EXPECT_FALSE(diff("base_weight", 0.5f));
+  EXPECT_FALSE(
+      diff("geometry_opacity", std::numeric_limits<float>::quiet_NaN()));
+  EXPECT_FALSE(
+      diff("geometry_opacity", std::numeric_limits<float>::infinity()));
+  EXPECT_FALSE(diff("colorSpace:base_color", TfToken("lin_rec709")));
+  EXPECT_FALSE(diff("fuzz_weight", 0.3f));
+}
+
+TEST_F(MaterialXParamDiffTest, DeadChannelAndMatrixParams) {
+  // Dead alpha channel on `color4` -> `convert` -> `color3` yields empty patch.
+  {
+    HdMaterialNetwork2 net;
+    AddNode(net, "/Mat/C4", "ND_constant_color4",
+            {{"value", VtValue(GfVec4f(0.4f, 0.5f, 0.6f, 0.2f))}});
+    AddNode(net, "/Mat/Conv", "ND_convert_color4_color3", {},
+            {{"in", "/Mat/C4"}});
+    AddNode(net, "/Mat/Surf", "ND_open_pbr_surface_surfaceshader", {},
+            {{"base_color", "/Mat/Conv"}}, "mtlx:surface");
+    auto patch = DiffWithParam(CompileTestNetwork(net), net, "/Mat/C4", "value",
+                               GfVec4f(0.4f, 0.5f, 0.6f, 0.9f));
+    ASSERT_TRUE(patch.has_value());
+    EXPECT_TRUE(patch->Empty());
+  }
+
+  // Non-baked `matrix33` updates in place; a matrix with an all-zero baked row
+  // falls back to rebuild.
+  {
+    GfMatrix3d m(0.5, 0.1, 0.0, 0.2, 0.6, 0.0, 0.0, 0.0, 0.8);
+    HdMaterialNetwork2 net;
+    AddNode(net, "/Mat/Xform", "ND_transformmatrix_vector3",
+            {{"in", VtValue(GfVec3f(0.2f, 0.3f, 0.4f))}, {"mat", VtValue(m)}});
+    AddNode(net, "/Mat/Conv", "ND_convert_vector3_color3", {},
+            {{"in", "/Mat/Xform"}});
+    AddNode(net, "/Mat/Surf", "ND_open_pbr_surface_surfaceshader", {},
+            {{"base_color", "/Mat/Conv"}}, "mtlx:surface");
+
+    GfMatrix3d m2 = m;
+    m2[0][0] = 0.7;
+    auto ok =
+        DiffWithParam(CompileTestNetwork(net), net, "/Mat/Xform", "mat", m2);
+    ASSERT_TRUE(ok.has_value());
+    ASSERT_EQ(ok->bsdf_updates.size(), 1u);
+    EXPECT_FLOAT_EQ(ok->bsdf_updates[0].second, 0.7f);
+
+    m[2][2] = m2[2][2] = 0.0;
+    net.nodes[SdfPath("/Mat/Xform")].parameters[TfToken("mat")] = VtValue(m);
+    EXPECT_FALSE(
+        DiffWithParam(CompileTestNetwork(net), net, "/Mat/Xform", "mat", m2));
+  }
+}
+
+TEST_F(MaterialXParamDiffTest, FoldedConditionsAndBoolFlags) {
+  // Folded `ND_ifgreater_boolean` driving `geometry_thin_walled` rebuilds on
+  // either operand while `base_color` updates; compound expr disables updates.
+  {
+    HdMaterialNetwork2 net;
+    AddNode(net, "/Mat/F", "ND_constant_float", {{"value", VtValue(0.5f)}});
+    AddNode(net, "/Mat/Cmp", "ND_ifgreater_boolean",
+            {{"value2", VtValue(0.2f)}}, {{"value1", "/Mat/F"}});
+    AddNode(net, "/Mat/OpenPBR", "ND_open_pbr_surface_surfaceshader",
+            {{"base_color", VtValue(GfVec3f(0.5f, 0.3f, 0.2f))}},
+            {{"geometry_thin_walled", "/Mat/Cmp"}}, "mtlx:surface");
+    TranslatedMaterial tm = CompileTestNetwork(net);
+    EXPECT_TRUE(DiffWithParam(tm, net, "/Mat/OpenPBR", "base_color",
+                              GfVec3f(0.2f, 0.7f, 0.3f)));
+    EXPECT_FALSE(DiffWithParam(tm, net, "/Mat/F", "value", 0.8f));
+    EXPECT_FALSE(DiffWithParam(tm, net, "/Mat/Cmp", "value2", 0.3f));
+
+    AddNode(net, "/Mat/Add", "ND_add_float", {{"in2", VtValue(0.1f)}},
+            {{"in1", "/Mat/F"}});
+    net.nodes[SdfPath("/Mat/Cmp")].inputConnections[TfToken("value1")] = {
+        {SdfPath("/Mat/Add"), TfToken("out")}};
+    EXPECT_FALSE(DiffWithParam(CompileTestNetwork(net), net, "/Mat/OpenPBR",
+                               "base_color", GfVec3f(0.2f, 0.7f, 0.3f)));
+  }
+
+  // `ND_mix_surfaceshader` combining differing `thin_walled` branches disables
+  // incremental updates; matching `thin_walled` branches keep them enabled.
+  {
+    HdMaterialNetwork2 net;
+    AddNode(net, "/Mat/Fg", "ND_open_pbr_surface_surfaceshader",
+            {{"geometry_thin_walled", VtValue(true)}});
+    AddNode(net, "/Mat/Bg", "ND_open_pbr_surface_surfaceshader",
+            {{"geometry_thin_walled", VtValue(false)}});
+    AddNode(net, "/Mat/Mix", "ND_mix_surfaceshader", {{"mix", VtValue(0.5f)}},
+            {{"fg", "/Mat/Fg"}, {"bg", "/Mat/Bg"}}, "mtlx:surface");
+    EXPECT_FALSE(
+        DiffWithParam(CompileTestNetwork(net), net, "/Mat/Mix", "mix", 0.7f));
+
+    net.nodes[SdfPath("/Mat/Bg")].parameters[TfToken("geometry_thin_walled")] =
+        VtValue(true);
+    EXPECT_TRUE(
+        DiffWithParam(CompileTestNetwork(net), net, "/Mat/Mix", "mix", 0.7f));
+  }
+}
+
+TEST_F(MaterialXParamDiffTest, UpgradeNormalmapAndFoldedDisplacementSafety) {
+  // 1.38 `ND_normalmap` without `bitangent`: `upgradeVersion()` mutates it so
+  // its params rebuild while intact surface node params still update.
+  {
+    HdMaterialNetwork2 net;
+    AddNode(net, "/Mat/NM", "ND_normalmap",
+            {{"in", VtValue(GfVec3f(0.4f, 0.6f, 0.9f))},
+             {"scale", VtValue(0.5f)},
+             {"normal", VtValue(GfVec3f(0.0f, 0.2f, 0.98f))},
+             {"tangent", VtValue(GfVec3f(0.98f, 0.2f, 0.0f))}});
+    AddNode(net, "/Mat/OpenPBR", "ND_open_pbr_surface_surfaceshader",
+            {{"base_color", VtValue(GfVec3f(0.5f, 0.3f, 0.2f))}},
+            {{"geometry_normal", "/Mat/NM"}}, "mtlx:surface");
+    TranslatedMaterial tm = CompileTestNetwork(net);
+    EXPECT_FALSE(DiffWithParam(tm, net, "/Mat/NM", "normal",
+                               GfVec3f(0.1f, 0.2f, 0.97f)));
+    auto surf_patch = DiffWithParam(tm, net, "/Mat/OpenPBR", "base_color",
+                                    GfVec3f(0.2f, 0.6f, 0.3f));
+    ASSERT_TRUE(surf_patch.has_value());
+    EXPECT_EQ(surf_patch->bsdf_updates.size(), 3u);
+  }
+
+  // Shared float feeding surface roughness and a displacement shader that folds
+  // to `Zero()` must still reject fast updates.
+  {
+    HdMaterialNetwork2 net;
+    AddNode(net, "/Mat/Shared", "ND_constant_float",
+            {{"value", VtValue(0.2f)}});
+    AddNode(net, "/Mat/If", "ND_ifgreater_float",
+            {{"value2", VtValue(0.5f)}, {"in1", VtValue(0.3f)}},
+            {{"value1", "/Mat/Shared"}});
+    AddNode(net, "/Mat/Disp", "ND_displacement_float", {},
+            {{"displacement", "/Mat/If"}}, "mtlx:displacement");
+    AddNode(net, "/Mat/OpenPBR", "ND_open_pbr_surface_surfaceshader", {},
+            {{"specular_roughness", "/Mat/Shared"}}, "mtlx:surface");
+    TranslatedMaterial tm = CompileTestNetwork(net);
+    EXPECT_EQ(tm.displacement.texture, nullptr);
+    EXPECT_FALSE(DiffWithParam(tm, net, "/Mat/Shared", "value", 0.8f));
+  }
+}
+
+}  // namespace
+PXR_NAMESPACE_CLOSE_SCOPE

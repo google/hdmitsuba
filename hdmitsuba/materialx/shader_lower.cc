@@ -14,6 +14,7 @@
 
 #include "hdmitsuba/materialx/shader_lower.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -41,6 +42,7 @@ struct SurfaceRoots {
   NodeId bsdf = kInvalidNode;
   NodeId opacity = kInvalidNode;
   NodeId edf = kInvalidNode;
+  bool thin_walled = false;
 };
 
 struct SurfaceCaches {
@@ -48,6 +50,20 @@ struct SurfaceCaches {
   absl::flat_hash_map<NodeKey, NodeId> bsdf;
   absl::flat_hash_map<NodeKey, NodeId> edf;
 };
+
+// Evaluates a compile-time boolean closure flag (`energy_compensation`,
+// `retroreflective`, `thin_walled`), tainting any folded `Op::Param` (or
+// setting `has_unguarded_branch` on compound expressions).
+bool EvalStaticBoolFlag(ScopeLowerState& scope, NodeId id) {
+  if (auto c = scope.b.ConstScalar(id)) return *c != 0.0;
+  const mtlx::Node& n = scope.b.GetNode(id);
+  if (n.op == mtlx::Op::Param) {
+    scope.prog_state.folded_params.insert(n.imm);
+    return scope.prog_state.prog.params[n.imm] != 0.0;
+  }
+  scope.prog_state.has_unguarded_branch = true;
+  return true;
+}
 
 ScopedNode UnwrapTerminal(GraphResolver& r, const mx::OutputPtr& out,
                           const char* mat_input = "surfaceshader") {
@@ -151,10 +167,10 @@ NodeId LowerDiffuseClosure(ScopeLowerState& scope, const ScopedNode& node,
             : mtlx::kSheenContyKulla;
     return b.ClosureSheen(w, color, rough, mode, normal);
   }
-  uint16_t energy_comp =
-      (cat == "oren_nayar_diffuse_bsdf" && !b.IsZero(in("energy_compensation")))
-          ? 1
-          : 0;
+  uint16_t energy_comp = (cat == "oren_nayar_diffuse_bsdf" &&
+                          EvalStaticBoolFlag(scope, in("energy_compensation")))
+                             ? 1
+                             : 0;
   return b.ClosureDiffuse(w, color, rough, energy_comp, normal);
 }
 
@@ -186,8 +202,9 @@ NodeId LowerMicrofacetClosure(ScopeLowerState& scope, const ScopedNode& node,
     }
   }
   uint16_t mode = static_cast<uint16_t>(
-      sm |
-      (!b.IsZero(in("retroreflective")) ? mtlx::kScatterRetroreflective : 0));
+      sm | (EvalStaticBoolFlag(scope, in("retroreflective"))
+                ? mtlx::kScatterRetroreflective
+                : 0));
   NodeId rough = in("roughness");
   NodeId normal = in("normal", b.GeomNormal());
   NodeId tangent = in("tangent", b.GeomTangent());
@@ -331,17 +348,18 @@ SurfaceRoots LowerSurface(ScopeLowerState& scope, const ScopedNode& node,
   if (cat == "surface") {
     NodeId op = ScalarizeOpacity(b, b.Clip01(in("opacity", b.One())));
     NodeId bsdf = b.ClosureNull(), edf = b.Zero();
+    bool thin_walled = false;
     if (!b.IsZero(op)) {
       edf = b.Mul(LowerEdf(scope, ResolveConnected(ps.resolver, node, "edf"),
                            caches.edf),
                   op);
-      if (!b.IsZero(in("thin_walled"))) ps.prog.thin_walled = true;
+      thin_walled = EvalStaticBoolFlag(scope, in("thin_walled"));
       bsdf = b.ClosureMultiply(
           LowerBsdfClosure(scope, ResolveConnected(ps.resolver, node, "bsdf"),
                            caches.bsdf),
           op);
     }
-    res = {bsdf, op, edf};
+    res = {bsdf, op, edf, thin_walled};
   } else if (cat == "surface_unlit") {
     NodeId op = ScalarizeOpacity(b, b.Clip01(in("opacity", b.One())));
     NodeId em = b.Zero();
@@ -363,9 +381,10 @@ SurfaceRoots LowerSurface(ScopeLowerState& scope, const ScopedNode& node,
       res = child("fg");
     } else {
       SurfaceRoots fg = child("fg"), bg = child("bg");
+      if (fg.thin_walled != bg.thin_walled) ps.has_unguarded_branch = true;
       res = {b.ClosureMix(fg.bsdf, bg.bsdf, m),
              ScalarizeOpacity(b, b.Mix(fg.opacity, bg.opacity, m)),
-             b.Mix(fg.edf, bg.edf, m)};
+             b.Mix(fg.edf, bg.edf, m), fg.thin_walled || bg.thin_walled};
     }
   } else if (node.node->getType() == mx::EDF_TYPE_STRING) {
     res = {b.ClosureNull(), b.One(), LowerEdf(scope, node, caches.edf)};
@@ -436,7 +455,8 @@ std::pair<NodeId, bool> LowerDisplacement(
 }  // namespace
 
 std::optional<LoweredDocument> LowerMaterialXDocument(
-    const mx::DocumentPtr& doc, bool check_surface_displacement) {
+    const BuiltDocument& built) {
+  const mx::DocumentPtr& doc = built.doc;
   mx::OutputPtr surface_out = doc->getOutput("out_surface");
   mx::OutputPtr displacement_out = doc->getOutput("out_displacement");
   mx::NodePtr surface_node =
@@ -453,7 +473,7 @@ std::optional<LoweredDocument> LowerMaterialXDocument(
 
   if (surface_node) {
     ScopedNode surf_root = UnwrapTerminal(resolver, surface_out);
-    ProgramLowerState ps{doc, resolver, warned};
+    ProgramLowerState ps{doc, resolver, warned, built.param_sources};
     ScopeLowerState scope(ps);
     SurfaceCaches caches;
     SurfaceRoots roots = LowerSurface(scope, surf_root, caches);
@@ -461,8 +481,18 @@ std::optional<LoweredDocument> LowerMaterialXDocument(
     if (!ps.prog.IsZero(roots.edf)) {
       LoweredProgram edf{ps.prog, ps.images, ps.attr_requests};
       edf.prog.result_root = roots.edf;
-      edf.prog.thin_walled = false;
       lowered.edf = std::move(edf);
+    }
+
+    if (!ps.has_unguarded_branch) {
+      if (!ps.folded_params.empty()) {
+        absl::erase_if(ps.param_bindings, [&](const auto& entry) {
+          return std::any_of(
+              entry.second.slots.begin(), entry.second.slots.end(),
+              [&](uint16_t s) { return ps.folded_params.contains(s); });
+        });
+      }
+      lowered.param_bindings = std::move(ps.param_bindings);
     }
 
     LoweredProgram bsdf{std::move(ps.prog), std::move(ps.images),
@@ -470,11 +500,12 @@ std::optional<LoweredDocument> LowerMaterialXDocument(
     bsdf.prog.bsdf_root = roots.bsdf;
     bsdf.prog.opacity_root =
         bsdf.prog.IsOne(roots.opacity) ? kInvalidNode : roots.opacity;
+    bsdf.prog.thin_walled = roots.thin_walled;
     lowered.bsdf = std::move(bsdf);
   }
 
   ScopedNode disp_root;
-  if (surface_node && check_surface_displacement &&
+  if (surface_node && built.check_surface_displacement &&
       surface_out->getType() == mx::MATERIAL_TYPE_STRING) {
     ScopedNode surf_disp =
         UnwrapTerminal(resolver, surface_out, "displacementshader");
@@ -489,11 +520,17 @@ std::optional<LoweredDocument> LowerMaterialXDocument(
         UnwrapTerminal(resolver, displacement_out, "displacementshader");
   }
   if (disp_root) {
-    ProgramLowerState ps{doc, resolver, warned};
+    ProgramLowerState ps{doc, resolver, warned, built.param_sources};
     ScopeLowerState scope(ps);
     absl::flat_hash_map<NodeKey, std::pair<NodeId, bool>> disp_cache;
     auto [disp_val, disp_is_vec] =
         LowerDisplacement(scope, disp_root, disp_cache);
+    // Drop displacement-referenced surface bindings even when `disp_val` folds
+    // to `Zero()` so editing a shared parameter that could activate
+    // displacement triggers a rebuild.
+    for (const auto& [key, _] : ps.param_bindings) {
+      lowered.param_bindings.erase(key);
+    }
     if (!scope.b.IsZero(disp_val)) {
       LoweredProgram dp{std::move(ps.prog), std::move(ps.images),
                         std::move(ps.attr_requests)};

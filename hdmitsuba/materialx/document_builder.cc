@@ -15,6 +15,7 @@
 #include "hdmitsuba/materialx/document_builder.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -24,6 +25,7 @@
 
 #include <MaterialXCore/Definition.h>
 #include <MaterialXCore/Document.h>
+#include <MaterialXCore/Element.h>
 #include <MaterialXCore/Node.h>
 #include <MaterialXFormat/File.h>
 #include <MaterialXFormat/Util.h>
@@ -185,20 +187,6 @@ std::optional<std::pair<std::string, std::string>> FormatMtlxParam(
                                                 : std::move(explicit_type),
                           std::move(val_str));
   };
-  auto format_span = [](const auto* p, int n) {
-    std::string out;
-    for (int i = 0; i < n; ++i) {
-      if (i) out += ", ";
-      absl::StrAppendFormat(&out, "%.9g", p[i]);
-    }
-    return out;
-  };
-  auto try_vec = [&](auto tag, int n, std::string_view inferred_type)
-      -> std::optional<std::pair<std::string, std::string>> {
-    using T = decltype(tag);
-    if (!val.IsHolding<T>()) return std::nullopt;
-    return make(inferred_type, format_span(val.UncheckedGet<T>().data(), n));
-  };
 
   if (val.IsHolding<bool>()) {
     return make("boolean", val.UncheckedGet<bool>() ? "true" : "false");
@@ -219,29 +207,28 @@ std::optional<std::pair<std::string, std::string>> FormatMtlxParam(
     return make(usd_type == "asset" ? "filename" : "string",
                 val.UncheckedGet<TfToken>().GetString());
   }
-  if (val.IsHolding<float>()) {
-    return make("float", absl::StrFormat("%.9g", val.UncheckedGet<float>()));
+  std::array<double, 16> nums;
+  if (size_t n = mtlx_detail::UnpackNumericVtValue(val, nums)) {
+    std::string_view inferred =
+        n == 1   ? "float"
+        : n == 2 ? "vector2"
+        : n == 3 ? ((usd_type == "float3" || usd_type == "double3" ||
+                     usd_type == "vector3f" || usd_type == "vector3d" ||
+                     usd_type == "normal3f" || usd_type == "normal3d" ||
+                     usd_type == "point3f" || usd_type == "point3d")
+                        ? "vector3"
+                        : "color3")
+        : n == 4 ? ((usd_type == "float4" || usd_type == "double4") ? "vector4"
+                                                                    : "color4")
+        : n == 9 ? "matrix33"
+                 : "matrix44";
+    std::string s;
+    for (size_t i = 0; i < n; ++i) {
+      if (i) s += ", ";
+      absl::StrAppendFormat(&s, "%.9g", nums[i]);
+    }
+    return make(inferred, std::move(s));
   }
-  if (val.IsHolding<double>()) {
-    return make("float", absl::StrFormat("%.9g", val.UncheckedGet<double>()));
-  }
-  if (auto r = try_vec(GfVec2f{}, 2, "vector2")) return r;
-  if (auto r = try_vec(GfVec2d{}, 2, "vector2")) return r;
-  std::string_view v3_type =
-      (usd_type == "float3" || usd_type == "double3" ||
-       usd_type == "vector3f" || usd_type == "vector3d" ||
-       usd_type == "normal3f" || usd_type == "normal3d" ||
-       usd_type == "point3f" || usd_type == "point3d")
-          ? "vector3"
-          : "color3";
-  if (auto r = try_vec(GfVec3f{}, 3, v3_type)) return r;
-  if (auto r = try_vec(GfVec3d{}, 3, v3_type)) return r;
-  std::string_view v4_type =
-      (usd_type == "float4" || usd_type == "double4") ? "vector4" : "color4";
-  if (auto r = try_vec(GfVec4f{}, 4, v4_type)) return r;
-  if (auto r = try_vec(GfVec4d{}, 4, v4_type)) return r;
-  if (auto r = try_vec(GfMatrix3d{}, 9, "matrix33")) return r;
-  if (auto r = try_vec(GfMatrix4d{}, 16, "matrix44")) return r;
 
   TF_WARN("Unsupported MaterialX parameter type '%s'",
           val.GetTypeName().c_str());
@@ -428,8 +415,29 @@ void UpgradeMaterialXDocument(const mx::DocumentPtr& doc,
 
 namespace mtlx_detail {
 
-std::pair<mx::DocumentPtr, bool> BuildMaterialXDocument(
-    const HdMaterialNetwork2& network) {
+size_t UnpackNumericVtValue(const VtValue& val, std::array<double, 16>& out) {
+  auto copy = [&](const auto* p, size_t n) {
+    for (size_t i = 0; i < n; ++i) out[i] = static_cast<double>(p[i]);
+    return n;
+  };
+  auto try_vec = [&](auto tag, size_t n) -> size_t {
+    using T = decltype(tag);
+    return val.IsHolding<T>() ? copy(val.UncheckedGet<T>().data(), n) : 0;
+  };
+  if (val.IsHolding<float>()) return copy(&val.UncheckedGet<float>(), 1);
+  if (val.IsHolding<double>()) return copy(&val.UncheckedGet<double>(), 1);
+  if (size_t n = try_vec(GfVec2f{}, 2)) return n;
+  if (size_t n = try_vec(GfVec2d{}, 2)) return n;
+  if (size_t n = try_vec(GfVec3f{}, 3)) return n;
+  if (size_t n = try_vec(GfVec3d{}, 3)) return n;
+  if (size_t n = try_vec(GfVec4f{}, 4)) return n;
+  if (size_t n = try_vec(GfVec4d{}, 4)) return n;
+  if (size_t n = try_vec(GfMatrix3d{}, 9)) return n;
+  if (size_t n = try_vec(GfMatrix4d{}, 16)) return n;
+  return 0;
+}
+
+BuiltDocument BuildMaterialXDocument(const HdMaterialNetwork2& network) {
   auto [surface_conn, surf_rank] =
       FindTerminalConnection(network, HdMaterialTerminalTokens->surface);
   auto [disp_conn, disp_rank] =
@@ -455,8 +463,33 @@ std::pair<mx::DocumentPtr, bool> BuildMaterialXDocument(
   ok |= add_terminal("out_displacement", disp_conn);
   if (!ok) return {};
 
+  // Snapshot built nodes before `upgradeVersion()` so provenance is retained
+  // only for nodes left intact; `ctx.built` pins every `NodePtr` across the
+  // upgrade against pointer reuse.
+  std::vector<std::string> node_reprs;
+  node_reprs.reserve(ctx.built.size());
+  for (const auto& [_, built] : ctx.built) {
+    node_reprs.push_back(built.first ? mx::prettyPrint(built.first)
+                                     : std::string());
+  }
+
   // Upgrade the small standalone user graph BEFORE attaching `std_libs`.
   UpgradeMaterialXDocument(ctx.doc, version != nullptr);
+
+  ParamSourceMap param_sources;
+  size_t idx = 0;
+  for (const auto& [path, built] : ctx.built) {
+    const std::string& repr = node_reprs[idx++];
+    if (!built.first || built.first->getParent() != ctx.doc ||
+        mx::prettyPrint(built.first) != repr) {
+      continue;
+    }
+    for (const mx::InputPtr& in : built.first->getInputs()) {
+      if (in->hasValueString()) {
+        param_sources.emplace(in.get(), ParamKey{path, TfToken(in->getName())});
+      }
+    }
+  }
 
   if (ctx.custom_libs.empty()) {
     ctx.doc->setDataLibrary(std_libs);
@@ -468,7 +501,7 @@ std::pair<mx::DocumentPtr, bool> BuildMaterialXDocument(
     }
     ctx.doc->setDataLibrary(overlay);
   }
-  return {std::move(ctx.doc), disp_rank < surf_rank};
+  return {std::move(ctx.doc), disp_rank < surf_rank, std::move(param_sources)};
 }
 
 }  // namespace mtlx_detail

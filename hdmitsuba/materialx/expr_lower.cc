@@ -148,6 +148,21 @@ NodeId EmitConstTuple(mtlx::IrBuilder& b, std::initializer_list<float> vals) {
   return PackTuple(b, e, n);
 }
 
+void RecordParamBinding(ProgramLowerState& ps, const mx::ValueElement* elem,
+                        absl::Span<const AuthoredParam> tuples,
+                        TfToken color_space = {}) {
+  auto it = ps.param_sources.find(elem);
+  if (it == ps.param_sources.end()) return;
+  absl::InlinedVector<uint16_t, 4> slots;
+  for (const AuthoredParam& ap : tuples) {
+    if (ap.all_zero || ap.all_one) return;
+    for (uint8_t i = 0; i < ap.n; ++i) slots.push_back(ap.idx[i]);
+  }
+  ps.param_bindings.emplace(
+      it->second,
+      LoweredParamBinding{std::move(color_space), std::move(slots)});
+}
+
 NodeId LowerLinearRemap(mtlx::IrBuilder& b, NodeId x, NodeId ilo, NodeId ihi,
                         NodeId olo, NodeId ohi) {
   NodeId scale = b.Div(b.Sub(ohi, olo), b.Sub(ihi, ilo));
@@ -197,22 +212,6 @@ TfToken ResolveSourceColorSpace(ProgramLowerState& ps,
     return {};
   }
   return token;
-}
-
-GfVec3f ToLinearRec709(ProgramLowerState& ps, GfVec3f rgb_val,
-                       std::string_view color_space) {
-  if (rgb_val == GfVec3f(0.0f)) return rgb_val;
-  TfToken src_cs = ResolveSourceColorSpace(ps, color_space);
-  if (src_cs.IsEmpty()) return rgb_val;
-  rgb_val = GfColorSpace(GfColorSpaceNames->LinearRec709)
-                .Convert(GfColorSpace(src_cs), rgb_val)
-                .GetRGB();
-  // Snap 1-ULP float32 transfer/matrix rounding at `(1, 1, 1)` (e.g. sRGB
-  // `opacity = (1, 1, 1)` under `UsdColorSpaceAPI`) so `EmitConstTuple` /
-  // `RecordAuthoredTuple` folds opaque white to `One()`, while preserving
-  // spaces where `(1, 1, 1)` does not map to Rec.709 white.
-  if (GfIsClose(rgb_val, GfVec3f(1.0f), 1e-5f)) rgb_val = GfVec3f(1.0f);
-  return rgb_val;
 }
 
 NodeId MeshAttr(ScopeLowerState& scope, std::string_view name, int dim,
@@ -341,25 +340,27 @@ NodeId LowerValueElement(ScopeLowerState& scope,
   // baked as constants.
   if (type == "integer") return scope.b.Const(val->asA<int>());
 
-  auto emit = [&](std::initializer_list<float> vals) -> NodeId {
+  auto emit = [&](std::initializer_list<float> vals,
+                  TfToken src_cs = {}) -> NodeId {
     if (!is_authored) return EmitConstTuple(scope.b, vals);
     AuthoredParam ap = RecordAuthoredTuple(scope.b, vals);
     ps.authored_param_val.emplace(elem.get(), ap);
+    RecordParamBinding(ps, elem.get(), {ap}, std::move(src_cs));
     return MaterializeAuthored(scope.b, ap);
   };
 
   if (type == "float") return emit({val->asA<float>()});
   if (type == "color3") {
     mx::Color3 v = val->asA<mx::Color3>();
-    GfVec3f c =
-        ToLinearRec709(ps, {v[0], v[1], v[2]}, elem->getActiveColorSpace());
-    return emit({c[0], c[1], c[2]});
+    TfToken src_cs = ResolveSourceColorSpace(ps, elem->getActiveColorSpace());
+    GfVec3f c = ToLinearRec709({v[0], v[1], v[2]}, src_cs);
+    return emit({c[0], c[1], c[2]}, std::move(src_cs));
   }
   if (type == "color4") {
     mx::Color4 v = val->asA<mx::Color4>();
-    GfVec3f c =
-        ToLinearRec709(ps, {v[0], v[1], v[2]}, elem->getActiveColorSpace());
-    return emit({c[0], c[1], c[2], v[3]});
+    TfToken src_cs = ResolveSourceColorSpace(ps, elem->getActiveColorSpace());
+    GfVec3f c = ToLinearRec709({v[0], v[1], v[2]}, src_cs);
+    return emit({c[0], c[1], c[2], v[3]}, std::move(src_cs));
   }
   if (type == "vector2") {
     mx::Vector2 v = val->asA<mx::Vector2>();
@@ -411,8 +412,8 @@ NodeId LowerIfCondition(ScopeLowerState& scope, const ScopedNode& node,
   NodeId v1 = LowerInputExpr(scope, node, "value1");
   NodeId v2 = LowerInputExpr(scope, node, "value2");
   // Fold leaf `Const`/`Param` comparisons (matching `RecordAuthoredTuple`'s
-  // 0/1 baking so shader feature switches prune dead closures/flags; authored
-  // thresholds feeding `if*` cannot cross branches via `mi.traverse()`).
+  // 0/1 baking so shader feature switches prune dead closures/flags), and taint
+  // any folded `Param` so incremental edits to it trigger a rebuild.
   auto static_scalar = [&](NodeId id) -> std::optional<double> {
     if (auto c = scope.b.ConstScalar(id)) return c;
     const mtlx::Node& n = scope.b.GetNode(id);
@@ -420,6 +421,10 @@ NodeId LowerIfCondition(ScopeLowerState& scope, const ScopedNode& node,
     return std::nullopt;
   };
   if (auto d1 = static_scalar(v1), d2 = static_scalar(v2); d1 && d2) {
+    for (NodeId id : {v1, v2}) {
+      const mtlx::Node& n = scope.b.GetNode(id);
+      if (n.op == mtlx::Op::Param) scope.prog_state.folded_params.insert(n.imm);
+    }
     bool c = cat == "ifgreater"     ? *d1 > *d2
              : cat == "ifgreatereq" ? *d1 >= *d2
                                     : *d1 == *d2;
@@ -596,6 +601,7 @@ MatVal LowerMatrixInput(ScopeLowerState& scope, const ScopedNode& node,
       out.rows[i] = MaterializeAuthored(scope.b, rows[i]);
     });
     ps.authored_param_matrix.emplace(r.elem.get(), rows);
+    RecordParamBinding(ps, r.elem.get(), absl::MakeConstSpan(rows.data(), dim));
     return out;
   }
   for_each_row([&](int i, std::initializer_list<float> row) {
@@ -1449,6 +1455,19 @@ NodeId LowerInputExpr(ScopeLowerState& scope, const ScopedNode& node,
   return LowerResolvedInput(
       scope, ResolveInput(scope.prog_state.resolver, node, input_name),
       default_val);
+}
+
+GfVec3f ToLinearRec709(GfVec3f rgb_val, const TfToken& canonical_src_cs) {
+  if (canonical_src_cs.IsEmpty() || rgb_val == GfVec3f(0.0f)) return rgb_val;
+  rgb_val = GfColorSpace(GfColorSpaceNames->LinearRec709)
+                .Convert(GfColorSpace(canonical_src_cs), rgb_val)
+                .GetRGB();
+  // Snap 1-ULP float32 transfer/matrix rounding at `(1, 1, 1)` (e.g. sRGB
+  // `opacity = (1, 1, 1)` under `UsdColorSpaceAPI`) so `EmitConstTuple` /
+  // `RecordAuthoredTuple` folds opaque white to `One()`, while preserving
+  // spaces where `(1, 1, 1)` does not map to Rec.709 white.
+  if (GfIsClose(rgb_val, GfVec3f(1.0f), 1e-5f)) rgb_val = GfVec3f(1.0f);
+  return rgb_val;
 }
 
 }  // namespace mtlx_detail

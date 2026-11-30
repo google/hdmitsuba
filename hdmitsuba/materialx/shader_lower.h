@@ -19,9 +19,9 @@
 #include <utility>
 #include <vector>
 
-#include <MaterialXCore/Document.h>
 #include <pxr/pxr.h>
 
+#include "hdmitsuba/materialx/document_builder.h"
 #include "hdmitsuba/materialx/expr_lower.h"
 #include "hdmitsuba/materialx/program.h"
 
@@ -48,6 +48,7 @@ struct LoweredDocument {
   std::optional<LoweredProgram> bsdf;
   std::optional<LoweredProgram> edf;
   std::optional<LoweredProgram> displacement;
+  LoweredParamBindingMap param_bindings;
 };
 
 // Stage 2 (Lowering — shader entry point): lowers a MaterialX document's
@@ -55,7 +56,7 @@ struct LoweredDocument {
 // `ProgramStage::Unresolved` SSA programs (calling into `expr_lower` for value
 // inputs).
 std::optional<LoweredDocument> LowerMaterialXDocument(
-    const MaterialX::DocumentPtr& doc, bool check_surface_displacement);
+    const BuiltDocument& built);
 
 }  // namespace mtlx_detail
 PXR_NAMESPACE_CLOSE_SCOPE

@@ -15,6 +15,8 @@
 #include "hdmitsuba/materialx/compiler.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -28,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
 #include <absl/container/inlined_vector.h>
 #include <absl/strings/match.h>
@@ -36,7 +39,10 @@
 #include <mitsuba/core/plugin.h>
 #include <mitsuba/core/properties.h>
 #include <mitsuba/core/spectrum.h>
+#include <pxr/base/gf/vec3f.h>
 #include <pxr/base/tf/diagnostic.h>
+#include <pxr/base/tf/token.h>
+#include <pxr/base/vt/value.h>
 #include <pxr/imaging/hd/materialSchema.h>
 #include <pxr/usd/ar/resolverContextBinder.h>
 #include <pxr/usd/ar/resolverScopedCache.h>
@@ -55,6 +61,16 @@
 #include "hdmitsuba/utils.h"
 
 PXR_NAMESPACE_OPEN_SCOPE
+
+struct MaterialXParamState {
+  struct Binding {
+    TfToken color_space;
+    // Per-component `(bsdf, edf)` slots (`kMaxImm` for dead/absent).
+    absl::InlinedVector<std::pair<uint16_t, uint16_t>, 4> slots;
+  };
+
+  absl::flat_hash_map<mtlx_detail::ParamKey, Binding> bindings;
+};
 
 namespace {
 
@@ -339,6 +355,7 @@ struct CompiledProgram {
   mtlx::Program prog;
   std::vector<ref<Object>> inputs;
   std::vector<std::pair<std::string, int>> attr_requests;
+  std::vector<uint16_t> param_remap;
 };
 
 // Runs Passes 1-4 (`ResolveImages -> SimplifyClosures -> ExpandClosureParams
@@ -354,7 +371,31 @@ CompiledProgram CompileProgram(const LoweredProgram& lowered,
       lowered.attr_requests;
   CompactVec(inputs, res.live_inputs);
   CompactVec(attr_requests, res.live_attrs);
-  return {std::move(res.prog), std::move(inputs), std::move(attr_requests)};
+  return {std::move(res.prog), std::move(inputs), std::move(attr_requests),
+          std::move(res.param_remap)};
+}
+
+std::optional<std::array<float, 16>> UnpackParamValues(
+    const VtValue& val, const MaterialXParamState::Binding& b) {
+  std::array<double, 16> raw;
+  if (mtlx_detail::UnpackNumericVtValue(val, raw) != b.slots.size()) {
+    return std::nullopt;
+  }
+  std::array<float, 16> out{};
+  auto copy = [&](const auto* data, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+      out[i] = static_cast<float>(data[i]);
+      if (!std::isfinite(out[i])) return false;
+    }
+    return true;
+  };
+  if (!copy(raw.data(), b.slots.size())) return std::nullopt;
+  if (!b.color_space.IsEmpty()) {
+    GfVec3f c =
+        mtlx_detail::ToLinearRec709({out[0], out[1], out[2]}, b.color_space);
+    if (!copy(c.data(), 3)) return std::nullopt;
+  }
+  return out;
 }
 
 ref<Object> CreatePlugin(ObjectType type, std::string_view variant,
@@ -396,11 +437,11 @@ LoweredMaterialX& LoweredMaterialX::operator=(LoweredMaterialX&&) noexcept =
 std::optional<LoweredMaterialX> LowerMaterialXNetwork(
     const SdfPath& id, const HdMaterialNetwork2& network) {
   try {
-    auto [doc, check_surface_displacement] =
+    mtlx_detail::BuiltDocument built =
         mtlx_detail::BuildMaterialXDocument(network);
-    if (!doc) return std::nullopt;
+    if (!built.doc) return std::nullopt;
     std::optional<LoweredDocument> lowered_doc =
-        mtlx_detail::LowerMaterialXDocument(doc, check_surface_displacement);
+        mtlx_detail::LowerMaterialXDocument(built);
     if (!lowered_doc) return std::nullopt;
 
     absl::flat_hash_set<TextureKey> texture_keys;
@@ -431,8 +472,10 @@ TranslatedMaterial CompileMaterialXNetwork(
   if (!lowered.doc) return out;
   const LoweredDocument& doc = *lowered.doc;
   try {
+    std::vector<uint16_t> bsdf_param_remap;
     if (doc.bsdf) {
       CompiledProgram compiled = CompileProgram(*doc.bsdf, lookup_texture);
+      bsdf_param_remap = std::move(compiled.param_remap);
       out.bsdf =
           CreatePlugin(ObjectType::BSDF, variant, std::move(compiled.prog),
                        std::move(compiled.inputs));
@@ -440,13 +483,16 @@ TranslatedMaterial CompileMaterialXNetwork(
                                  compiled.attr_requests.end());
     }
 
+    std::vector<uint16_t> edf_param_remap;
     if (doc.edf) {
       CompiledProgram compiled =
           CompileProgram(*doc.edf, lookup_texture, /*spectral_result=*/true);
       if (!compiled.prog.IsZero(compiled.prog.result_root)) {
+        edf_param_remap = std::move(compiled.param_remap);
         ref<Object> radiance =
             CreatePlugin(ObjectType::Texture, variant, std::move(compiled.prog),
                          std::move(compiled.inputs));
+        out.edf_texture = radiance;
         if (absl::StrContains(variant, "spectral")) {
           // Linear sRGB colors are relative to the D65 white point. As for
           // Mitsuba's own RGB emitter colors, multiply the upsampled color by
@@ -477,11 +523,73 @@ TranslatedMaterial CompileMaterialXNetwork(
                                   compiled.attr_requests.end())};
       }
     }
+
+    if (out.bsdf) {
+      auto state = std::make_shared<MaterialXParamState>();
+      state->bindings.reserve(doc.param_bindings.size());
+      for (const auto& [key, lb] : doc.param_bindings) {
+        auto& b = state->bindings[key];
+        b.color_space = lb.color_space;
+        b.slots.reserve(lb.slots.size());
+        for (uint16_t s : lb.slots) {
+          b.slots.emplace_back(bsdf_param_remap[s],
+                               edf_param_remap.empty()
+                                   ? static_cast<uint16_t>(mtlx::kMaxImm)
+                                   : edf_param_remap[s]);
+        }
+      }
+      out.mtlx_param_state = std::move(state);
+    }
   } catch (const std::exception& e) {
     TF_WARN("Failed to translate MaterialX network '%s': %s", id.GetText(),
             e.what());
   }
   return out;
+}
+
+std::optional<MaterialXParamPatch> DiffMaterialXParams(
+    const MaterialXParamState& state, const HdMaterialNetwork2& prev_network,
+    const HdMaterialNetwork2& new_network) {
+  if (prev_network.terminals != new_network.terminals ||
+      prev_network.config != new_network.config ||
+      prev_network.primvars != new_network.primvars ||
+      prev_network.nodes.size() != new_network.nodes.size()) {
+    return std::nullopt;
+  }
+
+  MaterialXParamPatch patch;
+  auto prev_node_it = prev_network.nodes.begin();
+  for (const auto& [node_path, new_node] : new_network.nodes) {
+    const auto& [prev_path, prev_node] = *prev_node_it++;
+    if (prev_path != node_path || prev_node.nodeTypeId != new_node.nodeTypeId ||
+        prev_node.inputConnections != new_node.inputConnections ||
+        prev_node.parameters.size() != new_node.parameters.size()) {
+      return std::nullopt;
+    }
+    auto prev_p_it = prev_node.parameters.begin();
+    for (const auto& [param_name, new_val] : new_node.parameters) {
+      const auto& [prev_param, prev_val] = *prev_p_it++;
+      if (prev_param != param_name) return std::nullopt;
+      if (prev_val == new_val) continue;
+      auto it = state.bindings.find({node_path, param_name});
+      if (it == state.bindings.end()) return std::nullopt;
+      const MaterialXParamState::Binding& b = it->second;
+      auto prev_vals = UnpackParamValues(prev_val, b);
+      auto vals = UnpackParamValues(new_val, b);
+      if (!prev_vals || !vals) return std::nullopt;
+      for (size_t c = 0; c < b.slots.size(); ++c) {
+        if ((*vals)[c] == (*prev_vals)[c]) continue;
+        auto [bsdf_slot, edf_slot] = b.slots[c];
+        if (bsdf_slot != mtlx::kMaxImm) {
+          patch.bsdf_updates.emplace_back(bsdf_slot, (*vals)[c]);
+        }
+        if (edf_slot != mtlx::kMaxImm) {
+          patch.edf_updates.emplace_back(edf_slot, (*vals)[c]);
+        }
+      }
+    }
+  }
+  return patch;
 }
 
 std::optional<std::pair<TranslatedMaterial, bool>> TranslateUsdMaterialX(

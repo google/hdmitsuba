@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -70,6 +71,22 @@ TranslatedMaterial CompileMaterialXNetwork(
     const std::function<const CachedTexture*(const TextureKey&)>&
         lookup_texture,
     std::string_view variant);
+
+// Compact list of `(param_slot, float_value)` updates for an incremental
+// (non-structural) MaterialX parameter edit.
+struct MaterialXParamPatch {
+  std::vector<std::pair<uint16_t, float>> bsdf_updates;
+  std::vector<std::pair<uint16_t, float>> edf_updates;
+
+  bool Empty() const { return bsdf_updates.empty() && edf_updates.empty(); }
+};
+
+// Returns a parameter patch if `prev_network -> new_network` is a valid
+// non-structural MaterialX parameter update against `state`, or `std::nullopt`
+// if a structural rebuild is required.
+std::optional<MaterialXParamPatch> DiffMaterialXParams(
+    const MaterialXParamState& state, const HdMaterialNetwork2& prev_network,
+    const HdMaterialNetwork2& new_network);
 
 // --- Offline translation (usd_mitsuba, via hdmitsuba_ext) ---
 

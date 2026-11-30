@@ -28,10 +28,12 @@ compilation phases, stage invariants, and runtime execution contract in
      `program.h` and `ir_builder.h` have zero USD, MaterialX, Mitsuba, or
      Dr.Jit header dependencies.
    - **Stage 1 — Document (`document_builder.h/.cc`)**: `HdMaterialNetwork2 ->
-     mx::Document` only.
+     BuiltDocument` (`mx::Document` plus authored input provenance
+     `param_sources` preserved across `upgradeVersion()`).
    - **Stage 2 — Lowering (`shader_lower.h/.cc`, `expr_lower.h/.cc`,
-     `graph_resolver.h/.cc`)**: `mx::Document -> LoweredDocument`
-     (`ProgramStage::Unresolved` BSDF, EDF, and displacement programs).
+     `graph_resolver.h/.cc`)**: `BuiltDocument -> LoweredDocument`
+     (`ProgramStage::Unresolved` BSDF, EDF, and displacement programs, plus
+     pre-compaction `LoweredParamBinding`s for updatable parameters).
      `shader_lower` is the top-down entry point (`LowerMaterialXDocument`)
      walking shader/closure nodes and calling into `expr_lower` for
      value/dataflow expressions and `graph_resolver` for lazy `NodeGraph`
@@ -42,14 +44,16 @@ compilation phases, stage invariants, and runtime execution contract in
      analysis, or spectral conversion.
    - **Stage 3 — Pure IR Optimization (`optimizer.h/.cc`)**: Whole-graph closure
      simplification, closure parameter expansion, DCE, selective constant
-     hoisting, and band scheduling. Zero USD/MaterialX/`TextureCache`
+     hoisting, band scheduling, and table compaction (returning
+     `OptimizeResult::param_remap`). Zero USD/MaterialX/`TextureCache`
      dependencies.
    - **Stage 4 — Pipeline & Plugins (`compiler.h/.cc`)**: Public API
      (`LowerMaterialXNetwork`, `CompileMaterialXNetwork`,
-     `TranslateUsdMaterialX`), `CollectLiveImages` (live `TextureKey` discovery
-     and single-channel narrowing), `ResolveImages`, and Mitsuba plugin
-     creation. `compiler.h` hides internal IR structs behind
-     `LoweredMaterialX::doc`.
+     `DiffMaterialXParams`, `TranslateUsdMaterialX`), `CollectLiveImages` (live
+     `TextureKey` discovery and single-channel narrowing), `ResolveImages`,
+     immutable `MaterialXParamState` construction, and Mitsuba plugin creation.
+     `compiler.h` hides internal IR structs behind `LoweredMaterialX::doc` and
+     `MaterialXParamState`.
    - **Runtime (`evaluator.h/.cc`, `bsdf.cc`, `bsdf_detail.h`)**: Pure execution
      of `ProgramStage::Scheduled` IR. No side-table spectrum registration, no
      default-normal stripping, no `F0ToIor` / `SafeDielectricIor` / opacity

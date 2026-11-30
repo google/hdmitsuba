@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -50,13 +51,20 @@ struct MaterialDisplacement {
   }
 };
 
+struct MaterialXParamState;
+
 struct TranslatedMaterial {
   mitsuba::ref<mitsuba::Object> bsdf = nullptr;
   std::optional<mitsuba::Properties> shape_emitter_props = std::nullopt;
+  // Unwrapped MaterialX EDF expression texture (even when wrapped in `d65` on
+  // spectral variants), for in-place emissive parameter updates.
+  mitsuba::ref<mitsuba::Object> edf_texture = nullptr;
   MaterialDisplacement displacement;
   mitsuba::ref<mitsuba::Object> interior_medium = nullptr;
   // Primvars that the BSDF and shape emitter read as mesh attributes.
   MeshAttributeRequests mesh_attributes;
+  // Immutable parameter binding metadata for incremental MaterialX updates.
+  std::shared_ptr<const MaterialXParamState> mtlx_param_state = nullptr;
 };
 
 TfTokenVector GetMaterialRenderContexts();

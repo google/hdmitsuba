@@ -27,9 +27,13 @@
 #include <MaterialXCore/Document.h>
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
+#include <absl/container/inlined_vector.h>
+#include <pxr/base/gf/vec3f.h>
 #include <pxr/base/tf/diagnostic.h>
+#include <pxr/base/tf/token.h>
 #include <pxr/pxr.h>
 
+#include "hdmitsuba/materialx/document_builder.h"
 #include "hdmitsuba/materialx/graph_resolver.h"
 #include "hdmitsuba/materialx/ir_builder.h"
 #include "hdmitsuba/materialx/program.h"
@@ -41,6 +45,18 @@ namespace mtlx_detail {
 namespace mtlx = mitsuba::mtlx;
 using mtlx::kInvalidNode;
 using mtlx::NodeId;
+
+// Pre-compaction `Op::Param` slots and color space for one authored numeric
+// input on a document-level MaterialX node.
+struct LoweredParamBinding {
+  // Resolved canonical `GfColorSpace` token (empty = linear Rec.709 / none).
+  TfToken color_space;
+  // Per-component pre-compaction `Op::Param` index.
+  absl::InlinedVector<uint16_t, 4> slots;
+};
+
+using LoweredParamBindingMap =
+    absl::flat_hash_map<ParamKey, LoweredParamBinding>;
 
 // Variant-independent `<image>` sample descriptor referenced by `Op::Image`
 // nodes (`imm` = index into `LoweredProgram::images`). UV axis wrapping and
@@ -85,6 +101,7 @@ struct ProgramLowerState {
   const mx::DocumentPtr& doc;
   GraphResolver& resolver;
   absl::flat_hash_set<std::string>& warned;
+  const ParamSourceMap& param_sources;
 
   mtlx::Program prog = {};
   std::vector<SymbolicImage> images = {};
@@ -94,6 +111,11 @@ struct ProgramLowerState {
       authored_param_val = {};
   absl::flat_hash_map<const mx::ValueElement*, std::array<AuthoredParam, 4>>
       authored_param_matrix = {};
+  LoweredParamBindingMap param_bindings = {};
+  // Pre-compaction `Op::Param` slots folded into compile-time branches;
+  // bindings referencing them are omitted so edits trigger a rebuild.
+  absl::flat_hash_set<uint16_t> folded_params = {};
+  bool has_unguarded_branch = false;
 };
 
 // Per-SSA-scope lowering state (main program or one `HeightToNormal` region).
@@ -113,6 +135,10 @@ struct ScopeLowerState {
 NodeId LowerInputExpr(ScopeLowerState& scope, const ScopedNode& node,
                       const std::string& input_name,
                       NodeId default_val = kInvalidNode);
+
+// Converts `rgb_val` from a canonical `GfColorSpace` token (empty = already
+// linear Rec.709) to linear Rec.709, snapping 1-ULP rounding near `(1, 1, 1)`.
+GfVec3f ToLinearRec709(GfVec3f rgb_val, const TfToken& canonical_src_cs);
 
 inline auto BindInputs(ScopeLowerState& scope, const ScopedNode& node) {
   return [&scope, &node](const std::string& name, NodeId def = kInvalidNode) {
