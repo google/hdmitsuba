@@ -136,8 +136,6 @@ NB_MODULE(usd_render, m) {
         "Returns a list of registered Hydra renderer plugin IDs.");
   m.doc() = "Python bindings for the RenderEngine.";
 
-  nb::module_::import_("pxr.Usd");
-
   nb::class_<hdmitsuba::RenderEngine>(m, "RenderEngine")
       .def(nb::init<pxr::UsdStagePtr>(), nb::arg("stage"),
            "Constructs the engine with a Usd.Stage object.")
