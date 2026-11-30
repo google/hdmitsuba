@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -24,6 +25,7 @@
 #include <vector>
 
 #include <drjit-core/jit.h>
+#include <drjit/array.h>
 #include <drjit/array_router.h>
 #include <drjit/array_traits.h>
 #include <drjit/array_traverse.h>
@@ -204,78 +206,122 @@ void PerformBatchedCopy(
   if constexpr (dr::is_cuda_v<Float> || dr::is_metal_v<Float>) {
     using Int32 = dr::int32_array_t<Float>;
     using UInt32 = dr::uint32_array_t<Float>;
+    using Mask = dr::mask_t<Float>;
 
-    std::vector<std::variant<Float, Int32>> gathered_vars;
-    gathered_vars.reserve(destinations.size());
+    const size_t dst_width = destinations[0].buffer->GetWidth();
+    const size_t dst_height = destinations[0].buffer->GetHeight();
+    const size_t dst_pixel_count = dst_width * dst_height;
+    if (dst_pixel_count == 0) {
+      return;
+    }
+
+    size_t crop_x = 0, crop_y = 0, crop_w = dst_width, crop_h = dst_height;
+    if (crop_window.has_value()) {
+      crop_x = crop_window->GetMinX();
+      crop_y = crop_window->GetMinY();
+      crop_w = crop_window->GetWidth();
+      crop_h = crop_window->GetHeight();
+    }
+
+    const uint32_t src_channels = static_cast<uint32_t>(tensor.shape()[2]);
+    auto op_u32 = [](size_t v) {
+      return dr::opaque<UInt32>(static_cast<uint32_t>(v));
+    };
+
+    // Keep resolution and crop parameters as opaque 32-bit scalars to avoid
+    // 64-bit GPU integer division/modulo and per-resize/crop shader recompiles.
+    const UInt32 w_op = op_u32(dst_width);
+    const UInt32 h_op = op_u32(dst_height);
+    const UInt32 cx = op_u32(crop_x);
+    const UInt32 cy = op_u32(crop_y);
+    const UInt32 cw = op_u32(crop_w);
+    const UInt32 ch = op_u32(crop_h);
+
+    const UInt32 dst_pixel_idx = dr::arange<UInt32>(dst_pixel_count);
+    const UInt32 dst_row = dst_pixel_idx / w_op;
+    const UInt32 dst_x = dst_pixel_idx - dst_row * w_op;
+    const UInt32 r_topdown = (h_op - 1u) - dst_row;
+    const Mask in_crop = (dst_x >= cx) && (dst_x < cx + cw) &&
+                         (r_topdown >= cy) && (r_topdown < cy + ch);
+    const UInt32 src_pixel_idx =
+        dr::select(in_crop, (r_topdown - cy) * cw + (dst_x - cx), 0u);
+    const Float padded_alpha = dr::select(in_crop, Float(1.0f), Float(0.0f));
+    const UInt32 src_base = src_pixel_idx * src_channels;
+
+    auto read_src = [&](uint32_t offset) -> Float {
+      return dr::gather<Float>(tensor.array(), src_base + offset, in_crop);
+    };
+    auto scatter_channels = [&](auto& dst, const auto(&vals)[4], int count) {
+      using T = std::decay_t<decltype(dst)>;
+      auto put = [&](const auto& v) { dr::scatter(dst, v, dst_pixel_idx); };
+      if (count == 1) {
+        put(vals[0]);
+      } else if (count == 2) {
+        put(dr::Array<T, 2>(vals[0], vals[1]));
+      } else if (count == 3) {
+        put(dr::Array<T, 3>(vals[0], vals[1], vals[2]));
+      } else if (count == 4) {
+        put(dr::Array<T, 4>(vals[0], vals[1], vals[2], vals[3]));
+      }
+    };
+
+    // Fuse all destinations into a single per-pixel W*H kernel so multi-AOV
+    // renders read `tensor` once and emit packetized writes.
+    struct DeviceOutput {
+      HdMitsubaRenderBuffer* buffer;
+      std::variant<Float, Int32> array;
+    };
+    std::vector<DeviceOutput> device_outputs;
+    device_outputs.reserve(destinations.size());
     for (const auto& dest : destinations) {
-      int dst_channels = HdGetComponentCount(dest.buffer->GetFormat());
-      size_t dst_width = dest.buffer->GetWidth();
-      size_t dst_height = dest.buffer->GetHeight();
-      size_t dst_pixel_count = dst_width * dst_height;
-
-      size_t crop_x = 0;
-      size_t crop_y = 0;
-      size_t crop_w = dst_width;
-      size_t crop_h = dst_height;
-      if (crop_window.has_value()) {
-        crop_x = crop_window->GetMinX();
-        crop_y = crop_window->GetMinY();
-        crop_w = crop_window->GetWidth();
-        crop_h = crop_window->GetHeight();
+      const HdFormat format = dest.buffer->GetFormat();
+      const int dst_channels = HdGetComponentCount(format);
+      const size_t elem_size = dest.is_int ? sizeof(int32_t) : sizeof(float);
+      const size_t out_elements = dst_pixel_count * dst_channels;
+      if (!TF_VERIFY(dest.buffer->GetWidth() == dst_width &&
+                         dest.buffer->GetHeight() == dst_height &&
+                         out_elements > 0 &&
+                         dest.buffer->GetByteSize() == out_elements * elem_size,
+                     "Incompatible render buffer %s for GPU copy (%ux%u, "
+                     "format %d).",
+                     dest.buffer->GetId().GetText(), dest.buffer->GetWidth(),
+                     dest.buffer->GetHeight(), static_cast<int>(format))) {
+        continue;
       }
-
-      UInt32 dst_pixel_idx = dr::arange<UInt32>(dst_pixel_count);
-      UInt32 dst_x = dst_pixel_idx % dst_width;
-      UInt32 dst_row = dst_pixel_idx / dst_width;
-      UInt32 r_topdown = dst_height - 1 - dst_row;
-
-      auto in_crop = (dst_x >= crop_x) && (dst_x < crop_x + crop_w) &&
-                     (r_topdown >= crop_y) && (r_topdown < crop_y + crop_h);
-
-      UInt32 src_x = dst_x - crop_x;
-      UInt32 src_y_down = r_topdown - crop_y;
-      UInt32 src_pixel_idx =
-          dr::select(in_crop, src_y_down * crop_w + src_x, 0);
-
-      UInt32 repeated_pixel_idx = dr::repeat(src_pixel_idx, dst_channels);
-      UInt32 channel_offsets =
-          dr::tile(dr::arange<UInt32>(dst_channels), dst_pixel_count);
-      const bool is_luminance_to_color =
-          !dest.is_int && (dest.channels == 1 || dest.channels == 2) &&
-          (dst_channels == 3 || dst_channels == 4);
-      UInt32 src_channel_offsets = channel_offsets;
-      if (is_luminance_to_color) {
-        src_channel_offsets =
-            (dest.channels == 2 && dst_channels == 4)
-                ? dr::select(channel_offsets == 3, UInt32(1), UInt32(0))
-                : UInt32(0);
-      }
-      UInt32 final_idx = repeated_pixel_idx * tensor.shape()[2] +
-                         dest.src_offset + src_channel_offsets;
-
-      auto in_crop_channel = dr::repeat(in_crop, dst_channels);
-      auto valid_channel =
-          is_luminance_to_color
-              ? (dest.channels == 1 && dst_channels == 4
-                     ? (in_crop_channel && (channel_offsets < 3))
-                     : in_crop_channel)
-              : (in_crop_channel && (channel_offsets < dest.channels));
+      const uint32_t src_off = static_cast<uint32_t>(dest.src_offset);
 
       if (dest.is_int) {
-        Int32 gathered_int =
-            Int32(dr::gather<Float>(tensor.array(), final_idx, valid_channel));
-        dr::schedule(gathered_int);
-        gathered_vars.push_back(std::move(gathered_int));
-      } else {
-        Float gathered_float =
-            dr::gather<Float>(tensor.array(), final_idx, valid_channel);
-        if (dst_channels == 4 && (dest.channels == 3 || dest.channels == 1)) {
-          gathered_float = dr::select(in_crop_channel && (channel_offsets == 3),
-                                      1.0f, gathered_float);
+        Int32 out_int = dr::empty<Int32>(out_elements);
+        Int32 vals[4] = {0, 0, 0, 0};
+        for (int c = 0; c < std::min(dest.channels, dst_channels); ++c) {
+          vals[c] = Int32(read_src(src_off + static_cast<uint32_t>(c)));
         }
-        dr::schedule(gathered_float);
-        gathered_vars.push_back(std::move(gathered_float));
+        scatter_channels(out_int, vals, dst_channels);
+        device_outputs.push_back({dest.buffer, std::move(out_int)});
+        continue;
       }
+
+      Float out_float = dr::empty<Float>(out_elements);
+      Float vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      if ((dest.channels == 1 || dest.channels == 2) &&
+          (dst_channels == 3 || dst_channels == 4)) {
+        vals[0] = vals[1] = vals[2] = read_src(src_off);
+        if (dst_channels == 4) {
+          vals[3] = dest.channels == 2 ? read_src(src_off + 1u) : padded_alpha;
+        }
+      } else {
+        for (int c = 0; c < std::min(dest.channels, dst_channels); ++c) {
+          vals[c] = read_src(src_off + static_cast<uint32_t>(c));
+        }
+        if (dst_channels == 4 && dest.channels == 3) {
+          vals[3] = padded_alpha;
+        }
+      }
+      scatter_channels(out_float, vals, dst_channels);
+      device_outputs.push_back({dest.buffer, std::move(out_float)});
+    }
+    if (device_outputs.empty()) {
+      return;
     }
     dr::eval();
 
@@ -283,27 +329,20 @@ void PerformBatchedCopy(
     // CPU-readable shared allocation (avoiding power-of-2 over-copy in
     // dr::migrate and the extra CPU memcpy).
     constexpr JitBackend kBackend = dr::backend_v<Float>;
-    for (size_t i = 0; i < destinations.size(); ++i) {
-      HdMitsubaRenderBuffer* buffer = destinations[i].buffer;
+    for (const auto& output : device_outputs) {
+      void* dst_ptr = output.buffer->PrepareSharedBuffer(kBackend);
       std::visit(
           [&](const auto& arr) {
             using Scalar = dr::scalar_t<std::decay_t<decltype(arr)>>;
-            const size_t copy_bytes = arr.size() * sizeof(Scalar);
-            if (!TF_VERIFY(
-                    copy_bytes > 0 && buffer->GetByteSize() == copy_bytes,
-                    "Incompatible render buffer %s for GPU copy.",
-                    buffer->GetId().GetText())) {
-              return;
-            }
-            void* dst_ptr = buffer->PrepareSharedBuffer(kBackend);
-            jit_memcpy_async(kBackend, dst_ptr, arr.data(), copy_bytes);
+            jit_memcpy_async(kBackend, dst_ptr, arr.data(),
+                             arr.size() * sizeof(Scalar));
           },
-          gathered_vars[i]);
+          output.array);
     }
     dr::sync_thread();
 
-    for (const auto& dest : destinations) {
-      dest.buffer->SetConverged(true);
+    for (const auto& output : device_outputs) {
+      output.buffer->SetConverged(true);
     }
   } else {
     if constexpr (dr::is_jit_v<Float>) {
