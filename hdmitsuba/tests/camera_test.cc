@@ -158,6 +158,15 @@ TEST(FramebufferCopyTest, BroadcastsLuminanceAndLuminanceAlphaToColor) {
       (std::vector<float>{0.8f, 0.8f, 0.8f, 0.6f, 0.2f, 0.2f, 0.2f, 0.4f}));
 }
 
+TEST(FramebufferCopyTest, MapAfterAllocateReturnsZeros) {
+  HdMitsubaRenderBuffer buffer(SdfPath("/zero"));
+  ASSERT_TRUE(buffer.Allocate(GfVec3i(2, 2, 1), HdFormatFloat32Vec4,
+                              /*multiSampled=*/false));
+  const auto* ptr = static_cast<const float*>(buffer.Map());
+  EXPECT_EQ(std::vector<float>(ptr, ptr + 16), std::vector<float>(16, 0.0f));
+  buffer.Unmap();
+}
+
 }  // namespace
 
 PXR_NAMESPACE_CLOSE_SCOPE

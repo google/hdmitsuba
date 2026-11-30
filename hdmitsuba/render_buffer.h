@@ -15,9 +15,11 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
+#include <drjit-core/jit.h>
 #include <pxr/base/gf/declare.h>
 #include <pxr/imaging/hd/renderBuffer.h>
 #include <pxr/imaging/hd/types.h>
@@ -38,6 +40,7 @@ class HdMitsubaRenderBuffer final : public HdRenderBuffer {
   unsigned int GetHeight() const override { return height_; }
   unsigned int GetDepth() const override { return 1; }
   HdFormat GetFormat() const override { return format_; }
+  size_t GetByteSize() const { return byte_size_; }
   bool IsMultiSampled() const override { return false; }
 
   void* Map() override;
@@ -47,16 +50,30 @@ class HdMitsubaRenderBuffer final : public HdRenderBuffer {
   bool IsConverged() const override;
   void SetConverged(bool converged) { converged_ = converged; }
 
+  // Prepares host backing storage (skipping zero-fill if already sized and
+  // `zero_fill` is false) or a CPU-readable Dr.Jit shared allocation for async
+  // GPU readbacks. `PrepareSharedBuffer` requires an active Dr.Jit thread state
+  // for `backend`.
+  void* PrepareHostBuffer(bool zero_fill);
+  void* PrepareSharedBuffer(JitBackend backend);
+
  protected:
   void _Deallocate() override;
 
  private:
+  void FreeSharedBuffer(bool flush = true);
+
   unsigned int width_ = 0;
   unsigned int height_ = 0;
   HdFormat format_ = HdFormatInvalid;
+  size_t byte_size_ = 0;
   std::atomic<bool> mapped_{false};
   std::atomic<bool> converged_{false};
-  std::vector<uint8_t> buffer_;
+  std::vector<uint8_t> host_buffer_;
+  void* shared_ptr_ = nullptr;
+  JitBackend shared_backend_ = JitBackend::None;
+  size_t shared_size_ = 0;
+  bool shared_valid_ = false;
 };
 
 PXR_NAMESPACE_CLOSE_SCOPE

@@ -16,6 +16,10 @@
 
 from __future__ import annotations
 
+import gc
+import threading
+
+import drjit as dr
 import mitsuba as mi
 import numpy as np
 from pxr import Gf
@@ -774,3 +778,51 @@ def test_sampler_render_settings():
   pass1 = engine.render()["color"]
   pass2 = engine.render()["color"]
   assert not np.allclose(pass1[..., :3], pass2[..., :3], atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("variant", "backend"),
+    [
+        ("llvm_ad_rgb", dr.JitBackend.LLVM),
+        ("cuda_ad_rgb", dr.JitBackend.CUDA),
+        ("metal_ad_rgb", dr.JitBackend.Metal),
+    ],
+)
+def test_cross_thread_teardown_releases_buffers(
+    variant: str, backend: dr.JitBackend
+):
+  try:
+    mi.set_variant(variant)
+  except ImportError as error:
+    pytest.skip(f"Variant {variant} is not available: {error}")
+
+  stage = Usd.Stage.Open(
+      f"{test_helpers.TEST_ASSETS_PATH}/render_settings/aovs.usda"
+  )
+
+  def render_and_destroy_on_worker() -> int:
+    engine = usd_render.RenderEngine(stage)
+    for width in (128, 64):
+      engine.configure(
+          hydra_delegate_id="HdMitsubaRendererPlugin",
+          width=width,
+          overrides={
+              "mitsuba:variant": variant,
+              "mitsuba:sampler:sample_count": 1,
+          },
+      )
+      engine.render()
+    holder = [engine]
+    del engine
+    worker = threading.Thread(target=holder.clear)
+    worker.start()
+    worker.join()
+    gc.collect()
+    dr.sync_thread()
+    dr.flush_malloc_cache()
+    dr.detail.malloc_clear_statistics()
+    return dr.detail.malloc_watermark(backend)
+
+  baseline = render_and_destroy_on_worker()
+  after = render_and_destroy_on_worker()
+  assert after == baseline
