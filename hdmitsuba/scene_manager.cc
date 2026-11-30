@@ -240,6 +240,18 @@ void SetTransform(mitsuba::Shape<Float, Spectrum>* instance,
   instance->parameters_changed({"to_world"});
 }
 
+template <typename Float>
+void ApplyParamUpdates(mitsuba::Object* obj,
+                       const std::vector<std::pair<uint16_t, float>>& updates) {
+  if (updates.empty()) return;
+  TraversalCallback cb("", nullptr, /*recurse_objects=*/false);
+  obj->traverse(&cb);
+  for (const auto& [slot, val] : updates) {
+    cb.set<Float>(absl::StrCat("param", slot), dr::opaque<Float>(val));
+  }
+  obj->parameters_changed();
+}
+
 struct ImplicitSurfacePart {
   const char* plugin;
   std::string id;
@@ -465,10 +477,8 @@ class SceneModel final : public SceneManager {
     TRACE_FUNCTION();
     TF_DEBUG(HDMITSUBA_SYNC).Msg("SyncMaterial: %s\n", spec.id.GetText());
     absl::MutexLock lock(state_mutex_);
-    material_specs_[spec.id] = std::move(spec);
-    texture_cache_.MarkDirty();
+    UpsertSpec(material_specs_, std::move(spec));
     has_pending_commits_ = true;
-    reset_progressive_ = true;
   }
 
   void RemoveShape(const SdfPath& id) override {
@@ -509,6 +519,7 @@ class SceneModel final : public SceneManager {
     absl::MutexLock lock(state_mutex_);
     material_specs_.erase(id);
     bsdfs_.erase(id);
+    mtlx_states_.erase(id);
     uint32_t dirty_flags = DirtyFlags::kMaterialUpdated;
     if (displacements_.erase(id) > 0) {
       dirty_flags |= DirtyFlags::kNeedsStructureRebuild;
@@ -1094,15 +1105,37 @@ class SceneModel final : public SceneManager {
     auto pending_specs = GetPendingSpecs(material_specs_);
     if (pending_specs.empty()) return;
 
-    // Discover and pre-load all textures in parallel for reuse, keeping any
-    // lowered MaterialX networks for the build pass below.
+    // Apply incremental MaterialX edits in place; discover textures and lower
+    // MaterialX networks for the remaining materials to rebuild.
     absl::flat_hash_map<SdfPath, LoweredMaterialX, SdfPath::Hash> lowered_mtlx;
     absl::flat_hash_set<TextureKey> keys;
-    for (const MaterialSpec* spec : pending_specs) {
+    bool any_rebuild = false;
+    for (MaterialSpec* spec : pending_specs) {
+      if (auto it = mtlx_states_.find(spec->id);
+          !spec->needs_rebuild && it != mtlx_states_.end()) {
+        if (auto patch = DiffMaterialXParams(
+                *it->second.param_state, it->second.network, spec->network2)) {
+          if (!patch->Empty()) {
+            ApplyParamUpdates<Float>(bsdfs_.at(spec->id).get(),
+                                     patch->bsdf_updates);
+            ApplyParamUpdates<Float>(it->second.edf_texture.get(),
+                                     patch->edf_updates);
+            reset_progressive_ = true;
+          }
+          it->second.network = spec->network2;
+          spec->MarkClean();
+          continue;
+        }
+      }
+      spec->needs_rebuild = true;
+      any_rebuild = true;
       if (auto lowered = DiscoverTextures(spec->id, spec->network2, keys)) {
         lowered_mtlx.emplace(spec->id, std::move(*lowered));
       }
     }
+    if (!any_rebuild) return;
+
+    texture_cache_.MarkDirty();
     texture_cache_.Preload(keys);
 
     ParallelCommit<decltype(material_specs_), TranslatedMaterial>(
@@ -1118,6 +1151,13 @@ class SceneModel final : public SceneManager {
             bsdfs_[spec->id] = bsdf;
           } else {
             bsdfs_.erase(spec->id);
+          }
+          if (trans.mtlx_param_state) {
+            mtlx_states_[spec->id] = {std::move(trans.mtlx_param_state),
+                                      std::move(trans.edf_texture),
+                                      spec->network2};
+          } else {
+            mtlx_states_.erase(spec->id);
           }
           material_dirty_flags_[spec->id] |=
               UpdateMaterialStructure(spec->id, trans) |
@@ -1888,7 +1928,13 @@ class SceneModel final : public SceneManager {
       shape_sensors_;  // Shape -> camera
   absl::btree_map<std::string, ref<Shape>> shapes_;
   absl::btree_map<SdfPath, ref<Emitter>> emitters_;
+  struct CommittedMaterialX {
+    std::shared_ptr<const MaterialXParamState> param_state;
+    ref<Object> edf_texture;
+    HdMaterialNetwork2 network;
+  };
   absl::flat_hash_map<SdfPath, ref<BSDF>, SdfPath::Hash> bsdfs_;
+  absl::flat_hash_map<SdfPath, CommittedMaterialX, SdfPath::Hash> mtlx_states_;
   absl::flat_hash_map<SdfPath, MaterialDisplacement, SdfPath::Hash>
       displacements_;
   absl::flat_hash_map<SdfPath, mitsuba::Properties, SdfPath::Hash>

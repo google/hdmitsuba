@@ -219,7 +219,7 @@ void HdMitsubaMaterial::Sync(HdSceneDelegate* scene_delegate,
   MaterialSpec spec;
   spec.id = id;
   spec.network2 = std::move(network2);
-  spec.needs_rebuild = true;
+  spec.dirty_bits = *dirty_bits;
   scene_manager->SyncMaterial(std::move(spec));
   *dirty_bits = HdChangeTracker::Clean;
 }

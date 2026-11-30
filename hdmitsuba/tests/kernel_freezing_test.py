@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import drjit as dr
 import mitsuba as mi
 import numpy as np
@@ -24,8 +26,10 @@ from pxr import Usd
 from pxr import UsdGeom
 from pxr import UsdLux
 from pxr import UsdRender
+from pxr import UsdShade
 import pytest
 
+from hdmitsuba.tests import materialx_test_helpers as mtlx
 from hdmitsuba.tests import test_helpers
 import usd_render
 
@@ -489,3 +493,201 @@ def test_kernel_freezing_camera_fast_path() -> None:
     assert not np.allclose(prev, curr, atol=1e-3)
   for frozen, ref in zip(frozen_frames, ref_frames):
     np.testing.assert_allclose(frozen, ref, atol=1e-4, rtol=1e-4)
+
+
+def _create_mtlx_engine(
+    shader_id: str = 'ND_open_pbr_surface_surfaceshader',
+    *,
+    freeze_enabled: bool = True,
+    overrides: dict | None = None,
+    **inputs: object,
+) -> tuple[Usd.Stage, usd_render.RenderEngine, UsdShade.Shader]:
+  stage = Usd.Stage.CreateInMemory()
+  _setup_stage(stage, freeze_enabled=freeze_enabled)
+  test_helpers.create_render_settings(stage, resolution=(32, 24), spp=4)
+  surf = mtlx.bind_mtlx_shader(
+      stage, UsdGeom.Mesh.Get(stage, '/mesh'), shader_id, **inputs
+  )
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(
+      hydra_delegate_id='HdMitsubaRendererPlugin',
+      camera_path='/camera',
+      overrides=overrides,
+  )
+  return stage, engine, surf
+
+
+def _check_fresh(
+    stage: Usd.Stage, frame: np.ndarray, freeze_enabled: bool
+) -> None:
+  if not freeze_enabled:
+    fresh = mtlx.create_engine(stage).render()['color']
+    np.testing.assert_allclose(frame, fresh, atol=1e-4, rtol=1e-4)
+
+
+def _check_frozen_sequence(
+    run_sequence: Callable[[bool], list[np.ndarray]],
+) -> None:
+  frozen_frames = run_sequence(True)
+  ref_frames = run_sequence(False)
+  for prev, curr in zip(frozen_frames, frozen_frames[1:]):
+    assert not np.allclose(prev, curr, atol=1e-3)
+  np.testing.assert_allclose(frozen_frames, ref_frames, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize('color_mode', ['rgb', 'spectral'])
+def test_kernel_freezing_materialx_param_updates(color_mode: str) -> None:
+  """Tests incremental MaterialX BSDF/EDF updates with frozen kernel replay."""
+  mtlx.set_variant_or_skip(f'cuda_ad_{color_mode}', f'llvm_ad_{color_mode}')
+
+  def run_sequence(freeze_enabled: bool) -> list[np.ndarray]:
+    stage, engine, surf = _create_mtlx_engine(
+        freeze_enabled=freeze_enabled,
+        base_color=(0.8, 0.2, 0.1),
+        specular_roughness=0.3,
+        base_metalness=0.2,
+        coat_weight=0.0,
+        emission_luminance=0.5,
+        emission_color=(0.8, 0.3, 0.2),
+    )
+    surf.GetInput('base_color').GetAttr().SetColorSpace('srgb_texture')
+
+    frames = [engine.render()['color']]  # Warm-up.
+    surf.GetInput('base_color').Set((0.2, 0.7, 0.3))
+    frames.append(engine.render()['color'])  # Records.
+    surf.GetInput('base_color').Set((0.1, 0.3, 0.9))
+    surf.GetInput('specular_roughness').Set(0.7)
+    surf.GetInput('base_metalness').Set(0.85)
+    frames.append(_render_outputs(engine, freeze_enabled)['color'])
+    surf.GetInput('emission_luminance').Set(3.0)
+    surf.GetInput('emission_color').Set((0.2, 0.9, 0.4))
+    frames.append(_render_outputs(engine, freeze_enabled)['color'])
+    _check_fresh(stage, frames[-1], freeze_enabled)
+    # First edit off baked 0.0 triggers a rebuild, then records and replays.
+    surf.GetInput('coat_weight').Set(0.5)
+    frames.append(engine.render()['color'])
+    surf.GetInput('coat_weight').Set(0.95)
+    frames.append(engine.render()['color'])
+    surf.GetInput('coat_weight').Set(0.2)
+    frames.append(_render_outputs(engine, freeze_enabled)['color'])
+    _check_fresh(stage, frames[-1], freeze_enabled)
+    return frames
+
+  _check_frozen_sequence(run_sequence)
+
+
+def test_kernel_freezing_materialx_folded_condition_fallback() -> None:
+  """Tests replay of un-folded params and rebuild fallback on folded cutoffs."""
+  _, engine, gltf = _create_mtlx_engine(
+      'ND_gltf_pbr_surfaceshader',
+      base_color=(0.2, 0.8, 0.2),
+      alpha_mode=1,
+      alpha=0.7,
+      alpha_cutoff=0.5,
+  )
+
+  engine.render()  # Warm-up.
+  gltf.GetInput('base_color').Set((0.2, 0.2, 0.8))
+  engine.render()  # Records.
+  gltf.GetInput('base_color').Set((0.8, 0.1, 0.1))
+  img_red = _render_outputs(engine, expect_replay=True)['color']
+  cy, cx = img_red.shape[0] // 2, img_red.shape[1] // 2
+  assert img_red[cy, cx, 0] > 2.0 * img_red[cy, cx, 2]
+  # Editing folded `alpha_cutoff` falls back to rebuild and cuts out the quad.
+  gltf.GetInput('alpha_cutoff').Set(0.8)
+  np.testing.assert_allclose(engine.render()['color'][..., :3], 1.3, atol=1e-4)
+
+
+def test_kernel_freezing_materialx_hybrid_fallbacks() -> None:
+  """Tests hybrid MaterialX + volume replay and displacement/topology fallbacks."""
+
+  def run_sequence(freeze_enabled: bool) -> list[np.ndarray]:
+    stage, engine, surf = _create_mtlx_engine(
+        freeze_enabled=freeze_enabled, base_color=(0.2, 0.4, 0.8)
+    )
+    UsdGeom.Mesh.Get(stage, '/mesh').CreateSubdivisionSchemeAttr(
+        UsdGeom.Tokens.catmullClark
+    )
+    disp = mtlx.define_shader(
+        stage, 'Disp', 'ND_displacement_float', displacement=0.5, scale=0.1
+    )
+    vol = mtlx.define_shader(stage, 'Vol', 'mitsuba_homogeneous', sigma_t=0.2)
+    mat = UsdShade.Material.Get(stage, '/mesh/Material')
+    mat.CreateDisplacementOutput('mtlx').ConnectToSource(
+        disp.ConnectableAPI(), 'out'
+    )
+    mat.CreateVolumeOutput('mitsuba').ConnectToSource(
+        vol.ConnectableAPI(), 'volume'
+    )
+
+    frames = [engine.render()['color']]  # Warm-up.
+    surf.GetInput('base_color').Set((0.8, 0.2, 0.2))
+    frames.append(engine.render()['color'])  # Records.
+    surf.GetInput('base_color').Set((0.2, 0.8, 0.2))
+    frames.append(_render_outputs(engine, freeze_enabled)['color'])
+    _check_fresh(stage, frames[-1], freeze_enabled)
+    disp.GetInput('scale').Set(1.2)
+    frames.append(engine.render()['color'])  # Displacement edit rebuilds mesh.
+    const_col = mtlx.define_shader(
+        stage, 'ConstCol', 'ND_constant_color3', value=(0.9, 0.9, 0.1)
+    )
+    surf.GetInput('base_color').ConnectToSource(
+        const_col.ConnectableAPI(), 'out'
+    )
+    frames.append(engine.render()['color'])  # Topology edit rebuilds material.
+    return frames
+
+  _check_frozen_sequence(run_sequence)
+
+
+def test_kernel_freezing_materialx_noop_preserves_samples() -> None:
+  """Tests no-op sample preservation and progressive reset on MaterialX edits."""
+  _, engine, surf = _create_mtlx_engine(
+      overrides={
+          'enableInteractive': True,
+          'mitsuba:interactive_samples_per_pass': 2,
+      },
+      base_color=(0.5, 0.4, 0.3),
+  )
+
+  engine.render()
+  assert engine.get_render_stats()['numCompletedSamples'] == 2
+  surf.GetInput('base_color').Set((0.5, 0.4, 0.3))  # No-op write.
+  engine.render()
+  assert engine.get_render_stats()['numCompletedSamples'] == 4
+  assert engine.is_converged()
+  surf.GetInput('base_color').Set((0.2, 0.7, 0.3))
+  engine.render()
+  assert engine.get_render_stats()['numCompletedSamples'] == 2
+  assert not engine.is_converged()
+
+
+def test_kernel_freezing_materialx_textured_updates() -> None:
+  """Tests scalar replay on a textured MaterialX graph and texture-swap fallback."""
+  stage, engine, surf = _create_mtlx_engine(
+      specular_roughness=0.2, base_metalness=0.2
+  )
+  UsdGeom.PrimvarsAPI(stage.GetPrimAtPath('/mesh')).CreatePrimvar(
+      'st', Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex
+  ).Set([(0, 0), (1, 0), (1, 1), (0, 1)])
+  tex_dir = f'{test_helpers.TEST_ASSETS_PATH}/materials/textures'
+  img = mtlx.define_shader(
+      stage,
+      'Img',
+      'ND_image_color3',
+      file=Sdf.AssetPath(f'{tex_dir}/albedo.png'),
+  )
+  surf.CreateInput('base_color', Sdf.ValueTypeNames.Color3f).ConnectToSource(
+      img.ConnectableAPI(), 'out'
+  )
+
+  engine.render()  # Warm-up.
+  surf.GetInput('specular_roughness').Set(0.35)
+  img_a = engine.render()['color']  # Records.
+  surf.GetInput('specular_roughness').Set(0.85)
+  surf.GetInput('base_metalness').Set(0.85)
+  img_b = _render_outputs(engine, expect_replay=True)['color']
+  assert not np.allclose(img_a, img_b, atol=1e-3)
+  # Swapping the image asset path falls back to rebuild and updates the render.
+  img.GetInput('file').Set(Sdf.AssetPath(f'{tex_dir}/uv_quadrants.png'))
+  assert not np.allclose(img_b, engine.render()['color'], atol=1e-2)
