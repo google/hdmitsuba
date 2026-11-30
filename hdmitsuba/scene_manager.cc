@@ -841,17 +841,22 @@ class SceneModel final : public SceneManager {
     size_t aov_start_channel =
         base_channels +
         (integrator_ ? integrator_->aov_names(sensor->film()).size() : 0);
+    TensorXf denoised_rgb_tensor;
     if (denoise_ && pass_state.color_buffer && base_channels >= 3) {
-      denoiser_.Denoise(display_result, sensor, pass_state.aov_requests,
-                        base_channels, aov_start_channel);
+      denoised_rgb_tensor =
+          denoiser_.Denoise(display_result, sensor, pass_state.aov_requests,
+                            base_channels, aov_start_channel);
     }
+    const TensorXf* denoised_rgb =
+        denoised_rgb_tensor.empty() ? nullptr : &denoised_rgb_tensor;
     size_t total_channels = display_result.shape()[2];
     destinations_.clear();
     destinations_.reserve(1 + pass_state.aov_requests.size());
 
     if (pass_state.color_buffer) {
-      destinations_.push_back(
-          {pass_state.color_buffer, 0, static_cast<int>(base_channels), false});
+      destinations_.push_back({pass_state.color_buffer, 0,
+                               static_cast<int>(base_channels), false,
+                               /*use_denoised_rgb=*/denoised_rgb != nullptr});
     }
 
     size_t current_offset = aov_start_channel;
@@ -868,7 +873,8 @@ class SceneModel final : public SceneManager {
                                req.channel_count, is_int});
       current_offset += req.channel_count;
     }
-    PerformBatchedCopy<Float>(display_result, destinations_, crop_window);
+    PerformBatchedCopy<Float>(display_result, destinations_, crop_window,
+                              denoised_rgb);
 
     // 6. Set convergence status
     bool converged =

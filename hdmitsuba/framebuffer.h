@@ -44,7 +44,8 @@ template <typename TensorT>
 void CopyFromHostToRenderBuffer(
     HdMitsubaRenderBuffer* render_buffer, const float* src_data,
     const TensorT& tensor, int src_offset, int channels, bool is_int,
-    const std::optional<GfRect2i>& crop_window = std::nullopt) {
+    const std::optional<GfRect2i>& crop_window = std::nullopt,
+    const float* alpha_data = nullptr, size_t alpha_stride = 0) {
   if (!TF_VERIFY(render_buffer, "Render buffer is null.")) {
     return;
   }
@@ -127,6 +128,8 @@ void CopyFromHostToRenderBuffer(
         size_t dst_y = (dst_height - 1) - (crop_y + src_y);
         const float* src_row =
             src_data + src_y * crop_w * src_channels + src_offset;
+        const float* alpha_row =
+            alpha_data ? alpha_data + src_y * crop_w * alpha_stride : nullptr;
         float* dst_row = dst_float + (dst_y * dst_width + crop_x) * 4;
         for (size_t src_x = 0; src_x < crop_w; ++src_x) {
           const float* sp = src_row + src_x * src_channels;
@@ -134,7 +137,7 @@ void CopyFromHostToRenderBuffer(
           dp[0] = sp[0];
           dp[1] = sp[1];
           dp[2] = sp[2];
-          dp[3] = 1.0f;
+          dp[3] = alpha_row ? alpha_row[src_x * alpha_stride] : 1.0f;
         }
       }
     } else if (is_luminance_to_color) {
@@ -191,14 +194,17 @@ struct CopyDestination {
   int src_offset;
   int channels;
   bool is_int;
+  bool use_denoised_rgb = false;
 };
 
-// Helper function to batch copy all output buffers / AOVs to hydra's render
-// buffers.
+// Batch-copies all output buffers / AOVs to Hydra's render buffers. When
+// `denoised_rgb` is non-null, destinations with `use_denoised_rgb` read beauty
+// color from it and any missing alpha channel from `tensor`.
 template <typename Float, typename TensorT>
 void PerformBatchedCopy(
     const TensorT& tensor, const std::vector<CopyDestination>& destinations,
-    const std::optional<GfRect2i>& crop_window = std::nullopt) {
+    const std::optional<GfRect2i>& crop_window = std::nullopt,
+    const TensorT* denoised_rgb = nullptr) {
   namespace dr = drjit;
   if (destinations.empty()) {
     return;
@@ -303,8 +309,24 @@ void PerformBatchedCopy(
 
       Float out_float = dr::empty<Float>(out_elements);
       Float vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      if ((dest.channels == 1 || dest.channels == 2) &&
-          (dst_channels == 3 || dst_channels == 4)) {
+      if (dest.use_denoised_rgb && denoised_rgb != nullptr) {
+        const uint32_t denoised_channels =
+            static_cast<uint32_t>(denoised_rgb->shape()[2]);
+        const UInt32 denoised_base = src_pixel_idx * denoised_channels;
+        for (int c = 0; c < std::min(3, dst_channels); ++c) {
+          vals[c] = dr::gather<Float>(denoised_rgb->array(),
+                                      denoised_base + static_cast<uint32_t>(c),
+                                      in_crop);
+        }
+        if (dst_channels == 4) {
+          vals[3] = denoised_channels >= 4
+                        ? dr::gather<Float>(denoised_rgb->array(),
+                                            denoised_base + 3u, in_crop)
+                        : (dest.channels >= 4 ? read_src(src_off + 3u)
+                                              : padded_alpha);
+        }
+      } else if ((dest.channels == 1 || dest.channels == 2) &&
+                 (dst_channels == 3 || dst_channels == 4)) {
         vals[0] = vals[1] = vals[2] = read_src(src_off);
         if (dst_channels == 4) {
           vals[3] = dest.channels == 2 ? read_src(src_off + 1u) : padded_alpha;
@@ -346,13 +368,35 @@ void PerformBatchedCopy(
     }
   } else {
     if constexpr (dr::is_jit_v<Float>) {
-      dr::eval(tensor.array());
-      dr::sync_thread();
+      dr::schedule(tensor.array());
+      if (denoised_rgb != nullptr) {
+        dr::schedule(denoised_rgb->array());
+      }
+      dr::eval();
     }
     const float* src_data = tensor.array().data();
+    const float* denoised_data =
+        denoised_rgb != nullptr ? denoised_rgb->array().data() : nullptr;
+    if constexpr (dr::is_jit_v<Float>) {
+      dr::sync_thread();
+    }
     for (const auto& dest : destinations) {
-      CopyFromHostToRenderBuffer(dest.buffer, src_data, tensor, dest.src_offset,
-                                 dest.channels, dest.is_int, crop_window);
+      if (dest.use_denoised_rgb && denoised_rgb != nullptr) {
+        const int denoised_channels =
+            static_cast<int>(denoised_rgb->shape()[2]);
+        const bool copy_alpha =
+            HdGetComponentCount(dest.buffer->GetFormat()) == 4 &&
+            denoised_channels == 3 && dest.channels >= 4;
+        CopyFromHostToRenderBuffer(
+            dest.buffer, denoised_data, *denoised_rgb, /*src_offset=*/0,
+            denoised_channels, /*is_int=*/false, crop_window,
+            copy_alpha ? src_data + dest.src_offset + 3 : nullptr,
+            copy_alpha ? tensor.shape()[2] : 0);
+      } else {
+        CopyFromHostToRenderBuffer(dest.buffer, src_data, tensor,
+                                   dest.src_offset, dest.channels, dest.is_int,
+                                   crop_window);
+      }
     }
   }
 }

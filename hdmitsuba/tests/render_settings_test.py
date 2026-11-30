@@ -405,7 +405,7 @@ def test_denoise_render_settings(variant: str):
   )
   engine = usd_render.RenderEngine(stage)
 
-  def render(denoise: bool | int, width: int | None = None):
+  def render(denoise: bool | int, width: int | None = None, **extra):
     engine.configure(
         hydra_delegate_id="HdMitsubaRendererPlugin",
         width=width,
@@ -413,6 +413,7 @@ def test_denoise_render_settings(variant: str):
             "mitsuba:variant": variant,
             "mitsuba:sampler:sample_count": 1,
             "mitsuba:denoise": denoise,
+            **extra,
         },
     )
     return engine.render()
@@ -518,6 +519,28 @@ def test_denoise_render_settings(variant: str):
   )
   np.testing.assert_allclose(
       user_aov_denoised["normal"], noisy_results["normal"], atol=1e-5
+  )
+
+  # Cropped denoising writes denoised RGB inside the crop, preserves alpha and
+  # guide AOVs inside, and zeroes outside.
+  crop = {"dataWindowNDC": Gf.Vec4f(0.25, 0.25, 0.75, 0.75)}
+  cropped_noisy = render(denoise=False, width=64, **crop)
+  cropped_denoised = render(denoise=True, width=64, **crop)
+  outside = np.ones((64, 64), dtype=bool)
+  outside[16:48, 16:48] = False
+  for name in ("color", "albedo", "normal"):
+    np.testing.assert_array_equal(cropped_denoised[name][outside], 0.0)
+  np.testing.assert_array_equal(
+      cropped_denoised["color"][16:48, 16:48, 3],
+      cropped_noisy["color"][16:48, 16:48, 3],
+  )
+  for name in ("albedo", "normal"):
+    np.testing.assert_allclose(
+        cropped_denoised[name], cropped_noisy[name], atol=1e-5
+    )
+  assert not np.allclose(
+      cropped_denoised["color"][16:48, 16:48, :3],
+      cropped_noisy["color"][16:48, 16:48, :3],
   )
 
 
