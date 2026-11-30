@@ -63,7 +63,6 @@ void CopyFromHostToRenderBuffer(
   size_t dst_width = render_buffer->GetWidth();
   size_t dst_height = render_buffer->GetHeight();
   size_t src_channels = tensor.shape()[2];
-  void* dst_ptr = render_buffer->Map();
 
   size_t crop_x = 0;
   size_t crop_y = 0;
@@ -82,10 +81,12 @@ void CopyFromHostToRenderBuffer(
         crop_w, crop_h, tensor.shape()[1], tensor.shape()[0]);
   }
 
-  if (crop_x != 0 || crop_y != 0 || crop_w != dst_width ||
-      crop_h != dst_height) {
-    size_t elem_size = is_int ? sizeof(int32_t) : sizeof(float);
-    std::memset(dst_ptr, 0, dst_width * dst_height * dst_channels * elem_size);
+  const bool is_cropped = (crop_x != 0 || crop_y != 0 || crop_w != dst_width ||
+                           crop_h != dst_height);
+  void* dst_ptr = render_buffer->PrepareHostBuffer(/*zero_fill=*/is_cropped);
+  if (!dst_ptr) {
+    render_buffer->SetConverged(true);
+    return;
   }
 
   if (is_int) {
@@ -171,7 +172,6 @@ void CopyFromHostToRenderBuffer(
     }
   }
   render_buffer->SetConverged(true);
-  render_buffer->Unmap();
 }
 
 // Copies data from a Mitsuba Tensor to a Hydra Render Buffer (Scalar/CPU path).
@@ -204,10 +204,6 @@ void PerformBatchedCopy(
   if constexpr (dr::is_cuda_v<Float> || dr::is_metal_v<Float>) {
     using Int32 = dr::int32_array_t<Float>;
     using UInt32 = dr::uint32_array_t<Float>;
-    using MigratedFloat = std::decay_t<decltype(dr::migrate(
-        std::declval<Float>(), JitBackend::None))>;
-    using MigratedInt = std::decay_t<decltype(dr::migrate(std::declval<Int32>(),
-                                                          JitBackend::None))>;
 
     std::vector<std::variant<Float, Int32>> gathered_vars;
     gathered_vars.reserve(destinations.size());
@@ -283,34 +279,31 @@ void PerformBatchedCopy(
     }
     dr::eval();
 
-    // Migrate result back to host memory.
-    std::vector<std::variant<MigratedFloat, MigratedInt>> migrated_vars;
-    migrated_vars.reserve(destinations.size());
+    // Copy exact byte counts asynchronously directly into each render buffer's
+    // CPU-readable shared allocation (avoiding power-of-2 over-copy in
+    // dr::migrate and the extra CPU memcpy).
+    constexpr JitBackend kBackend = dr::backend_v<Float>;
     for (size_t i = 0; i < destinations.size(); ++i) {
+      HdMitsubaRenderBuffer* buffer = destinations[i].buffer;
       std::visit(
-          [&](auto& var) {
-            migrated_vars.push_back(dr::migrate(var, JitBackend::None));
+          [&](const auto& arr) {
+            using Scalar = dr::scalar_t<std::decay_t<decltype(arr)>>;
+            const size_t copy_bytes = arr.size() * sizeof(Scalar);
+            if (!TF_VERIFY(
+                    copy_bytes > 0 && buffer->GetByteSize() == copy_bytes,
+                    "Incompatible render buffer %s for GPU copy.",
+                    buffer->GetId().GetText())) {
+              return;
+            }
+            void* dst_ptr = buffer->PrepareSharedBuffer(kBackend);
+            jit_memcpy_async(kBackend, dst_ptr, arr.data(), copy_bytes);
           },
           gathered_vars[i]);
     }
     dr::sync_thread();
 
-    for (size_t i = 0; i < destinations.size(); ++i) {
-      const auto& dest = destinations[i];
-      void* dst_ptr = dest.buffer->Map();
-      int dst_channels = HdGetComponentCount(dest.buffer->GetFormat());
-      size_t dst_width = dest.buffer->GetWidth();
-      size_t dst_height = dest.buffer->GetHeight();
-      size_t element_size = dest.is_int ? sizeof(int32_t) : sizeof(float);
-      size_t size_bytes = dst_width * dst_height * dst_channels * element_size;
-
-      std::visit(
-          [&](auto& host_arr) {
-            std::memcpy(dst_ptr, host_arr.data(), size_bytes);
-          },
-          migrated_vars[i]);
+    for (const auto& dest : destinations) {
       dest.buffer->SetConverged(true);
-      dest.buffer->Unmap();
     }
   } else {
     if constexpr (dr::is_jit_v<Float>) {

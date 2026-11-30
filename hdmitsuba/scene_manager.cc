@@ -325,6 +325,26 @@ class SceneModel final : public SceneManager {
     // Hold MitsubaRuntimeMutex() across automatic member destruction;
     // `runtime_destruction_lock_` is declared first so it unlocks last.
     runtime_destruction_lock_.emplace(MitsubaRuntimeMutex());
+    if constexpr (dr::is_jit_v<Float>) {
+      constexpr JitBackend kBackend = dr::backend_v<Float>;
+      if (jit_has_backend(kBackend)) {
+        try {
+          // Ensure a Dr.Jit thread state exists before member destruction so
+          // `jit_free` does not drop shared allocations (e.g. host-copied LLVM
+          // buffers or `MetalScene::isect_table`) on cross-thread teardown. On
+          // Metal, also commit an empty command buffer so
+          // `destruction_flush_`'s `jit_sync_thread()` drains both `free_next`
+          // and `free_later` synchronously.
+          if constexpr (dr::is_metal_v<Float>) {
+            jit_enqueue_host_func(JitBackend::Metal, [](void*) {}, nullptr);
+            jit_flush_thread();
+          } else {
+            (void)jit_scope(kBackend);
+          }
+        } catch (...) {
+        }
+      }
+    }
   }
 
   ref<BSDF> DefaultBsdf() { return default_bsdf_; }
@@ -1846,6 +1866,23 @@ class SceneModel final : public SceneManager {
  private:
   // Declared first so it is destroyed last (after all Mitsuba/Dr.Jit members).
   std::optional<absl::MutexLock> runtime_destruction_lock_;
+  // Drains deferred Dr.Jit frees (`free_later`, plus Metal's `free_next`)
+  // parked during member destruction before releasing `MitsubaRuntimeMutex()`,
+  // so cross-thread teardown does not leave buffers stranded on an exiting
+  // thread.
+  struct DestructionFlush {
+    ~DestructionFlush() {
+      if constexpr (dr::is_jit_v<Float>) {
+        if (jit_has_backend(dr::backend_v<Float>)) {
+          try {
+            jit_sync_thread();
+          } catch (...) {
+          }
+        }
+      }
+    }
+  };
+  DestructionFlush destruction_flush_;
 
   struct RenderPassState {
     ref<Integrator> aov_integrator = nullptr;

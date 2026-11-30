@@ -15,7 +15,9 @@
 #include "hdmitsuba/render_buffer.h"
 
 #include <cstddef>
+#include <cstring>
 
+#include <drjit-core/jit.h>
 #include <pxr/base/gf/vec3i.h>
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/base/tf/stringUtils.h>
@@ -59,16 +61,66 @@ bool HdMitsubaRenderBuffer::Allocate(const GfVec3i& dimensions, HdFormat format,
   width_ = dimensions[0];
   height_ = dimensions[1];
   format_ = format;
+  byte_size_ = static_cast<size_t>(width_) * height_ * format_size;
   mapped_ = false;
   converged_ = false;
-  size_t byte_size = width_ * height_ * format_size;
-  buffer_.assign(byte_size, 0);
+  // Defer allocation/zeroing until either a render writes the buffer or a
+  // caller maps it. Keep any existing Dr.Jit shared buffer to be reused or
+  // freed on the render thread (Allocate may run on a parallel Hydra sync
+  // thread).
+  host_buffer_.clear();
+  shared_valid_ = false;
   return true;
+}
+
+void* HdMitsubaRenderBuffer::PrepareHostBuffer(bool zero_fill) {
+  FreeSharedBuffer();
+  if (byte_size_ == 0) {
+    return nullptr;
+  }
+  if (host_buffer_.size() != byte_size_) {
+    host_buffer_.assign(byte_size_, 0);
+  } else if (zero_fill) {
+    std::memset(host_buffer_.data(), 0, byte_size_);
+  }
+  return host_buffer_.data();
+}
+
+void* HdMitsubaRenderBuffer::PrepareSharedBuffer(JitBackend backend) {
+  host_buffer_.clear();
+  host_buffer_.shrink_to_fit();
+  if (byte_size_ == 0) {
+    FreeSharedBuffer();
+    return nullptr;
+  }
+  if (shared_ptr_ != nullptr && shared_backend_ == backend &&
+      shared_size_ == byte_size_) {
+    shared_valid_ = true;
+    return shared_ptr_;
+  }
+  // PerformBatchedCopy immediately enqueues jit_memcpy_async + dr::sync_thread
+  // on `backend`, draining any deferred free; flush eagerly only when switching
+  // GPU backends.
+  FreeSharedBuffer(/*flush=*/shared_backend_ != backend);
+  shared_ptr_ = jit_malloc(backend, byte_size_, /*shared=*/1);
+  shared_backend_ = backend;
+  shared_size_ = byte_size_;
+  shared_valid_ = true;
+  return shared_ptr_;
 }
 
 void* HdMitsubaRenderBuffer::Map() {
   mapped_ = true;
-  return buffer_.data();
+  if (shared_valid_ && shared_ptr_ != nullptr) {
+    return shared_ptr_;
+  }
+  if (byte_size_ == 0) {
+    return nullptr;
+  }
+  if (host_buffer_.size() != byte_size_) {
+    host_buffer_.assign(byte_size_, 0);
+  }
+  return host_buffer_.data();
 }
 
 void HdMitsubaRenderBuffer::Unmap() { mapped_ = false; }
@@ -79,12 +131,46 @@ void HdMitsubaRenderBuffer::Resolve() {
 
 bool HdMitsubaRenderBuffer::IsConverged() const { return converged_; }
 
+void HdMitsubaRenderBuffer::FreeSharedBuffer(bool flush) {
+  if (shared_ptr_ != nullptr) {
+    if (jit_has_backend(shared_backend_)) {
+      try {
+        // `jit_free` drops shared allocations (leaking them) when the calling
+        // thread has no Dr.Jit thread state for `shared_backend_`, and defers
+        // returning them to Dr.Jit's pool until a command buffer/stream sync.
+        if (flush && shared_backend_ == JitBackend::Metal) {
+          // Metal only drains `free_later` on sync when a command buffer has
+          // been committed (`metal_last_cb != nullptr`); commit an empty one
+          // before freeing so `jit_sync_thread()` releases synchronously.
+          jit_enqueue_host_func(JitBackend::Metal, [](void*) {}, nullptr);
+          jit_flush_thread();
+          jit_free(shared_ptr_);
+          jit_sync_thread();
+        } else {
+          (void)jit_scope(shared_backend_);
+          jit_free(shared_ptr_);
+          if (flush) {
+            jit_sync_thread();
+          }
+        }
+      } catch (...) {
+      }
+    }
+    shared_ptr_ = nullptr;
+    shared_backend_ = JitBackend::None;
+    shared_size_ = 0;
+    shared_valid_ = false;
+  }
+}
+
 void HdMitsubaRenderBuffer::_Deallocate() {
-  buffer_.clear();
-  buffer_.shrink_to_fit();
+  FreeSharedBuffer();
+  host_buffer_.clear();
+  host_buffer_.shrink_to_fit();
   width_ = 0;
   height_ = 0;
   format_ = HdFormatInvalid;
+  byte_size_ = 0;
   mapped_ = false;
   converged_ = false;
 }
