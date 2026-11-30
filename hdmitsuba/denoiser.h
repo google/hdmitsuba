@@ -32,9 +32,9 @@ struct AovRequest {
   int channel_count = 0;
 };
 
-// Denoises the RGB beauty channels of `display_result` in place using OptiX on
-// CUDA variants and OpenImageDenoise on CPU/LLVM/Metal variants, optionally
-// guided by `albedo` and `sh_normal` AOVs when present in `aov_requests`.
+// Denoises the RGB beauty channels of `display_result` using OptiX on CUDA
+// variants and OpenImageDenoise on CPU/LLVM/Metal variants, optionally guided
+// by `albedo` and `sh_normal` AOVs when present in `aov_requests`.
 MI_VARIANT
 class Denoiser {
  public:
@@ -46,9 +46,12 @@ class Denoiser {
   Denoiser(Denoiser&&) noexcept;
   Denoiser& operator=(Denoiser&&) noexcept;
 
-  void Denoise(TensorXf& display_result, const Sensor* sensor,
-               const std::vector<AovRequest>& aov_requests,
-               size_t base_channels, size_t aov_start_channel);
+  // Returns a denoised beauty tensor (`{H, W, 3}`, or `{H, W, 4}` for
+  // single-AOV RGBA OptiX) without mutating `display_result`, or an empty
+  // tensor on failure.
+  TensorXf Denoise(const TensorXf& display_result, const Sensor* sensor,
+                   const std::vector<AovRequest>& aov_requests,
+                   size_t base_channels, size_t aov_start_channel);
 
  private:
   struct Impl;

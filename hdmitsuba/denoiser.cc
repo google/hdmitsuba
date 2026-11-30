@@ -154,6 +154,7 @@ struct OidnDenoiserBackend {
     const size_t width = tensor.shape()[1];
     const size_t pixel_stride = tensor.shape()[2] * sizeof(float);
     const size_t row_stride = width * pixel_stride;
+    const size_t out_pixel_stride = 3 * sizeof(float);
     auto bind = [&](const char* name, std::optional<size_t> ch) {
       if (ch) {
         filter.setImage(name, in_buf, oidn::Format::Float3, width, height,
@@ -167,30 +168,31 @@ struct OidnDenoiserBackend {
     bind("albedo", albedo_offset);
     bind("normal", normal_offset);
     filter.setImage("output", out_buf, oidn::Format::Float3, width, height,
-                    out_offset, pixel_stride, row_stride);
+                    out_offset, out_pixel_stride, width * out_pixel_stride);
     filter.set("hdr", true);
     filter.commit();
     filter.execute();
     return CheckOidnError(device, "OpenImageDenoise filter execution failed");
   }
 
-  void Denoise(TensorXf& display_result, const Sensor* /*sensor*/,
-               size_t /*base_channels*/,
-               const std::optional<size_t>& albedo_offset,
-               const std::optional<size_t>& normal_offset) {
+  TensorXf Denoise(const TensorXf& display_result, const Sensor* /*sensor*/,
+                   size_t /*base_channels*/,
+                   const std::optional<size_t>& albedo_offset,
+                   const std::optional<size_t>& normal_offset) {
     if (!EnsureDevice()) {
-      return;
+      return {};
     }
+
+    const size_t height = display_result.shape()[0];
+    const size_t width = display_result.shape()[1];
+    const size_t rgb_count = height * width * 3;
+    const size_t rgb_bytes = rgb_count * sizeof(float);
 
 #if defined(HDMITSUBA_OIDN_METAL_INTEROP)
     if constexpr (dr::is_metal_v<Float>) {
       if (metal_queue != nullptr) {
-        // Write into an unaliased Metal buffer so denoising never mutates a
-        // shared progressive accumulation buffer.
-        float* in_ptr = display_result.array().data();
-        Float out_arr = display_result.shape()[2] == 3
-                            ? dr::empty<Float>(display_result.size())
-                            : display_result.array().copy();
+        const float* in_ptr = display_result.array().data();
+        Float out_arr = dr::empty<Float>(rgb_count);
         float* out_ptr = out_arr.data();
         jit_flush_thread();
 
@@ -201,52 +203,71 @@ struct OidnDenoiserBackend {
         };
         size_t in_offset = 0;
         size_t out_offset = 0;
-        oidn::BufferRef in_buf = wrap(in_ptr, in_offset);
+        oidn::BufferRef in_buf = wrap(const_cast<float*>(in_ptr), in_offset);
         oidn::BufferRef out_buf = wrap(out_ptr, out_offset);
         if (RunFilter(in_buf, in_offset, out_buf, out_offset, display_result,
                       albedo_offset, normal_offset)) {
-          display_result = TensorXf(std::move(out_arr), display_result.shape());
+          return TensorXf(std::move(out_arr), {height, width, 3});
         }
-        return;
+        return {};
       }
     }
 #endif
 
-    if constexpr (dr::is_jit_v<Float>) {
-      dr::eval(display_result);
-      display_result =
-          TensorXf(dr::migrate(display_result.array(), JitBackend::None),
-                   display_result.shape());
-      dr::sync_thread();
-    }
-    float* host_data = display_result.array().data();
+    using Array = typename TensorXf::Array;
     const size_t total_bytes = display_result.size() * sizeof(float);
-    if (device.get<bool>("systemMemorySupported")) {
-      oidn::BufferRef buf = device.newBuffer(host_data, total_bytes);
-      RunFilter(buf, 0, buf, 0, display_result, albedo_offset, normal_offset);
-    } else {
+    auto run_host_filter = [&](const float* host_in, float* host_out) {
+      if (device.get<bool>("systemMemorySupported")) {
+        oidn::BufferRef in_buf =
+            device.newBuffer(const_cast<float*>(host_in), total_bytes);
+        oidn::BufferRef out_buf = device.newBuffer(host_out, rgb_bytes);
+        return RunFilter(in_buf, 0, out_buf, 0, display_result, albedo_offset,
+                         normal_offset);
+      }
       if (!staging_buffer || staging_buffer.getSize() < total_bytes) {
         staging_buffer = device.newBuffer(total_bytes);
       }
+      if (!output_staging_buffer ||
+          output_staging_buffer.getSize() < rgb_bytes) {
+        output_staging_buffer = device.newBuffer(rgb_bytes);
+      }
       if (staging_buffer) {
-        staging_buffer.write(/*byteOffset=*/0, total_bytes, host_data);
+        staging_buffer.write(/*byteOffset=*/0, total_bytes, host_in);
       }
-      if (RunFilter(staging_buffer, 0, staging_buffer, 0, display_result,
-                    albedo_offset, normal_offset)) {
-        staging_buffer.read(/*byteOffset=*/0, total_bytes, host_data);
+      if (!RunFilter(staging_buffer, 0, output_staging_buffer, 0,
+                     display_result, albedo_offset, normal_offset)) {
+        return false;
       }
-    }
+      output_staging_buffer.read(/*byteOffset=*/0, rgb_bytes, host_out);
+      return CheckOidnError(device, "OpenImageDenoise buffer readback failed");
+    };
 
     if constexpr (dr::is_metal_v<Float>) {
-      display_result =
-          TensorXf(dr::migrate(display_result.array(), JitBackend::Metal),
-                   display_result.shape());
+      auto host_in = dr::migrate(display_result.array(), JitBackend::None);
+      dr::sync_thread();
+      std::vector<float> host_out(rgb_count);
+      if (!run_host_filter(host_in.data(), host_out.data())) {
+        return {};
+      }
+      const size_t shape[3] = {height, width, 3};
+      return TensorXf(host_out.data(), 3, shape);
+    } else {
+      const float* host_in = display_result.array().data();
+      if constexpr (dr::is_jit_v<Float>) {
+        dr::sync_thread();
+      }
+      Array out_arr = dr::empty<Array>(rgb_count);
+      if (!run_host_filter(host_in, out_arr.data())) {
+        return {};
+      }
+      return TensorXf(std::move(out_arr), {height, width, 3});
     }
   }
 
-  // `filter` and `staging_buffer` must be destroyed before `device`.
+  // `filter` and staging buffers must be destroyed before `device`.
   oidn::DeviceRef device;
   oidn::BufferRef staging_buffer;
+  oidn::BufferRef output_staging_buffer;
   oidn::FilterRef filter;
 #if defined(HDMITSUBA_OIDN_METAL_INTEROP)
   void* metal_queue = nullptr;
@@ -263,13 +284,14 @@ MI_VARIANT
 struct UnavailableOidnDenoiserBackend {
   MI_IMPORT_TYPES(Sensor);
 
-  void Denoise(TensorXf& /*display_result*/, const Sensor* /*sensor*/,
-               size_t /*base_channels*/,
-               const std::optional<size_t>& /*albedo_offset*/,
-               const std::optional<size_t>& /*normal_offset*/) {
+  TensorXf Denoise(const TensorXf& /*display_result*/, const Sensor* /*sensor*/,
+                   size_t /*base_channels*/,
+                   const std::optional<size_t>& /*albedo_offset*/,
+                   const std::optional<size_t>& /*normal_offset*/) {
     TF_RUNTIME_ERROR(
         "CPU/LLVM/Metal denoising requires hdMitsuba to be built with "
         "OpenImageDenoise support (HDMITSUBA_ENABLE_OIDN).");
+    return {};
   }
 };
 
@@ -337,9 +359,10 @@ struct OptixDenoiserBackend {
     return *slots[0].denoiser;
   }
 
-  void Denoise(TensorXf& display_result, const Sensor* sensor,
-               size_t base_channels, const std::optional<size_t>& albedo_offset,
-               const std::optional<size_t>& normal_offset) {
+  TensorXf Denoise(const TensorXf& display_result, const Sensor* sensor,
+                   size_t base_channels,
+                   const std::optional<size_t>& albedo_offset,
+                   const std::optional<size_t>& normal_offset) {
     const size_t height = display_result.shape()[0];
     const size_t width = display_result.shape()[1];
     const size_t total_channels = display_result.shape()[2];
@@ -351,7 +374,7 @@ struct OptixDenoiserBackend {
 
     if (total_channels == base_channels &&
         (base_channels == 3 || base_channels == 4)) {
-      display_result = denoiser(display_result);
+      return denoiser(display_result);
     } else {
       using UInt32 = dr::uint32_array_t<Float>;
       const size_t pixel_count = width * height;
@@ -377,11 +400,7 @@ struct OptixDenoiserBackend {
               : AffineTransform4f();
 
       dr::eval(noisy_rgb, albedo_tensor, normals_tensor);
-      TensorXf denoised_rgb =
-          denoiser(noisy_rgb, albedo_tensor, normals_tensor, to_sensor);
-
-      dr::scatter(display_result.array(), denoised_rgb.array(),
-                  base_pixel_index);
+      return denoiser(noisy_rgb, albedo_tensor, normals_tensor, to_sensor);
     }
   }
 
@@ -413,15 +432,17 @@ MI_VARIANT Denoiser<Float, Spectrum>::Denoiser(Denoiser&&) noexcept = default;
 MI_VARIANT Denoiser<Float, Spectrum>& Denoiser<Float, Spectrum>::operator=(
     Denoiser&&) noexcept = default;
 
-MI_VARIANT void Denoiser<Float, Spectrum>::Denoise(
-    TensorXf& display_result, const Sensor* sensor,
-    const std::vector<AovRequest>& aov_requests, size_t base_channels,
-    size_t aov_start_channel) {
+MI_VARIANT typename Denoiser<Float, Spectrum>::TensorXf
+Denoiser<Float, Spectrum>::Denoise(const TensorXf& display_result,
+                                   const Sensor* sensor,
+                                   const std::vector<AovRequest>& aov_requests,
+                                   size_t base_channels,
+                                   size_t aov_start_channel) {
   const size_t height = display_result.shape()[0];
   const size_t width = display_result.shape()[1];
   const size_t total_channels = display_result.shape()[2];
   if (width == 0 || height == 0 || total_channels < base_channels) {
-    return;
+    return {};
   }
 
   std::optional<size_t> albedo_offset;
@@ -451,10 +472,11 @@ MI_VARIANT void Denoiser<Float, Spectrum>::Denoise(
     impl_ = std::make_unique<Impl>();
   }
   try {
-    impl_->backend.Denoise(display_result, sensor, base_channels, albedo_offset,
-                           normal_offset);
+    return impl_->backend.Denoise(display_result, sensor, base_channels,
+                                  albedo_offset, normal_offset);
   } catch (const std::exception& error) {
     TF_RUNTIME_ERROR("Denoising failed: %s", error.what());
+    return {};
   }
 }
 
