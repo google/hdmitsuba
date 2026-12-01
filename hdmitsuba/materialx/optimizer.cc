@@ -37,10 +37,9 @@ namespace {
 // --- Pass 2: SimplifyClosures ---
 
 template <typename Fn>
-void WalkClosureSubgraph(const Program& prog, NodeId root,
-                         std::vector<uint8_t>& vis, bool descend_layers,
-                         Fn&& fn) {
-  std::fill(vis.begin(), vis.begin() + root + 1, 0);
+std::vector<uint8_t> WalkClosureSubgraph(const Program& prog, NodeId root,
+                                         bool descend_layers, Fn&& fn) {
+  std::vector<uint8_t> vis(prog.nodes.size(), 0);
   vis[root] = 1;
   for (uint32_t i = root + 1; i-- > 0;) {
     if (!vis[i]) continue;
@@ -53,13 +52,12 @@ void WalkClosureSubgraph(const Program& prog, NodeId root,
     }
     fn(i);
   }
+  return vis;
 }
 
 std::vector<uint8_t> ComputeReachableClosures(const Program& prog) {
-  std::vector<uint8_t> live(prog.nodes.size(), 0);
-  WalkClosureSubgraph(prog, prog.bsdf_root, live, /*descend_layers=*/true,
-                      [](uint32_t) {});
-  return live;
+  return WalkClosureSubgraph(prog, prog.bsdf_root, /*descend_layers=*/true,
+                             [](uint32_t) {});
 }
 
 struct ClosureAnalysis {
@@ -206,19 +204,17 @@ NodeId TryMergeDielectricWithT(IrBuilder& b, NodeId top_id, NodeId t_id) {
 absl::InlinedVector<NodeId, 4> CollectBaseTransIors(const Program& prog,
                                                     NodeId base) {
   absl::InlinedVector<NodeId, 4> iors;
-  std::vector<uint8_t> vis(base + 1, 0);
-  WalkClosureSubgraph(
-      prog, base, vis, /*descend_layers=*/false, [&](uint32_t j) {
-        const Node& cj = prog.nodes[j];
-        if (cj.op != Op::ClosureDielectric ||
-            (cj.imm & kScatterModeMask) != kScatterT) {
-          return;
-        }
-        NodeId ior_id = prog.Args(cj)[DielectricArg::kIor];
-        if (std::find(iors.begin(), iors.end(), ior_id) == iors.end()) {
-          iors.push_back(ior_id);
-        }
-      });
+  WalkClosureSubgraph(prog, base, /*descend_layers=*/false, [&](uint32_t j) {
+    const Node& cj = prog.nodes[j];
+    if (cj.op != Op::ClosureDielectric ||
+        (cj.imm & kScatterModeMask) != kScatterT) {
+      return;
+    }
+    NodeId ior_id = prog.Args(cj)[DielectricArg::kIor];
+    if (std::find(iors.begin(), iors.end(), ior_id) == iors.end()) {
+      iors.push_back(ior_id);
+    }
+  });
   return iors;
 }
 
@@ -226,33 +222,35 @@ absl::InlinedVector<NodeId, 4> CollectBaseTransIors(const Program& prog,
 // when empty) with `kScatterPairedRefl` so paired branches stay one-sided
 // without mutating shared unpaired uses.
 NodeId EmitPairedTop(IrBuilder& b, NodeId id,
-                     absl::Span<const NodeId> match_iors,
-                     absl::flat_hash_map<NodeId, NodeId>& memo) {
-  if (auto it = memo.find(id); it != memo.end()) return it->second;
-  Node n = b.GetNode(id);
-  absl::InlinedVector<NodeId, 12> a(b.Args(id).begin(), b.Args(id).end());
-  NodeId res = id;
-  if (IsCombinatorClosure(n.op)) {
-    NodeId c0 = EmitPairedTop(b, a[CombArg::kFirst], match_iors, memo);
-    NodeId c1 = n.op == Op::ClosureMultiply
-                    ? a[CombArg::kSecond]
-                    : EmitPairedTop(b, a[CombArg::kSecond], match_iors, memo);
-    if (c0 != a[CombArg::kFirst] ||
-        (n.op != Op::ClosureMultiply && c1 != a[CombArg::kSecond])) {
-      a[CombArg::kFirst] = c0;
-      if (n.op != Op::ClosureMultiply) a[CombArg::kSecond] = c1;
-      res = b.Emit(n.op, a, n.imm);
+                     absl::Span<const NodeId> match_iors) {
+  absl::flat_hash_map<NodeId, NodeId> memo;
+  auto visit = [&](auto& self, NodeId cur) -> NodeId {
+    if (auto it = memo.find(cur); it != memo.end()) return it->second;
+    Node n = b.GetNode(cur);
+    absl::InlinedVector<NodeId, 12> a(b.Args(cur).begin(), b.Args(cur).end());
+    NodeId res = cur;
+    if (IsCombinatorClosure(n.op)) {
+      NodeId c0 = self(self, a[CombArg::kFirst]);
+      NodeId c1 = n.op == Op::ClosureMultiply ? a[CombArg::kSecond]
+                                              : self(self, a[CombArg::kSecond]);
+      if (c0 != a[CombArg::kFirst] ||
+          (n.op != Op::ClosureMultiply && c1 != a[CombArg::kSecond])) {
+        a[CombArg::kFirst] = c0;
+        if (n.op != Op::ClosureMultiply) a[CombArg::kSecond] = c1;
+        res = b.Emit(n.op, a, n.imm);
+      }
+    } else if (n.op == Op::ClosureDielectric &&
+               (n.imm & kScatterModeMask) == kScatterR &&
+               (n.imm & kScatterPairedRefl) == 0 &&
+               (match_iors.empty() ||
+                std::find(match_iors.begin(), match_iors.end(),
+                          a[DielectricArg::kIor]) != match_iors.end())) {
+      res = b.Emit(n.op, a, static_cast<uint16_t>(n.imm | kScatterPairedRefl));
     }
-  } else if (n.op == Op::ClosureDielectric &&
-             (n.imm & kScatterModeMask) == kScatterR &&
-             (n.imm & kScatterPairedRefl) == 0 &&
-             (match_iors.empty() ||
-              std::find(match_iors.begin(), match_iors.end(),
-                        a[DielectricArg::kIor]) != match_iors.end())) {
-    res = b.Emit(n.op, a, static_cast<uint16_t>(n.imm | kScatterPairedRefl));
-  }
-  memo[id] = res;
-  return res;
+    memo[cur] = res;
+    return res;
+  };
+  return visit(visit, id);
 }
 
 void SimplifyClosures(Program& prog) {
@@ -277,10 +275,7 @@ void SimplifyClosures(Program& prog) {
   auto emit_unmerged_layer = [&](NodeId top, NodeId base) {
     if (!prog.thin_walled) {
       auto iors = CollectBaseTransIors(prog, base);
-      if (!iors.empty()) {
-        absl::flat_hash_map<NodeId, NodeId> memo;
-        top = EmitPairedTop(b, top, iors, memo);
-      }
+      if (!iors.empty()) top = EmitPairedTop(b, top, iors);
     }
     return b.ClosureLayer(top, base);
   };
@@ -344,11 +339,7 @@ void SimplifyClosures(Program& prog) {
         NodeId fg = ma[CombArg::kFirst], bg = ma[CombArg::kSecond],
                mw = ma[CombArg::kWeight];
         auto layer_other = [&](NodeId other) {
-          NodeId ptop = c0;
-          if (!prog.thin_walled) {
-            absl::flat_hash_map<NodeId, NodeId> memo;
-            ptop = EmitPairedTop(b, c0, {}, memo);
-          }
+          NodeId ptop = prog.thin_walled ? c0 : EmitPairedTop(b, c0, {});
           return (b.GetNode(other).op == Op::ClosureNull ||
                   (!info.needs_tp[i] && !ClosureHasScattering(prog, other)))
                      ? ptop
@@ -414,12 +405,12 @@ void SimplifyClosures(Program& prog) {
 
 NodeId BuildSafeDielectricIor(IrBuilder& b, NodeId ior_raw, bool solid_trans) {
   constexpr double kIorEps = 1e-4;
-  NodeId ior = b.Emit(Op::Max, {ior_raw, b.Const(kIorEps)});
+  NodeId ior = b.Max(ior_raw, b.Const(kIorEps));
   if (!solid_trans) return ior;
-  NodeId near_one = b.Emit(
-      Op::Lt, {b.Emit(Op::Abs, {b.Sub(ior, b.One())}), b.Const(kIorEps)});
-  NodeId nudged = b.Select(b.Emit(Op::Lt, {ior, b.One()}),
-                           b.Const(1.0 - kIorEps), b.Const(1.0 + kIorEps));
+  NodeId near_one =
+      b.Lt(b.Emit(Op::Abs, {b.Sub(ior, b.One())}), b.Const(kIorEps));
+  NodeId nudged = b.Select(b.Lt(ior, b.One()), b.Const(1.0 - kIorEps),
+                           b.Const(1.0 + kIorEps));
   return b.Select(near_one, nudged, ior);
 }
 
@@ -427,19 +418,16 @@ NodeId BuildF0ToIor(IrBuilder& b, NodeId color0) {
   NodeId f0 = b.IsScalar(color0)
                   ? color0
                   : b.Emit(Op::Dot, {b.Clip01(color0), b.Const(1.0 / 3.0)}, 3);
-  NodeId s =
-      b.Emit(Op::Sqrt, {b.Emit(Op::Clip, {f0, b.Const(0.01), b.Const(0.99)})});
+  NodeId s = b.Sqrt(b.Clip(f0, b.Const(0.01), b.Const(0.99)));
   return b.Div(b.Add(b.One(), s), b.Sub(b.One(), s));
 }
 
 void ExpandClosureParams(Program& prog, bool spectral_result) {
-  if ((!spectral_result || prog.result_root == kInvalidNode) &&
-      !prog.HasBsdf()) {
-    return;
-  }
+  bool expand_result = spectral_result && prog.result_root != kInvalidNode;
+  if (!expand_result && !prog.HasBsdf()) return;
   IrBuilder b(prog);
 
-  if (spectral_result && prog.result_root != kInvalidNode) {
+  if (expand_result) {
     prog.result_root = b.ToSpectrum(prog.result_root, /*unbounded=*/true);
   }
   if (!prog.HasBsdf()) return;
@@ -456,11 +444,9 @@ void ExpandClosureParams(Program& prog, bool spectral_result) {
     absl::InlinedVector<NodeId, 12> a(prog.Args(n).begin(), prog.Args(n).end());
 
     if (IsMicrofacetClosure(n.op)) {
-      a[MicrofacetArg::kWeight] =
-          b.Emit(Op::Max, {a[MicrofacetArg::kWeight], b.Zero()});
-      a[MicrofacetArg::kRoughness] = b.Emit(
-          Op::Clip,
-          {a[MicrofacetArg::kRoughness], b.Const(kMinRoughness), b.One()});
+      a[MicrofacetArg::kWeight] = b.Max(a[MicrofacetArg::kWeight], b.Zero());
+      a[MicrofacetArg::kRoughness] =
+          b.Clip(a[MicrofacetArg::kRoughness], b.Const(kMinRoughness), b.One());
     } else if (IsCombinatorClosure(n.op)) {
       a[CombArg::kFirst] = remap[a[CombArg::kFirst]];
       if (n.op != Op::ClosureMultiply) {
@@ -473,8 +459,7 @@ void ExpandClosureParams(Program& prog, bool spectral_result) {
       case Op::ClosureBurley:
       case Op::ClosureSheen:
       case Op::ClosureTranslucent:
-        a[DiffuseArg::kWeight] =
-            b.Emit(Op::Max, {a[DiffuseArg::kWeight], b.Zero()});
+        a[DiffuseArg::kWeight] = b.Max(a[DiffuseArg::kWeight], b.Zero());
         a[DiffuseArg::kColor] = b.ToSpectrum(a[DiffuseArg::kColor]);
         if (n.op == Op::ClosureDiffuse || n.op == Op::ClosureBurley) {
           a[DiffuseArg::kRoughness] = b.Clip01(a[DiffuseArg::kRoughness]);
@@ -491,12 +476,10 @@ void ExpandClosureParams(Program& prog, bool spectral_result) {
         break;
       }
       case Op::ClosureConductor:
-        a[ConductorArg::kIor] =
-            b.ToSpectrum(b.Emit(Op::Max, {a[ConductorArg::kIor], b.Zero()}),
-                         /*unbounded=*/true);
-        a[ConductorArg::kExt] =
-            b.ToSpectrum(b.Emit(Op::Max, {a[ConductorArg::kExt], b.Zero()}),
-                         /*unbounded=*/true);
+        a[ConductorArg::kIor] = b.ToSpectrum(
+            b.Max(a[ConductorArg::kIor], b.Zero()), /*unbounded=*/true);
+        a[ConductorArg::kExt] = b.ToSpectrum(
+            b.Max(a[ConductorArg::kExt], b.Zero()), /*unbounded=*/true);
         break;
       case Op::ClosureGenSchlick:
         a[GenSchlickArg::kIor] =
@@ -511,15 +494,14 @@ void ExpandClosureParams(Program& prog, bool spectral_result) {
         a[HairArg::kTintR] = b.ToSpectrum(a[HairArg::kTintR]);
         a[HairArg::kTintTt] = b.ToSpectrum(a[HairArg::kTintTt]);
         a[HairArg::kTintTrt] = b.ToSpectrum(a[HairArg::kTintTrt]);
-        a[HairArg::kAbsorption] =
-            b.ToSpectrum(b.Emit(Op::Max, {a[HairArg::kAbsorption], b.Zero()}),
-                         /*unbounded=*/true);
+        a[HairArg::kAbsorption] = b.ToSpectrum(
+            b.Max(a[HairArg::kAbsorption], b.Zero()), /*unbounded=*/true);
         a[HairArg::kRoughR] =
-            b.Emit(Op::Max, {a[HairArg::kRoughR], b.Const(kMinRoughness)});
+            b.Max(a[HairArg::kRoughR], b.Const(kMinRoughness));
         a[HairArg::kRoughTt] =
-            b.Emit(Op::Max, {a[HairArg::kRoughTt], b.Const(kMinRoughness)});
+            b.Max(a[HairArg::kRoughTt], b.Const(kMinRoughness));
         a[HairArg::kRoughTrt] =
-            b.Emit(Op::Max, {a[HairArg::kRoughTrt], b.Const(kMinRoughness)});
+            b.Max(a[HairArg::kRoughTrt], b.Const(kMinRoughness));
         break;
       case Op::ClosureMix:
         a[CombArg::kWeight] = b.ToSpectrum(a[CombArg::kWeight]);
@@ -566,14 +548,6 @@ std::vector<uint16_t> BuildCompaction(std::vector<uint16_t>& map) {
     map[i] = next++;
   }
   return live;
-}
-
-template <typename Vec>
-void CompactVec(Vec& vec, absl::Span<const uint16_t> live) {
-  for (size_t i = 0; i < live.size(); ++i) {
-    if (i != live[i]) vec[i] = std::move(vec[live[i]]);
-  }
-  vec.resize(live.size());
 }
 
 // Monotonically compacts `params`, `attr_names`, and texture `inputs`,
@@ -704,7 +678,6 @@ OptimizeResult PruneAndSchedule(Program prog) {
     }
   }
 
-  NodeId hoisted_zero = kInvalidNode;
   NodeId hoisted_one = kInvalidNode;
   auto remap_args = [&](const Node& n, absl::Span<const NodeId> extra_args,
                         absl::Span<const NodeId> id_remap) {
@@ -714,12 +687,9 @@ OptimizeResult PruneAndSchedule(Program prog) {
     for (size_t j = 0; j < orig_args.size(); ++j) {
       NodeId a =
           orig_args[j] == kInvalidNode ? kInvalidNode : id_remap[orig_args[j]];
-      if (static_cast<int>(j) == hoist_j && a != kInvalidNode) {
-        if (hoisted_zero != kInvalidNode && out.IsZero(a)) {
-          a = hoisted_zero;
-        } else if (hoisted_one != kInvalidNode && out.IsOne(a)) {
-          a = hoisted_one;
-        }
+      if (static_cast<int>(j) == hoist_j && hoisted_one != kInvalidNode &&
+          a < out.uniform_end && out.IsOne(a)) {
+        a = hoisted_one;
       }
       args.push_back(a);
     }
@@ -751,26 +721,24 @@ OptimizeResult PruneAndSchedule(Program prog) {
       }
     }
   }
-  // Clone literal 0.0/1.0 `Op::Const` operands used in parameter slots where
-  // boundary values should deduplicate with interior values (`NormalMap` /
-  // `HeightToNormal` scale, microfacet roughness) into dedicated uniform nodes
-  // so shared literal 0.0/1.0 elsewhere (e.g. Lambertian `ClosureDiffuse`
-  // roughness, unit weights) keep folding algebraically.
+  // Clone literal 1.0 `Op::Const` operands used in parameter slots where the
+  // boundary value should deduplicate with interior values (`NormalMap` /
+  // `HeightToNormal` scale, microfacet roughness) into a dedicated uniform node
+  // so shared literal 1.0 elsewhere (e.g. unit weights) keeps folding
+  // algebraically.
   uint32_t hoisted_const_begin = static_cast<uint32_t>(out.nodes.size());
   auto hoist_for_nodes = [&](absl::Span<const Node> nodes,
                              absl::Span<const NodeId> extra_args,
                              absl::Span<const uint8_t> node_live,
                              absl::Span<const NodeId> id_remap) {
     for (size_t i = 0; i < nodes.size(); ++i) {
-      if (!node_live[i]) continue;
+      if (!node_live[i] || hoisted_one != kInvalidNode) continue;
       int j = HoistedParamArg(nodes[i]);
       if (j < 0) continue;
       NodeId id = id_remap[NodeArgs(nodes[i], extra_args)[j]];
-      if (id == kInvalidNode) continue;
-      if (out.IsZero(id) && hoisted_zero == kInvalidNode) {
-        hoisted_zero = b.CloneConst(0);
-      } else if (out.IsOne(id) && hoisted_one == kInvalidNode) {
+      if (id != kInvalidNode && out.IsOne(id)) {
         hoisted_one = b.CloneConst(1);
+        return;
       }
     }
   };
@@ -936,23 +904,15 @@ void VerifyNodeScope(const Program& prog, ProgramStage stage,
       case Op::Image:
         Check(n.arity == 1 || n.arity == 3, "invalid Image arity");
         break;
-      case Op::SampleInput: {
-        uint8_t read_ch = n.flags & kNodeReadChannelsMask;
-        Check(n.arity == 0 && (read_ch == 1 || read_ch == 3),
-              "invalid SampleInput");
-        break;
-      }
-      case Op::SampleInputUV: {
-        uint8_t read_ch = n.flags & kNodeReadChannelsMask;
-        Check(n.arity == 2 && (read_ch == 1 || read_ch == 3),
-              "invalid SampleInputUV");
-        break;
-      }
+      case Op::SampleInput:
+      case Op::SampleInputUV:
       case Op::Attr: {
         uint8_t read_ch = n.flags & kNodeReadChannelsMask;
-        Check(n.arity == 1 && n.imm < prog.attr_names.size() &&
-                  (read_ch == 1 || read_ch == 3),
-              "invalid Attr");
+        uint8_t want_arity =
+            n.op == Op::SampleInput ? 0 : (n.op == Op::Attr ? 1 : 2);
+        Check(n.arity == want_arity && (read_ch == 1 || read_ch == 3) &&
+                  (n.op != Op::Attr || n.imm < prog.attr_names.size()),
+              "invalid SampleInput/Attr");
         break;
       }
       case Op::MakeVec:

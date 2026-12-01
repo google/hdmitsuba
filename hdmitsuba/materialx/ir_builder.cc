@@ -74,10 +74,6 @@ NodeId IrBuilder::Const(double value) {
   return EmitRaw(Op::Const, {}, it->second, 1, 0);
 }
 
-NodeId IrBuilder::ConstRgb(double r, double g, double b) {
-  return (r == g && g == b) ? Const(r) : Rgb(Const(r), Const(g), Const(b));
-}
-
 uint16_t IrBuilder::AddParam(double value) {
   if (params_.size() >= kMaxImm) {
     throw std::runtime_error("materialx: too many parameters");
@@ -224,7 +220,7 @@ NodeId IrBuilder::Emit(Op op, absl::Span<const NodeId> args, uint16_t imm,
       if (auto ev = ConstScalar(args[1])) {
         if (*ev == 0.0) return One();
         if (*ev == 1.0) return args[0];
-        if (*ev == 0.5) return Emit(Op::Sqrt, {args[0]});
+        if (*ev == 0.5) return Sqrt(args[0]);
         if (*ev == 2.0) return Mul(args[0], args[0]);
         if (*ev == 3.0) return Mul(Mul(args[0], args[0]), args[0]);
       }
@@ -255,8 +251,8 @@ NodeId IrBuilder::Emit(Op op, absl::Span<const NodeId> args, uint16_t imm,
         return args[0];
       }
       if (IsZero(args[1]) && IsOne(args[2])) {
-        if (cn.op == Op::Lt) return Emit(Op::Le, {cn.args[1], cn.args[0]});
-        if (cn.op == Op::Le) return Emit(Op::Lt, {cn.args[1], cn.args[0]});
+        if (cn.op == Op::Lt) return Le(cn.args[1], cn.args[0]);
+        if (cn.op == Op::Le) return Lt(cn.args[1], cn.args[0]);
       }
       break;
     }
@@ -349,72 +345,6 @@ NodeId IrBuilder::Emit(Op op, absl::Span<const NodeId> args, uint16_t imm,
   }
 
   return EmitRaw(op, args, imm, ch, flags);
-}
-
-NodeId IrBuilder::ClosureDiffuse(NodeId weight, NodeId color, NodeId roughness,
-                                 uint16_t energy_comp, NodeId normal) {
-  return Emit(Op::ClosureDiffuse, {weight, color, roughness, normal},
-              energy_comp);
-}
-
-NodeId IrBuilder::ClosureBurley(NodeId weight, NodeId color, NodeId roughness,
-                                NodeId normal) {
-  return Emit(Op::ClosureBurley, {weight, color, roughness, normal});
-}
-
-NodeId IrBuilder::ClosureSheen(NodeId weight, NodeId color, NodeId roughness,
-                               uint16_t mode, NodeId normal) {
-  return Emit(Op::ClosureSheen, {weight, color, roughness, normal}, mode);
-}
-
-NodeId IrBuilder::ClosureTranslucent(NodeId weight, NodeId color,
-                                     NodeId normal) {
-  return Emit(Op::ClosureTranslucent, {weight, color, kInvalidNode, normal});
-}
-
-NodeId IrBuilder::ClosureDielectric(NodeId weight, NodeId roughness,
-                                    uint16_t mode, NodeId normal,
-                                    NodeId tangent, NodeId tf_thickness,
-                                    NodeId tf_ior, NodeId refl_tint, NodeId ior,
-                                    NodeId trans_tint) {
-  return Emit(
-      Op::ClosureDielectric,
-      {weight, roughness, normal, tangent, tf_thickness, tf_ior, refl_tint, ior,
-       trans_tint == kInvalidNode ? refl_tint : trans_tint},
-      mode);
-}
-
-NodeId IrBuilder::ClosureConductor(NodeId weight, NodeId roughness,
-                                   uint16_t mode, NodeId normal, NodeId tangent,
-                                   NodeId tf_thickness, NodeId tf_ior,
-                                   NodeId ior, NodeId ext) {
-  return Emit(
-      Op::ClosureConductor,
-      {weight, roughness, normal, tangent, tf_thickness, tf_ior, ior, ext},
-      mode);
-}
-
-NodeId IrBuilder::ClosureGenSchlick(NodeId weight, NodeId roughness,
-                                    uint16_t mode, NodeId normal,
-                                    NodeId tangent, NodeId tf_thickness,
-                                    NodeId tf_ior, NodeId color0,
-                                    NodeId color82, NodeId color90,
-                                    NodeId exponent) {
-  return Emit(Op::ClosureGenSchlick,
-              {weight, roughness, normal, tangent, tf_thickness, tf_ior, color0,
-               color82, color90, exponent, kInvalidNode},
-              mode);
-}
-
-NodeId IrBuilder::ClosureChiangHair(NodeId tint_r, NodeId tint_tt,
-                                    NodeId tint_trt, NodeId rough_r,
-                                    NodeId rough_tt, NodeId rough_trt,
-                                    NodeId ior, NodeId absorption,
-                                    NodeId cuticle_angle, NodeId normal,
-                                    NodeId curve_dir) {
-  return Emit(Op::ClosureChiangHair,
-              {tint_r, tint_tt, tint_trt, rough_r, rough_tt, rough_trt, ior,
-               absorption, cuticle_angle, normal, curve_dir});
 }
 
 NodeId IrBuilder::EmitClosure(Op op, absl::Span<const NodeId> in_args,

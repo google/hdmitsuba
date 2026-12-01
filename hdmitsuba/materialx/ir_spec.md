@@ -195,7 +195,7 @@ struct definitions.
   when `spectral_result` is true for EDF programs) in `Op::ToSpectrum`.
 - **Pass 4 (`PruneAndSchedule`, in `optimizer.cc`):** Backward DCE via
   `ComputeLiveMask`, 4-band scheduling (+ varying region slices), selective
-  hoisting of escaped uniform values and boundary `0.0`/`1.0` clones for
+  hoisting of escaped uniform values and boundary `1.0` clones for
   `NormalMap` / `HeightToNormal` scale and microfacet roughness, and monotonic
   table compaction (`params`, `attr_names`, `inputs`).
 

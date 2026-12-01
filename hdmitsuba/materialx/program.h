@@ -29,7 +29,7 @@ namespace mitsuba::mtlx {
 
 using NodeId = uint16_t;
 inline constexpr NodeId kInvalidNode = std::numeric_limits<NodeId>::max();
-inline constexpr size_t kMaxImm = std::numeric_limits<uint16_t>::max();
+inline constexpr uint16_t kMaxImm = std::numeric_limits<uint16_t>::max();
 inline constexpr uint32_t kNoUniformScalar =
     std::numeric_limits<uint32_t>::max();
 

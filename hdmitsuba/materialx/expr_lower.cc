@@ -119,6 +119,13 @@ NodeId PackTuple(mtlx::IrBuilder& b, const NodeId* e, int n) {
   return n == 1 ? e[0] : b.MakeVec(absl::MakeConstSpan(e, n));
 }
 
+NodeId NarrowChannels(mtlx::IrBuilder& b, NodeId v, uint8_t ch) {
+  if (b.Channels(v) <= ch) return v;
+  if (ch == 1) return b.Chan(v, 0);
+  if (ch == 2) return b.Vec2(b.Chan(v, 0), b.Chan(v, 1));
+  return b.Rgb(b.Chan(v, 0), b.Chan(v, 1), b.Chan(v, 2));
+}
+
 AuthoredParam RecordAuthoredTuple(mtlx::IrBuilder& b,
                                   std::initializer_list<float> vals) {
   AuthoredParam a;
@@ -218,21 +225,15 @@ GfVec3f ToLinearRec709(ProgramLowerState& ps, GfVec3f rgb_val,
 NodeId MeshAttr(ScopeLowerState& scope, std::string_view name, int dim,
                 NodeId def, uint8_t out_ch = 0) {
   ProgramLowerState& ps = scope.prog_state;
-  std::pair<std::string, int> req{std::string(name), dim};
-  auto it = std::find(ps.attr_requests.begin(), ps.attr_requests.end(), req);
-  if (it == ps.attr_requests.end()) {
-    if (ps.attr_requests.size() >= mtlx::kMaxImm) {
-      throw std::runtime_error("materialx: too many attributes");
-    }
+  uint16_t idx = InternIndex(
+      ps.attr_requests, std::pair<std::string, int>(name, dim), "attributes");
+  if (idx == ps.prog.attr_names.size()) {
     ps.prog.attr_names.push_back(MeshAttributeName(name, dim));
-    it = ps.attr_requests.insert(ps.attr_requests.end(), std::move(req));
   }
   uint8_t read_ch = static_cast<uint8_t>(dim);
   uint8_t ch =
       out_ch ? out_ch : std::max<uint8_t>(scope.b.Channels(def), read_ch);
-  return scope.b.Emit(mtlx::Op::Attr, {def},
-                      static_cast<uint16_t>(it - ps.attr_requests.begin()), ch,
-                      read_ch);
+  return scope.b.Emit(mtlx::Op::Attr, {def}, idx, ch, read_ch);
 }
 
 NodeId LowerNodeOutputExpr(ScopeLowerState& scope, const ScopedNode& node,
@@ -310,11 +311,7 @@ NodeId LowerGeomProp(ScopeLowerState& scope, const std::string& prop_name,
       std::string_view idx = gpd->getIndex();
       NodeId e = LowerGeomIntrinsic(scope, gp, gpd->getSpace(), type,
                                     !idx.empty() && idx != "0");
-      if (ch == 1) return scope.b.Chan(e, 0);
-      if (ch == 2 && scope.b.Channels(e) > 2) {
-        return scope.b.Vec2(scope.b.Chan(e, 0), scope.b.Chan(e, 1));
-      }
-      return e;
+      return NarrowChannels(scope.b, e, ch);
     }
   }
   return MeshAttr(scope, prop_name, ch == 1 ? 1 : 3, default_fn(), ch);
@@ -425,8 +422,8 @@ NodeId LowerIfCondition(ScopeLowerState& scope, const ScopedNode& node,
                                     : *d1 == *d2;
     return c ? scope.b.One() : scope.b.Zero();
   }
-  if (cat == "ifgreater") return scope.b.Emit(mtlx::Op::Lt, {v2, v1});
-  if (cat == "ifgreatereq") return scope.b.Emit(mtlx::Op::Le, {v2, v1});
+  if (cat == "ifgreater") return scope.b.Lt(v2, v1);
+  if (cat == "ifgreatereq") return scope.b.Le(v2, v1);
   return scope.b.Emit(mtlx::Op::Eq, {v1, v2});
 }
 
@@ -745,14 +742,7 @@ NodeId LowerImage(ScopeLowerState& scope, const ScopedNode& node) {
 
   SymbolicImage img{std::move(key), IsFourChannelType(type), type == "vector2",
                     u_oob, v_oob};
-  auto it = std::find(ps.images.begin(), ps.images.end(), img);
-  if (it == ps.images.end()) {
-    if (ps.images.size() >= mtlx::kMaxImm) {
-      throw std::runtime_error("materialx: too many texture inputs");
-    }
-    it = ps.images.insert(ps.images.end(), std::move(img));
-  }
-  uint16_t idx = static_cast<uint16_t>(it - ps.images.begin());
+  uint16_t idx = InternIndex(ps.images, std::move(img), "texture inputs");
   uint8_t ch = TypeChannels(type);
   mtlx::IrBuilder& b = scope.b;
   if (default_uv) {
@@ -863,7 +853,7 @@ std::optional<NodeId> LowerMathNode(ScopeLowerState& scope,
         b, in("mix"), [&] { return in("fg"); }, [&] { return in("bg"); });
   }
   if (cat == "clamp") {
-    return b.Emit(mtlx::Op::Clip, {in("in"), in("low"), in("high", b.One())});
+    return b.Clip(in("in"), in("low"), in("high", b.One()));
   }
   if (cat == "invert") {
     NodeId amt = in("amount", b.One()), x = in("in");
@@ -871,8 +861,7 @@ std::optional<NodeId> LowerMathNode(ScopeLowerState& scope,
   }
   if (cat == "sign") {
     NodeId x = in("in");
-    return b.Sub(b.Emit(mtlx::Op::Lt, {b.Zero(), x}),
-                 b.Emit(mtlx::Op::Lt, {x, b.Zero()}));
+    return b.Sub(b.Lt(b.Zero(), x), b.Lt(x, b.Zero()));
   }
   if (cat == "modulo") {
     NodeId x = in("in1"), y = in("in2", b.One());
@@ -925,7 +914,7 @@ std::optional<NodeId> LowerVectorNode(ScopeLowerState& scope,
     }
     if (cat == "magnitude") {
       NodeId v = in("in");
-      return b.Emit(mtlx::Op::Sqrt, {b.Emit(mtlx::Op::Dot, {v, v}, vec_imm)});
+      return b.Sqrt(b.Emit(mtlx::Op::Dot, {v, v}, vec_imm));
     }
     return b.Emit(mtlx::Op::Dot, {in("in1"), in("in2")}, vec_imm);
   }
@@ -1008,11 +997,7 @@ std::optional<NodeId> LowerMatrixValueNode(ScopeLowerState& scope,
                   k == mat.n - 1 ? last : b.Chan(v, static_cast<uint16_t>(k)),
                   res);
     }
-    if (type == "vector2") return b.Vec2(b.Chan(res, 0), b.Chan(res, 1));
-    if (type == "vector3" && b.Channels(res) == 4) {
-      return b.Rgb(b.Chan(res, 0), b.Chan(res, 1), b.Chan(res, 2));
-    }
-    return res;
+    return NarrowChannels(b, res, TypeChannels(type));
   }
   if (cat == "determinant") {
     return LowerMatrixDet(b, LowerMatrixInput(scope, node, "in"));
@@ -1034,9 +1019,9 @@ std::optional<NodeId> LowerCompositingNode(ScopeLowerState& scope,
       NodeId blend = cat == "burn"
                          ? b.Sub(b.One(), b.Div(b.Sub(b.One(), bg), denom))
                          : b.Div(bg, denom);
-      return b.Select(b.Emit(mtlx::Op::Lt, {b.Emit(mtlx::Op::Abs, {denom}),
-                                            b.Const(mtlx::kFloatEps)}),
-                      b.Zero(), b.Mix(blend, bg, m));
+      return b.Select(
+          b.Lt(b.Emit(mtlx::Op::Abs, {denom}), b.Const(mtlx::kFloatEps)),
+          b.Zero(), b.Mix(blend, bg, m));
     }
     NodeId blend = cat == "plus"    ? b.Add(bg, fg)
                    : cat == "minus" ? b.Sub(bg, fg)
@@ -1073,13 +1058,11 @@ std::optional<NodeId> LowerCompositingNode(ScopeLowerState& scope,
       composite = b.Vec4(composite, b.Add(fa, b.Mul(ba, b.Sub(b.One(), fa))));
     } else {
       composite = b.Select(
-          b.Emit(mtlx::Op::Le, {b.Add(fa, ba), b.One()}), b.Add(fg, bg),
-          b.Select(
-              b.Emit(mtlx::Op::Lt,
-                     {b.Emit(mtlx::Op::Abs, {ba}), b.Const(mtlx::kFloatEps)}),
-              b.Zero(), b.Add(fg, b.Mul(bg, b.Div(b.Sub(b.One(), fa), ba)))));
-      composite =
-          b.Vec4(composite, b.Emit(mtlx::Op::Min, {b.Add(fa, ba), b.One()}));
+          b.Le(b.Add(fa, ba), b.One()), b.Add(fg, bg),
+          b.Select(b.Lt(b.Emit(mtlx::Op::Abs, {ba}), b.Const(mtlx::kFloatEps)),
+                   b.Zero(),
+                   b.Add(fg, b.Mul(bg, b.Div(b.Sub(b.One(), fa), ba)))));
+      composite = b.Vec4(composite, b.Min(b.Add(fa, ba), b.One()));
     }
     return b.Mix(composite, bg, in("mix", b.One()));
   }
@@ -1092,8 +1075,7 @@ std::optional<NodeId> LowerCompositingNode(ScopeLowerState& scope,
     if (cat == "ramplr" || cat == "ramptb") {
       return b.Mix(v0, v1, b.Clip01(tc_comp));
     }
-    return b.Select(b.Emit(mtlx::Op::Le, {in("center", b.Const(0.5)), tc_comp}),
-                    v0, v1);
+    return b.Select(b.Le(in("center", b.Const(0.5)), tc_comp), v0, v1);
   }
   return std::nullopt;
 }
@@ -1132,43 +1114,31 @@ std::optional<NodeId> LowerColorPbrNode(ScopeLowerState& scope,
   }
   if (cat == "roughness_anisotropy") {
     NodeId rough = b.Clip01(in("roughness"));
-    NodeId r2 = b.Emit(mtlx::Op::Clip, {b.Mul(rough, rough),
-                                        b.Const(mtlx::kFloatEps), b.One()});
-    NodeId aspect = b.Emit(
-        mtlx::Op::Sqrt,
-        {b.Sub(b.One(), b.Emit(mtlx::Op::Clip,
-                               {in("anisotropy"), b.Zero(), b.Const(0.98)}))});
+    NodeId r2 = b.Clip(b.Mul(rough, rough), b.Const(mtlx::kFloatEps), b.One());
+    NodeId aspect = b.Sqrt(
+        b.Sub(b.One(), b.Clip(in("anisotropy"), b.Zero(), b.Const(0.98))));
     if (b.IsOne(aspect)) return r2;
-    return b.Vec2(b.Emit(mtlx::Op::Min, {b.Div(r2, aspect), b.One()}),
-                  b.Mul(r2, aspect));
+    return b.Vec2(b.Min(b.Div(r2, aspect), b.One()), b.Mul(r2, aspect));
   }
   if (cat == "roughness_dual") {
-    NodeId rough = in("roughness");
-    if (b.IsScalar(rough)) {
-      return b.Emit(mtlx::Op::Clip,
-                    {b.Mul(rough, rough), b.Const(mtlx::kFloatEps), b.One()});
+    NodeId r = in("roughness");
+    if (!b.IsScalar(r)) {
+      NodeId rx = b.Chan(r, 0), ry = b.Chan(r, 1);
+      r = b.Vec2(rx, b.Select(b.Lt(ry, b.Zero()), rx, ry));
     }
-    NodeId rx = b.Chan(rough, 0);
-    NodeId ry = b.Select(b.Emit(mtlx::Op::Lt, {b.Chan(rough, 1), b.Zero()}), rx,
-                         b.Chan(rough, 1));
-    return b.Vec2(b.Emit(mtlx::Op::Clip,
-                         {b.Mul(rx, rx), b.Const(mtlx::kFloatEps), b.One()}),
-                  b.Emit(mtlx::Op::Clip,
-                         {b.Mul(ry, ry), b.Const(mtlx::kFloatEps), b.One()}));
+    return b.Clip(b.Mul(r, r), b.Const(mtlx::kFloatEps), b.One());
   }
   if (cat == "artistic_ior") {
     NodeId g = in("edge_color");
     if (b.IsZero(g) && output_name == "extinction") return b.Zero();
-    NodeId rv =
-        b.Emit(mtlx::Op::Clip, {in("reflectivity"), b.Zero(), b.Const(0.99)});
+    NodeId rv = b.Clip(in("reflectivity"), b.Zero(), b.Const(0.99));
     if (b.IsOne(g)) {
       NodeId inv = b.Div(b.One(), b.Add(b.One(), rv));
       return output_name != "extinction"
                  ? b.Mul(b.Sub(b.One(), rv), inv)
-                 : b.Mul(b.Mul(b.Const(2.0), b.Emit(mtlx::Op::Sqrt, {rv})),
-                         inv);
+                 : b.Mul(b.Mul(b.Const(2.0), b.Sqrt(rv)), inv);
     }
-    NodeId r_sqrt = b.Emit(mtlx::Op::Sqrt, {rv});
+    NodeId r_sqrt = b.Sqrt(rv);
     if (b.IsZero(g)) {
       return b.Div(b.Add(b.One(), r_sqrt), b.Sub(b.One(), r_sqrt));
     }
@@ -1177,14 +1147,12 @@ std::optional<NodeId> LowerColorPbrNode(ScopeLowerState& scope,
               b.Div(b.Add(b.One(), r_sqrt), b.Sub(b.One(), r_sqrt)), g);
     if (output_name != "extinction") return eta;
     NodeId np1 = b.Add(eta, b.One()), nm1 = b.Sub(eta, b.One());
-    return b.Emit(mtlx::Op::Sqrt,
-                  {b.Div(b.Sub(b.Mul(b.Mul(np1, np1), rv), b.Mul(nm1, nm1)),
-                         b.Sub(b.One(), rv))});
+    return b.Sqrt(b.Div(b.Sub(b.Mul(b.Mul(np1, np1), rv), b.Mul(nm1, nm1)),
+                        b.Sub(b.One(), rv)));
   }
   if (cat == "chiang_hair_roughness") {
     auto clip_in = [&](const char* name, double def) {
-      return b.Emit(mtlx::Op::Clip,
-                    {in(name, b.Const(def)), b.Const(1e-3), b.One()});
+      return b.Clip(in(name, b.Const(def)), b.Const(1e-3), b.One());
     };
     NodeId lr = clip_in("longitudinal", 0.1), ar = clip_in("azimuthal", 0.2);
     NodeId v_sqrt = b.Add(
@@ -1201,8 +1169,7 @@ std::optional<NodeId> LowerColorPbrNode(ScopeLowerState& scope,
     return b.Vec2(b.Mul(v_sqrt, v_sqrt), s);
   }
   if (cat == "chiang_hair_absorption_from_color") {
-    NodeId c =
-        b.Emit(mtlx::Op::Clip, {in("color", b.One()), b.Const(1e-3), b.One()});
+    NodeId c = b.Clip(in("color", b.One()), b.Const(1e-3), b.One());
     NodeId bv = in("azimuthal_roughness", b.Const(0.2));
     NodeId b_fac = b.Const(0.245);
     for (double coeff : {5.574, -10.73, 2.532, -0.215, 5.969}) {
@@ -1214,9 +1181,8 @@ std::optional<NodeId> LowerColorPbrNode(ScopeLowerState& scope,
   if (cat == "deon_hair_absorption_from_melanin") {
     NodeId log_conc = b.Emit(
         mtlx::Op::Log,
-        {b.Emit(mtlx::Op::Max,
-                {b.Sub(b.One(), in("melanin_concentration", b.Const(0.25))),
-                 b.Const(1e-4)})});
+        {b.Max(b.Sub(b.One(), in("melanin_concentration", b.Const(0.25))),
+               b.Const(1e-4))});
     NodeId pigment = LowerMixVal(
         b, in("melanin_redness", b.Const(0.5)),
         [&] {
@@ -1229,7 +1195,7 @@ std::optional<NodeId> LowerColorPbrNode(ScopeLowerState& scope,
                         {in("eumelanin_color",
                             b.ConstRgb(0.657704, 0.498077, 0.254107))});
         });
-    return b.Emit(mtlx::Op::Max, {b.Mul(log_conc, pigment), b.Zero()});
+    return b.Max(b.Mul(log_conc, pigment), b.Zero());
   }
   return std::nullopt;
 }
@@ -1329,7 +1295,7 @@ std::optional<NodeId> TryLowerBeforeGraphImpl(ScopeLowerState& scope,
     NodeId res = LowerLinearRemap(b, in("in"), ilo, ihi, olo, ohi);
     NodeId doclamp = in("doclamp");
     if (b.IsZero(doclamp)) return res;
-    return b.Select(doclamp, b.Emit(mtlx::Op::Clip, {res, olo, ohi}), res);
+    return b.Select(doclamp, b.Clip(res, olo, ohi), res);
   }
   if (cat == "smoothstep") {
     // Handle before `graph_impl` expansion so multi-channel `NG_smoothstep_*`
@@ -1337,8 +1303,8 @@ std::optional<NodeId> TryLowerBeforeGraphImpl(ScopeLowerState& scope,
     NodeId lo = in("low"), hi = in("high", b.One()), x = in("in");
     NodeId t = b.Div(b.Sub(x, lo), b.Sub(hi, lo));
     return b.Select(
-        b.Emit(mtlx::Op::Lt, {x, lo}), b.Zero(),
-        b.Select(b.Emit(mtlx::Op::Le, {hi, x}), b.One(),
+        b.Lt(x, lo), b.Zero(),
+        b.Select(b.Le(hi, x), b.One(),
                  b.Mul(b.Mul(t, t), b.Fma(b.Const(-2.0), t, b.Const(3.0)))));
   }
   if (cat == "hsvadjust") {
@@ -1360,14 +1326,7 @@ std::optional<NodeId> TryLowerBeforeGraphImpl(ScopeLowerState& scope,
         !(in_type == "integer" && type == "boolean")) {
       uint8_t in_ch = TypeChannels(in_type), out_ch = TypeChannels(type);
       if (in_ch == out_ch || in_ch == 1) return in("in");
-      if (in_ch > out_ch) {
-        NodeId v = in("in");
-        if (b.Channels(v) <= out_ch) return v;
-        if (out_ch == 3) {
-          return b.Rgb(b.Chan(v, 0), b.Chan(v, 1), b.Chan(v, 2));
-        }
-        return b.Vec2(b.Chan(v, 0), b.Chan(v, 1));
-      }
+      if (in_ch > out_ch) return NarrowChannels(b, in("in"), out_ch);
     }
   }
   return LowerNoiseNode(scope, node, cat, type);
