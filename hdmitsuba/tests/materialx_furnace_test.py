@@ -81,23 +81,14 @@ def _assert_weak_furnace(
   sin_arr = np.sqrt(np.maximum(0.0, 1.0 - cos_arr * cos_arr))
   idx = np.arange(n_total, dtype=np.int32)
 
-  si = dr.zeros(mi.SurfaceInteraction3f, n_total)
-  si.n = mi.Normal3f(0.0, 0.0, 1.0)
-  si.sh_frame = mi.Frame3f(
-      mi.Vector3f(1.0, 0.0, 0.0),
-      mi.Vector3f(0.0, 1.0, 0.0),
-      mi.Normal3f(0.0, 0.0, 1.0),
+  si = mtlx.make_test_si(
+      wi=(sin_arr * math.cos(0.37), sin_arr * math.sin(0.37), cos_arr),
+      size=n_total,
+      uv=(
+          ((idx % 4) / 3.0).astype(np.float32),
+          (((idx // 4) % 4) / 3.0).astype(np.float32),
+      ),
   )
-  si.dp_du, si.dp_dv = mi.Vector3f(1.0, 0.0, 0.0), mi.Vector3f(0.0, 1.0, 0.0)
-  si.uv = mi.Point2f(
-      ((idx % 4) / 3.0).astype(np.float32),
-      (((idx // 4) % 4) / 3.0).astype(np.float32),
-  )
-  si.wi = dr.normalize(
-      mi.Vector3f(sin_arr * math.cos(0.37), sin_arr * math.sin(0.37), cos_arr)
-  )
-  if mi.is_spectral:
-    si.wavelengths = mi.Spectrum(450.0, 530.0, 610.0, 680.0)
 
   rng = mi.PCG32(size=n_total, initstate=42)
   local = dr.arange(mi.UInt32, n_total) % n_per
@@ -109,26 +100,7 @@ def _assert_weak_furnace(
   ctx = mi.BSDFContext(
       mi.TransportMode.Importance if importance else mi.TransportMode.Radiance
   )
-  bs, w = bsdf.sample(ctx, si, u1, u2)
-  val, pdf = bsdf.eval_pdf(ctx, si, bs.wo)
-
-  for arr_v in (w, val):
-    assert dr.all(dr.isfinite(arr_v), axis=None)
-    assert dr.all(arr_v >= -1e-6, axis=None)
-  assert dr.all(dr.isfinite(bs.pdf)) and dr.all(dr.isfinite(pdf))
-  valid = (bs.pdf > 1e-5) & ~bs.is_null()
-  assert dr.allclose(
-      dr.select(valid, bs.pdf, 0.0),
-      dr.select(valid, pdf, 0.0),
-      rtol=1e-3,
-      atol=1e-4,
-  )
-  assert dr.allclose(
-      dr.select(valid, w * bs.pdf, 0.0),
-      dr.select(valid, val, 0.0),
-      rtol=1e-3,
-      atol=1e-4,
-  )
+  bs, w, _, _ = mtlx.assert_bsdf_sample_eval_consistent(bsdf, ctx, si, u1, u2)
 
   arr = np.asarray(w if importance else w * dr.square(bs.eta), dtype=np.float64)
   if arr.shape[0] != n_total:

@@ -61,15 +61,18 @@ NodeId Sheen(IrBuilder& b, NodeId col) {
 
 NodeId Dielectric(IrBuilder& b, uint16_t mode, NodeId ior, NodeId rough,
                   NodeId tint = kInvalidNode, NodeId tf_thick = kInvalidNode,
-                  NodeId tf_ior = kInvalidNode) {
-  return b.ClosureDielectric(b.One(), rough, mode, kInvalidNode, kInvalidNode,
-                             tf_thick, tf_ior,
-                             tint == kInvalidNode ? b.One() : tint, ior);
+                  NodeId tf_ior = kInvalidNode,
+                  NodeId trans_tint = kInvalidNode) {
+  return b.ClosureDielectric(
+      b.One(), rough, mode, kInvalidNode, kInvalidNode, tf_thick, tf_ior,
+      tint == kInvalidNode ? b.One() : tint, ior, trans_tint);
 }
 
 uint32_t NumClosures(const Program& p) {
   return static_cast<uint32_t>(p.nodes.size()) - p.surface_end;
 }
+
+Program Optimize(Program&& p) { return OptimizeProgram(std::move(p)).prog; }
 
 TEST(MaterialXOptimizerTest, VerifyProgramCatchesInvariantViolations) {
   auto make_val = [] {
@@ -105,7 +108,7 @@ TEST(MaterialXOptimizerTest, VerifyProgramCatchesInvariantViolations) {
   {
     Program p;
     IrBuilder b(p);
-    p.result_root = b.Emit(Op::GeomUV, {}, 0, 2);
+    p.result_root = b.GeomUV();
     p.uniform_end = p.opacity_end = p.surface_end =
         static_cast<uint32_t>(p.nodes.size());
     p.uniform_offsets.assign(p.uniform_end, kNoUniformScalar);
@@ -114,7 +117,7 @@ TEST(MaterialXOptimizerTest, VerifyProgramCatchesInvariantViolations) {
   {
     Program p;
     IrBuilder b(p);
-    NodeId uv = b.Emit(Op::GeomUV, {}, 0, 2);
+    NodeId uv = b.GeomUV();
     p.result_root = uv;
     Region reg;
     reg.nodes.push_back({Op::Neg, 2, 1, 0, 0, {uv}});
@@ -127,7 +130,7 @@ TEST(MaterialXOptimizerTest, VerifyProgramCatchesInvariantViolations) {
     Program p;
     IrBuilder b(p);
     p.bsdf_root = Diffuse(b, b.One());
-    p = OptimizeProgram(std::move(p)).prog;
+    p = Optimize(std::move(p));
     p.opacity_root = static_cast<NodeId>(p.opacity_end);
     EXPECT_THROW(VerifyProgram(p, ProgramStage::Scheduled), std::logic_error);
   }
@@ -178,7 +181,7 @@ TEST(MaterialXOptimizerTest, VerifyProgramCatchesInvariantViolations) {
     Program p;
     IrBuilder b(p);
     p.bsdf_root = Diffuse(b, b.ConstRgb(0.8, 0.2, 0.1));
-    p = OptimizeProgram(std::move(p)).prog;
+    p = Optimize(std::move(p));
     NodeId spec = p.Args(p.bsdf_root)[DiffuseArg::kColor];
     p.extra_args[p.nodes[p.bsdf_root].args[0] + DiffuseArg::kColor] =
         p.nodes[spec].args[0];
@@ -188,7 +191,7 @@ TEST(MaterialXOptimizerTest, VerifyProgramCatchesInvariantViolations) {
     Program p;
     IrBuilder b(p);
     p.bsdf_root = b.ClosureLayer(Sheen(b, b.One()), Diffuse(b, b.One()));
-    p = OptimizeProgram(std::move(p)).prog;
+    p = Optimize(std::move(p));
     p.nodes[p.Args(p.bsdf_root)[0]].flags &=
         static_cast<uint8_t>(~kNodeClosureNeedsTp);
     EXPECT_THROW(VerifyProgram(p, ProgramStage::Scheduled), std::logic_error);
@@ -197,7 +200,7 @@ TEST(MaterialXOptimizerTest, VerifyProgramCatchesInvariantViolations) {
     Program p;
     IrBuilder b(p);
     p.bsdf_root = Dielectric(b, kScatterR, b.Const(1.5), b.Const(0.2));
-    p = OptimizeProgram(std::move(p)).prog;
+    p = Optimize(std::move(p));
     p.nodes[p.bsdf_root].imm |= kScatterPairedRefl;
     EXPECT_THROW(VerifyProgram(p, ProgramStage::Scheduled), std::logic_error);
   }
@@ -206,7 +209,7 @@ TEST(MaterialXOptimizerTest, VerifyProgramCatchesInvariantViolations) {
     IrBuilder b(p);
     p.opacity_root = b.Param(0.5);
     p.bsdf_root = Diffuse(b, b.One());
-    p = OptimizeProgram(std::move(p)).prog;
+    p = Optimize(std::move(p));
     p.nodes[p.opacity_root].flags &= static_cast<uint8_t>(~kNodeClipped01);
     EXPECT_THROW(VerifyProgram(p, ProgramStage::Scheduled), std::logic_error);
   }
@@ -231,7 +234,7 @@ TEST(MaterialXOptimizerTest, IrBuilderLvnCanonicalizationAndConstFold) {
 
   NodeId tex3 = Tex3(b, 0);
   EXPECT_EQ(b.Rgb(b.Chan(tex3, 0), b.Chan(tex3, 1), b.Chan(tex3, 2)), tex3);
-  NodeId uv = b.Emit(Op::GeomUV, {}, 0, 2);
+  NodeId uv = b.GeomUV();
   EXPECT_EQ(b.Vec2(b.Chan(uv, 0), b.Chan(uv, 1)), uv);
   NodeId v4 = b.Vec4(tex3, p0);
   EXPECT_EQ(b.Chan(v4, 3), p0);
@@ -241,7 +244,7 @@ TEST(MaterialXOptimizerTest, IrBuilderLvnCanonicalizationAndConstFold) {
 
   // Constant flat normal maps fold to the normalized base normal; inverted
   // normals (`z < 0.5`) stay unfolded.
-  NodeId n_w = b.Emit(Op::GeomNormalWorld);
+  NodeId n_w = b.GeomNormal();
   EXPECT_EQ(b.Emit(Op::NormalMap, {b.ConstRgb(0.5, 0.5, 1.0), b.One()},
                    kNormalMapDefaultFrame),
             n_w);
@@ -253,8 +256,7 @@ TEST(MaterialXOptimizerTest, IrBuilderLvnCanonicalizationAndConstFold) {
   NodeId custom_n = b.Emit(Op::Normalize, {tex3}, 3);
   for (NodeId base_n : {custom_n, tex3}) {
     EXPECT_EQ(b.Emit(Op::NormalMap, {b.ConstRgb(0.5, 0.5, 1.0), b.One(), base_n,
-                                     b.Emit(Op::GeomTangentWorld),
-                                     b.Emit(Op::GeomBitangentWorld)}),
+                                     b.GeomTangent(), b.GeomBitangent()}),
               custom_n);
   }
   NodeId luma = b.ConstRgb(0.2722287, 0.6740818, 0.0536895);
@@ -277,22 +279,22 @@ TEST(MaterialXOptimizerTest, IrBuilderLvnCanonicalizationAndConstFold) {
   NodeId nmap =
       b.Emit(Op::NormalMap, {tex3, b.Param(0.5)}, kNormalMapDefaultFrame);
   EXPECT_TRUE(b.IsUnitNormal(nmap));
-  p.result_root = b.Select(clipped_mix, nmap, b.Emit(Op::GeomNormalWorld));
-  p = OptimizeProgram(std::move(p)).prog;
+  p.result_root = b.Select(clipped_mix, nmap, b.GeomNormal());
+  p = Optimize(std::move(p));
   EXPECT_TRUE(p.IsUnitNormal(p.result_root));
 }
 
 TEST(MaterialXOptimizerTest, IrBuilderAffineCollapseDivMixAndUniformHoist) {
   Program p;
   IrBuilder b(p);
-  NodeId u = b.Chan(b.Emit(Op::GeomUV, {}, 0, 2), 0);
+  NodeId u = b.Chan(b.GeomUV(), 0);
   NodeId p0 = b.Param(2.0), p1 = b.Param(3.0), p2 = b.Param(4.0),
          p3 = b.Param(5.0);
   // Chain: `Mix(p3, p2, Div(u * p0 + p1, p2))` collapses to one varying `Fma`.
   NodeId scaled = b.Div(b.Add(b.Mul(u, p0), p1), p2);
   p.result_root = b.Mix(p3, p2, scaled);
 
-  p = OptimizeProgram(std::move(p)).prog;
+  p = Optimize(std::move(p));
   EXPECT_EQ(p.surface_end - p.uniform_end, 3u);
   EXPECT_EQ(p.nodes[p.result_root].op, Op::Fma);
   auto args = p.Args(p.result_root);
@@ -303,17 +305,16 @@ TEST(MaterialXOptimizerTest, IrBuilderAffineCollapseDivMixAndUniformHoist) {
 TEST(MaterialXOptimizerTest, IrBuilderClipPowSelectAndNormalRewrites) {
   Program p;
   IrBuilder b(p);
-  NodeId u = b.Chan(b.Emit(Op::GeomUV, {}, 0, 2), 0);
-  NodeId clipped =
-      b.Emit(Op::Clip, {b.Emit(Op::Fract, {u}), b.Zero(), b.One()});
+  NodeId u = b.Chan(b.GeomUV(), 0);
+  NodeId clipped = b.Clip01(b.Emit(Op::Fract, {u}));
   NodeId p2 =
       b.Emit(Op::Pow, {b.Emit(Op::Pow, {clipped, b.Const(0.5)}), b.Const(2.0)});
   NodeId sel = b.Select(b.Emit(Op::Lt, {u, p2}), b.Zero(), b.One());
-  NodeId n = b.Emit(Op::Normalize, {b.Emit(Op::GeomNormalWorld)}, 3);
+  NodeId n = b.Emit(Op::Normalize, {b.GeomNormal()}, 3);
   NodeId h2n0 = b.Emit(Op::HeightToNormal, {b.Zero()}, 0);
   p.result_root = b.Add(b.Add(n, sel), h2n0);
 
-  p = OptimizeProgram(std::move(p)).prog;
+  p = Optimize(std::move(p));
   for (const Node& node : p.nodes) {
     EXPECT_NE(node.op, Op::Clip);
     EXPECT_NE(node.op, Op::Pow);
@@ -328,7 +329,7 @@ TEST(MaterialXOptimizerTest, UniformOnlyProgramAllocatesZeroVaryingSlots) {
   IrBuilder b(p);
   p.result_root = b.Add(b.Mul(b.Param(0.25), b.Param(0.75)), b.Const(0.5));
 
-  p = OptimizeProgram(std::move(p)).prog;
+  p = Optimize(std::move(p));
   EXPECT_EQ(p.uniform_end, p.surface_end);
   EXPECT_EQ(p.opacity_end, p.surface_end);
   EXPECT_LT(p.result_root, p.uniform_end);
@@ -343,12 +344,12 @@ TEST(MaterialXOptimizerTest, PruneAndScheduleHoistsSharedRegionUniforms) {
 
   Region reg;
   IrBuilder rb(reg, p);
-  reg.height_root = rb.Mul(rb.Chan(rb.Emit(Op::GeomUV, {}, 0, 2), 0),
-                           rb.Add(rb.ParamRef(0), rb.Const(1.0)));
+  reg.height_root =
+      rb.Mul(rb.Chan(rb.GeomUV(), 0), rb.Add(rb.ParamRef(0), rb.Const(1.0)));
   ASSERT_TRUE(rb.IsVarying(reg.height_root));
   p.regions.push_back(std::move(reg));
 
-  p = OptimizeProgram(std::move(p)).prog;
+  p = Optimize(std::move(p));
   ASSERT_EQ(p.regions.size(), 1u);
   for (const Node& rn : p.regions[0].nodes) {
     EXPECT_NE(rn.op, Op::Param);
@@ -368,7 +369,7 @@ TEST(MaterialXOptimizerTest, PruneAndScheduleHoistsSharedRegionUniforms) {
   r2.height_root = rb2.Mul(rb2.Chan(rb2.GeomUV(), 0),
                            rb2.Add(rb2.Param(2.0), rb2.Const(3.0)));
   reg_only.regions.push_back(std::move(r2));
-  reg_only = OptimizeProgram(std::move(reg_only)).prog;
+  reg_only = Optimize(std::move(reg_only));
   auto [live_main, live_regions] = ComputeLiveMask(reg_only);
   for (uint32_t i = 0; i < reg_only.uniform_end; ++i) {
     if (reg_only.nodes[i].op == Op::Param) EXPECT_EQ(live_main[i], 1u);
@@ -511,12 +512,26 @@ TEST(MaterialXOptimizerTest, SimplifyClosuresAddOpaqueBlockerSoundness) {
     NodeId mx = b.ClosureMix(add, sh, b.Param(0.5));
     NodeId d = Diffuse(b, b.One());
     p.bsdf_root = b.ClosureLayer(mx, d);
-    p = OptimizeProgram(std::move(p)).prog;
+    p = Optimize(std::move(p));
     bool has_blocker = false;
     for (uint32_t i = p.surface_end; i < p.nodes.size(); ++i) {
       has_blocker |= (p.nodes[i].op == Op::ClosureOpaqueBlocker);
     }
     EXPECT_TRUE(has_blocker);
+  }
+  // Unfolded raw `Layer(OpaqueBlocker, Diffuse)` / `Mix(Diffuse, Blocker, 0)`
+  // under a transmissive top must not overestimate `has_scat` and violate
+  // `VerifyProgram(Scheduled)`.
+  {
+    Program p;
+    IrBuilder b(p);
+    NodeId raw_layer =
+        b.EmitRaw(Op::ClosureLayer,
+                  {b.ClosureOpaqueBlocker(), Diffuse(b, b.One())}, 0, 0, 0);
+    p.bsdf_root = b.ClosureLayer(Sheen(b, b.One()), raw_layer);
+    p = Optimize(std::move(p));
+    ASSERT_EQ(NumClosures(p), 1u);
+    EXPECT_EQ(p.nodes[p.bsdf_root].op, Op::ClosureSheen);
   }
 }
 
@@ -537,6 +552,26 @@ TEST(MaterialXOptimizerTest, SimplifyClosuresPrunesZeroWeightLeaf) {
   EXPECT_TRUE(p.params.empty());
 }
 
+TEST(MaterialXOptimizerTest, SimplifyClosuresFoldsConstantOpacity) {
+  // Out-of-range constant opacity folds via `Clip01` in `SimplifyClosures`.
+  {
+    Program p;
+    IrBuilder b(p);
+    p.opacity_root = b.Const(1.5);
+    p.bsdf_root = Diffuse(b, b.One());
+    p = Optimize(std::move(p));
+    EXPECT_EQ(p.opacity_root, kInvalidNode);
+  }
+  {
+    Program p;
+    IrBuilder b(p);
+    p.opacity_root = b.Const(-0.2);
+    p.bsdf_root = Diffuse(b, b.One());
+    p = Optimize(std::move(p));
+    EXPECT_EQ(p.nodes[p.bsdf_root].op, Op::ClosureNull);
+  }
+}
+
 TEST(MaterialXOptimizerTest, SimplifyClosuresMergesMatchingDielectricRT) {
   // Matching `Layer(Dielectric(R), Dielectric(T))` merges into `Dielectric(RT)`
   // with `trans_tint == refl_tint` when tints match, or distinct otherwise.
@@ -547,11 +582,10 @@ TEST(MaterialXOptimizerTest, SimplifyClosuresMergesMatchingDielectricRT) {
     NodeId refl_tint = b.ConstRgb(1.0, 0.5, 0.2);
     NodeId trans_tint = distinct_tints ? b.ConstRgb(0.2, 0.8, 1.0) : refl_tint;
     NodeId dr = Dielectric(b, kScatterR, ior, rough, refl_tint);
-    NodeId dt = b.ClosureDielectric(b.One(), rough, kScatterT, kInvalidNode,
-                                    kInvalidNode, kInvalidNode, kInvalidNode,
-                                    refl_tint, ior, trans_tint);
+    NodeId dt = Dielectric(b, kScatterT, ior, rough, refl_tint, kInvalidNode,
+                           kInvalidNode, trans_tint);
     p.bsdf_root = b.ClosureLayer(dr, dt);
-    p = OptimizeProgram(std::move(p)).prog;
+    p = Optimize(std::move(p));
     ASSERT_EQ(NumClosures(p), 1u);
     const Node& rt = p.nodes[p.bsdf_root];
     EXPECT_EQ(rt.op, Op::ClosureDielectric);
@@ -576,7 +610,7 @@ TEST(MaterialXOptimizerTest, SimplifyClosuresMergesMatchingDielectricRT) {
     NodeId dt = Dielectric(b, kScatterT, ior, rough);
     NodeId df = Diffuse(b, b.One());
     p.bsdf_root = b.ClosureLayer(dr, b.ClosureMix(dt, df, mw));
-    p = OptimizeProgram(std::move(p)).prog;
+    p = Optimize(std::move(p));
     ASSERT_EQ(p.nodes[p.bsdf_root].op, Op::ClosureMix);
     auto ma = p.Args(p.bsdf_root);
     const Node& fg = p.nodes[ma[0]];
@@ -602,7 +636,7 @@ TEST(MaterialXOptimizerTest, SimplifyClosuresMergesMatchingDielectricRT) {
     NodeId dt = Dielectric(b, kScatterT, ior, rough);
     NodeId blk = b.ClosureOpaqueBlocker();
     p.bsdf_root = b.ClosureLayer(dr, b.ClosureMix(dt, blk, mw));
-    p = OptimizeProgram(std::move(p)).prog;
+    p = Optimize(std::move(p));
     ASSERT_EQ(NumClosures(p), 3u);
     ASSERT_EQ(p.nodes[p.bsdf_root].op, Op::ClosureMix);
     auto ma = p.Args(p.bsdf_root);
@@ -622,7 +656,7 @@ TEST(MaterialXOptimizerTest, SimplifyClosuresMergesMatchingDielectricRT) {
     NodeId dr = Dielectric(b, kScatterR, ior, rough);
     NodeId dt = Dielectric(b, kScatterT, ior, rough);
     p.bsdf_root = b.ClosureLayer(b.ClosureMix(dr_tf, dr, mw), dt);
-    p = OptimizeProgram(std::move(p)).prog;
+    p = Optimize(std::move(p));
     ASSERT_EQ(NumClosures(p), 3u);
     ASSERT_EQ(p.nodes[p.bsdf_root].op, Op::ClosureMix);
     auto ma = p.Args(p.bsdf_root);
@@ -647,7 +681,7 @@ TEST(MaterialXOptimizerTest, SimplifyClosuresMergesMatchingDielectricRT) {
     NodeId branch_b =
         b.ClosureLayer(dr, b.ClosureMix(dt, shared, b.Param(0.5)));
     p.bsdf_root = b.ClosureAdd(branch_a, branch_b);
-    p = OptimizeProgram(std::move(p)).prog;
+    p = Optimize(std::move(p));
     NodeId b_mix = p.Args(p.bsdf_root)[1];
     ASSERT_EQ(p.nodes[b_mix].op, Op::ClosureMix);
     EXPECT_EQ(p.nodes[p.Args(b_mix)[1]].op, Op::ClosureDielectric);
@@ -665,7 +699,7 @@ TEST(MaterialXOptimizerTest, SimplifyClosuresMergesMatchingDielectricRT) {
     NodeId dt1 =
         Dielectric(b, kScatterT, ior, rough, b.ConstRgb(0.2, 0.2, 1.0));
     p.bsdf_root = b.ClosureLayer(dr, b.ClosureMix(dt0, dt1, mw));
-    p = OptimizeProgram(std::move(p)).prog;
+    p = Optimize(std::move(p));
     ASSERT_EQ(NumClosures(p), 3u);
     ASSERT_EQ(p.nodes[p.bsdf_root].op, Op::ClosureMix);
     auto ma = p.Args(p.bsdf_root);
@@ -673,21 +707,6 @@ TEST(MaterialXOptimizerTest, SimplifyClosuresMergesMatchingDielectricRT) {
     EXPECT_EQ(p.nodes[ma[0]].imm & kScatterModeMask, kScatterRT);
     EXPECT_EQ(p.nodes[ma[1]].op, Op::ClosureDielectric);
     EXPECT_EQ(p.nodes[ma[1]].imm & kScatterModeMask, kScatterRT);
-  }
-
-  // Unfolded raw `Layer(OpaqueBlocker, Diffuse)` / `Mix(Diffuse, Blocker, 0)`
-  // under a transmissive top must not overestimate `has_scat` and violate
-  // `VerifyProgram(Scheduled)`.
-  {
-    Program p;
-    IrBuilder b(p);
-    NodeId raw_layer =
-        b.EmitRaw(Op::ClosureLayer,
-                  {b.ClosureOpaqueBlocker(), Diffuse(b, b.One())}, 0, 0, 0);
-    p.bsdf_root = b.ClosureLayer(Sheen(b, b.One()), raw_layer);
-    p = OptimizeProgram(std::move(p)).prog;
-    ASSERT_EQ(NumClosures(p), 1u);
-    EXPECT_EQ(p.nodes[p.bsdf_root].op, Op::ClosureSheen);
   }
 }
 
@@ -703,7 +722,7 @@ TEST(MaterialXOptimizerTest, SimplifyClosuresTwoSidedDielectricClassification) {
     NodeId spec_r = Dielectric(b, kScatterR, ior_g, b.Const(0.1));
     NodeId trans_t = Dielectric(b, kScatterT, ior_g, b.Const(0.3));
     p.bsdf_root = b.ClosureLayer(coat, b.ClosureLayer(spec_r, trans_t));
-    p = OptimizeProgram(std::move(p)).prog;
+    p = Optimize(std::move(p));
     ASSERT_EQ(NumClosures(p), 5u);
     auto outer = p.Args(p.bsdf_root);
     const Node& coat_n = p.nodes[outer[0]];
@@ -725,30 +744,13 @@ TEST(MaterialXOptimizerTest, SimplifyClosuresTwoSidedDielectricClassification) {
     NodeId glass = b.ClosureLayer(shared_r, trans_t);
     NodeId coated = b.ClosureLayer(shared_r, Diffuse(b, b.One()));
     p.bsdf_root = b.ClosureMix(glass, coated, b.Param(0.5));
-    p = OptimizeProgram(std::move(p)).prog;
+    p = Optimize(std::move(p));
     ASSERT_EQ(p.nodes[p.bsdf_root].op, Op::ClosureMix);
     auto ma = p.Args(p.bsdf_root);
     const Node& glass_top = p.nodes[p.Args(ma[0])[0]];
     const Node& coated_top = p.nodes[p.Args(ma[1])[0]];
     EXPECT_EQ(glass_top.imm & kScatterTwoSided, 0u);
     EXPECT_NE(coated_top.imm & kScatterTwoSided, 0u);
-  }
-  // Out-of-range constant opacity folds via `Clip01` in `SimplifyClosures`.
-  {
-    Program p;
-    IrBuilder b(p);
-    p.opacity_root = b.Const(1.5);
-    p.bsdf_root = Diffuse(b, b.One());
-    p = OptimizeProgram(std::move(p)).prog;
-    EXPECT_EQ(p.opacity_root, kInvalidNode);
-  }
-  {
-    Program p;
-    IrBuilder b(p);
-    p.opacity_root = b.Const(-0.2);
-    p.bsdf_root = Diffuse(b, b.One());
-    p = OptimizeProgram(std::move(p)).prog;
-    EXPECT_EQ(p.nodes[p.bsdf_root].op, Op::ClosureNull);
   }
 }
 
@@ -760,7 +762,7 @@ TEST(MaterialXOptimizerTest, ExpandClosureParamsHoistsToSpectrumAndF0ToIor) {
       b.One(), b.Const(0.2), kScatterRT, kInvalidNode, kInvalidNode,
       kInvalidNode, kInvalidNode, col, b.One(), b.One(), b.Const(5.0));
 
-  p = OptimizeProgram(std::move(p)).prog;
+  p = Optimize(std::move(p));
   auto args = p.Args(p.bsdf_root);
   NodeId spec0 = args[GenSchlickArg::kColor0];
   NodeId ior = args[GenSchlickArg::kIor];
@@ -787,7 +789,7 @@ TEST(MaterialXOptimizerTest, DumpProgramFormatsBandsRegionsAndClosures) {
 
   Region reg;
   IrBuilder rb(reg, p);
-  reg.height_root = rb.Chan(rb.Emit(Op::GeomUV, {}, 0, 2), 0);
+  reg.height_root = rb.Chan(rb.GeomUV(), 0);
   p.regions.push_back(std::move(reg));
 
   // Unscheduled value programs dump under `[nodes]` rather than `[closures]`.
@@ -795,7 +797,7 @@ TEST(MaterialXOptimizerTest, DumpProgramFormatsBandsRegionsAndClosures) {
   EXPECT_THAT(unsched, HasSubstr("[nodes]"));
   EXPECT_THAT(unsched, ::testing::Not(HasSubstr("[closures]")));
 
-  p = OptimizeProgram(std::move(p)).prog;
+  p = Optimize(std::move(p));
   std::string dump = DumpProgram(p);
   EXPECT_THAT(dump, HasSubstr("[uniform]"));
   EXPECT_THAT(dump, HasSubstr("[opacity]"));
@@ -816,7 +818,7 @@ TEST(MaterialXOptimizerTest, SelectiveConstHoistingMatchesBoundaryAndInterior) {
     NodeId d = Diffuse(b, Tex3(b, 0), b.One(), nm);
     NodeId g = Dielectric(b, kScatterR, b.Const(ior), b.Const(rough));
     p.bsdf_root = b.ClosureLayer(g, d);
-    return OptimizeProgram(std::move(p)).prog;
+    return Optimize(std::move(p));
   };
   // All three hoist only `(nm_scale, rough, ior)`, keeping unit weights and
   // Lambertian `ClosureDiffuse` roughness (`0.0`) unhoisted.
@@ -844,7 +846,7 @@ TEST(MaterialXOptimizerTest, SampleInputUvPreservesFootprint) {
 
   Properties props("materialx_expr");
   props.set("in0", ref<Object>(new ProbeTex()));
-  props.set_any("program", OptimizeProgram(std::move(prog)).prog);
+  props.set_any("program", Optimize(std::move(prog)));
   Evaluator<float, Spectrum> eval;
   eval.Init(props);
 

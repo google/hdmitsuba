@@ -81,11 +81,7 @@ def test_dynamic_noise_parameter(
     inputs: Additional constant inputs for `node_id`.
   """
   stage = Usd.Stage.CreateInMemory()
-  si = dr.zeros(mi.SurfaceInteraction3f, 2)
-  si.wi = mi.Vector3f(0.0, 0.0, 1.0)
-  si.p = mi.Point3f([-1.0, 1.0], 0.0, 0.0)
-  pos = mtlx.define_shader(stage, 'Pos', 'ND_position_vector3', space='world')
-  px = mtlx.define_shader(stage, 'Px', 'ND_extract_vector3', in_=pos, index=0)
+  si, px, _, _ = mtlx.make_position_batch(stage, [-1.0, 1.0])
   varying = (
       'ND_ifgreater_integer',
       {'value1': px, 'value2': 0.0, 'in1': values[1], 'in2': values[0]},
@@ -107,25 +103,19 @@ def test_dynamic_noise_parameter(
 
 def test_constant_coord_noise_not_spatially_varying() -> None:
   """Verifies constant-coordinate noise omits `SpatiallyVarying`."""
-  _, em = mtlx.compile_mtlx_material(
-      'ND_surface_unlit',
-      emission_color=('ND_noise3d_color3', {'position': (0.3, 0.7, 0.2)}),
+  em = mtlx.compile_emission(
+      ('ND_noise3d_color3', {'position': (0.3, 0.7, 0.2)})
   )
-  assert em is not None
   assert not (em.flags() & int(mi.EmitterFlags.SpatiallyVarying))
 
 
 def test_dynamic_fractal_ad() -> None:
   """Verifies forward and reverse AD for symbolic `while_loop` fractal noise."""
   stage = Usd.Stage.CreateInMemory()
-  pos = mtlx.define_shader(stage, 'Pos', 'ND_position_vector3', space='world')
-  px = mtlx.define_shader(stage, 'Px', 'ND_extract_vector3', in_=pos, index=0)
   # Lanes with `p.x <= 0` run 2 octaves; lanes with `p.x > 0` run 4 octaves.
   xs = [-0.2, 0.5, -0.8, 1.1]
   hi_mask = np.array(xs) > 0.0
-  si4 = dr.zeros(mi.SurfaceInteraction3f, 4)
-  si4.wi = mi.Vector3f(0.0, 0.0, 1.0)
-  si4.p = mi.Point3f(xs, 0.3, 0.4)
+  si4, px, _, _ = mtlx.make_position_batch(stage, xs, 0.3, 0.4)
 
   dyn_octaves = (
       'ND_ifgreater_integer',
@@ -133,67 +123,48 @@ def test_dynamic_fractal_ad() -> None:
   )
 
   def compile_fractals(**inputs: object) -> list[mi.Emitter]:
-    ems = []
-    for octaves in (dyn_octaves, 2, 4):
-      _, em = mtlx.compile_mtlx_material(
-          'ND_surface_unlit',
-          stage=stage,
-          emission_color=(
-              'ND_fractal3d_color3',
-              {
-                  'octaves': octaves,
-                  'lacunarity': 2.1,
-                  'diminish': 0.5,
-                  **inputs,
-              },
-          ),
-      )
-      assert em is not None
-      ems.append(em)
-    return ems
+    return [
+        mtlx.compile_emission(
+            (
+                'ND_fractal3d_color3',
+                {
+                    'octaves': octaves,
+                    'lacunarity': 2.1,
+                    'diminish': 0.5,
+                    **inputs,
+                },
+            ),
+            stage=stage,
+        )
+        for octaves in (dyn_octaves, 2, 4)
+    ]
 
   # A constant (width 1) position checks that the loop state is widened.
   ems = compile_fractals(position=(0.3, 0.7, 0.2))
   for val in (2.1, 0.5):
     fwd = []
-    for em in ems[1:]:
+    bwd_dyn = None
+    for em in ems:
       p = mi.traverse(em)
-      key = next(
-          k
-          for k in p.keys()
-          if k.startswith('radiance.param') and np.allclose(p[k], val)
-      )
+      key = mtlx.find_param_key(p, val)
       dr.enable_grad(p[key])
       dr.set_grad(p[key], 1.0)
       p.update()
       y = em.eval(si4)
       dr.forward_to(y)
       fwd.append(dr.grad(y)[0])
+      if em is ems[0]:
+        dr.set_grad(p[key], 0.0)
+        dr.backward(dr.sum(dr.full(mi.EmitterPtr, em, 4).eval(si4)[0]))
+        bwd_dyn = dr.grad(p[key])
       dr.disable_grad(p[key])
       p.update()
-    expected_fwd = np.where(hi_mask, fwd[1], fwd[0])
-
-    p = mi.traverse(ems[0])
-    key = next(
-        k
-        for k in p.keys()
-        if k.startswith('radiance.param') and np.allclose(p[k], val)
-    )
-    dr.enable_grad(p[key])
-    dr.set_grad(p[key], 1.0)
-    p.update()
-    y = ems[0].eval(si4)
-    dr.forward_to(y)
+    expected_fwd = np.where(hi_mask, fwd[2], fwd[1])
+    np.testing.assert_allclose(fwd[0], expected_fwd, rtol=1e-5, atol=1e-6)
+    assert bwd_dyn is not None
     np.testing.assert_allclose(
-        dr.grad(y)[0], expected_fwd, rtol=1e-5, atol=1e-6
+        bwd_dyn, np.sum(expected_fwd), rtol=1e-5, atol=1e-6
     )
-    dr.set_grad(p[key], 0.0)
-    dr.backward(dr.sum(dr.full(mi.EmitterPtr, ems[0], 4).eval(si4)[0]))
-    np.testing.assert_allclose(
-        dr.grad(p[key]), np.sum(expected_fwd), rtol=1e-5, atol=1e-6
-    )
-    dr.disable_grad(p[key])
-    p.update()
 
   pos_grads = []
   for em in compile_fractals():
@@ -213,31 +184,29 @@ def test_dynamic_fractal_ad() -> None:
 def test_worley_ad() -> None:
   """Verifies Worley reverse AD for static `style=0` and dynamic `style`."""
   stage = Usd.Stage.CreateInMemory()
-  pos = mtlx.define_shader(stage, 'PosW', 'ND_position_vector3', space='world')
-  px = mtlx.define_shader(stage, 'PxW', 'ND_extract_vector3', in_=pos, index=0)
   xs = [-0.25, 0.35, -0.75, 0.85]
   cell_mask = np.array(xs) > 0.0
+  si, px, _, _ = mtlx.make_position_batch(stage, xs, 0.3, 0.4)
   dyn_style = (
       'ND_ifgreater_integer',
       {'value1': px, 'value2': 0.0, 'in1': 1, 'in2': 0},
   )
-  em_static, em_dyn = (
-      mtlx.compile_mtlx_material(
-          'ND_surface_unlit',
-          stage=stage,
-          emission_color=(
+  ems = tuple(
+      mtlx.compile_emission(
+          (
               'ND_worleynoise3d_float',
-              {'position': pos, 'jitter': 0.8, 'style': style},
+              {
+                  'position': ('ND_position_vector3', {'space': 'world'}),
+                  'jitter': 0.8,
+                  'style': style,
+              },
           ),
-      )[1]
+          stage=stage,
+      )
       for style in (0, dyn_style)
   )
-  assert em_static is not None and em_dyn is not None
-  ems = (em_static, em_dyn)
 
   eps = 1e-4
-  si = dr.zeros(mi.SurfaceInteraction3f, 4)
-  si.wi = mi.Vector3f(0.0, 0.0, 1.0)
   si.p = mi.Point3f([x + eps for x in xs], 0.3, 0.4)
   y_hi = np.array(ems[0].eval(si)[0])
   si.p = mi.Point3f([x - eps for x in xs], 0.3, 0.4)
@@ -258,17 +227,18 @@ def test_worley_ad() -> None:
   # Symbolic vcall reverse AD wrt `jitter`.
   si.p = mi.Point3f(xs, 0.3, 0.4)
   jit_grads = []
+  p_keys = []
   for em in ems:
     p = mi.traverse(em)
-    key = next(k for k in p.keys() if k.startswith('radiance.param'))
+    key = mtlx.find_param_key(p)
+    p_keys.append((p, key))
     dr.enable_grad(p[key])
     p.update()
     dr.backward(dr.sum(dr.full(mi.EmitterPtr, em, 4).eval(si)[0]))
     jit_grads.append(float(dr.grad(p[key])[0]))
     dr.disable_grad(p[key])
     p.update()
-  p = mi.traverse(ems[0])
-  key = next(k for k in p.keys() if k.startswith('radiance.param'))
+  p, key = p_keys[0]
   p[key] = mi.Float(0.8 + eps)
   p.update()
   j_hi = np.array(ems[0].eval(si)[0])

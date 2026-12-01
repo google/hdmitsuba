@@ -215,8 +215,7 @@ def test_source_asset_fileprefix(capfd: pytest.CaptureFixture[str]) -> None:
   custom.CreateInput('override_tex', Sdf.ValueTypeNames.Asset).Set(
       _UV_QUADRANTS
   )
-  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0))
-  si.uv = mi.Point2f(0.25, 0.25)
+  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0), uv=(0.25, 0.25))
   capfd.readouterr()
   actual = mtlx.eval_emission_expr(
       custom.CreateOutput('out', Sdf.ValueTypeNames.Color3f),
@@ -247,8 +246,7 @@ def test_image_address_modes(tmp_path: pathlib.Path) -> None:
   # Unauthored `texcoord` hits the default-UV `Op::SampleInput` fast path for
   # uniform wrap modes (`periodic`, `mirror`, `clamp`) and `Op::SampleInputUV`
   # for mixed / `constant` modes.
-  si = dr.zeros(mi.SurfaceInteraction3f, 2)
-  si.wi = mi.Vector3f(0.0, 0.0, 1.0)
+  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0), size=2)
   img_node = mtlx.define_shader(
       stage,
       'Img',
@@ -340,10 +338,7 @@ def test_image_and_value_colorspaces(tmp_path: pathlib.Path) -> None:
       file_in.GetAttr().SetColorSpace(color_space)
     else:
       file_in.GetAttr().ClearColorSpace()
-    _, em = mtlx.compile_mtlx_material(
-        'ND_surface_unlit', emission_color=img_node, stage=stage
-    )
-    assert em is not None
+    em = mtlx.compile_emission(img_node, stage=stage)
     data = mi.traverse(em)['radiance.in0.data']
     assert (dr.type_v(data), data.shape[2]) == (exp_dtype, exp_ch)
     np.testing.assert_allclose(em.eval(si), mi.Color3f(expected), atol=1e-3)
@@ -393,10 +388,7 @@ def test_srgb_bitmap_spectral_storage(tmp_path: pathlib.Path) -> None:
     )
 
 
-@pytest.mark.parametrize(
-    'variants',
-    [('cuda_ad_rgb', 'llvm_ad_rgb'), ('cuda_ad_spectral', 'llvm_ad_spectral')],
-)
+@pytest.mark.parametrize('variants', mtlx.RGB_AND_SPECTRAL_VARIANTS)
 def test_image_alpha_and_spectral_textures(
     variants: tuple[str, str], tmp_path: pathlib.Path
 ) -> None:
@@ -521,13 +513,7 @@ def test_view_and_normal_ops() -> None:
 
   # World bitangent aligns with MaterialX `+v` (`-si.dp_dv`) on both right-handed
   # and mirrored UV charts.
-  si = dr.zeros(mi.SurfaceInteraction3f, 2)
-  si.wi = mi.Vector3f(0.0, 0.0, 1.0)
-  si.sh_frame = mi.Frame3f(
-      mi.Vector3f(1.0, 0.0, 0.0),
-      mi.Vector3f(0.0, 1.0, 0.0),
-      mi.Normal3f(0.0, 0.0, 1.0),
-  )
+  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0), size=2)
   si.dp_du = mi.Vector3f([1.0, -1.0], [0.0, 0.0], [0.0, 0.0])
   si.dp_dv = mi.Vector3f(0.0, -1.0, 0.0)
   np.testing.assert_allclose(
@@ -609,10 +595,8 @@ def test_geomprop_alias_nodes(
     capfd: Pytest file-descriptor capture fixture for verifying warnings.
   """
   stage = Usd.Stage.CreateInMemory()
-  si = mtlx.make_test_si()
-  si.p = mi.Point3f(0.2, 0.4, 0.6)
+  si = mtlx.make_test_si(p=(0.2, 0.4, 0.6), uv=(0.25, 0.75))
   si.dp_dv = mi.Vector3f(0.0, -1.0, 0.0)
-  si.uv = mi.Point2f(0.25, 0.75)
 
   capfd.readouterr()
   for node_id, prop, channels, expected, warn in (
@@ -689,6 +673,30 @@ def _convert_mtlx_disp(
   stage = Usd.Stage.CreateInMemory()
   mat = _define_mtlx_disp(stage, '/Mat', disp_id, **inputs)
   return material_lib.convert_mesh_material(mat.GetPrim())
+
+
+def _displace_mesh(
+    stage: Usd.Stage,
+    quad: UsdGeom.Mesh,
+    mat: material_lib.MeshMaterial,
+    transform: Gf.Matrix4d,
+) -> np.ndarray:
+  mesh_data = hdmitsuba_ext.extract_mesh_data(
+      stage, quad.GetPath(), Usd.TimeCode.Default()
+  )
+  (sub,) = hdmitsuba_ext.process_mesh(
+      mesh_data,
+      0,
+      transform,
+      [(
+          mat.displacement,
+          mat.requires_uv,
+          mat.is_vector,
+          mat.displacement_attributes,
+      )],
+      set(),
+  )
+  return np.asarray(sub.primvars['points'])
 
 
 @pytest.mark.parametrize(
@@ -813,8 +821,7 @@ def test_materialx_displacement_eval(
     return
   assert mat.displacement is not None
   assert (mat.requires_uv, mat.is_vector) == (requires_uv, is_vector)
-  si = mtlx.make_test_si()
-  si.uv = mi.Point2f(0.25, 0.75)
+  si = mtlx.make_test_si(uv=(0.25, 0.75))
   if isinstance(expected, tuple):
     np.testing.assert_allclose(
         mat.displacement.eval_3(si), mi.Color3f(*expected), atol=1e-4
@@ -842,10 +849,8 @@ def test_materialx_vector_displacement_bitangent(
     quad.GetPrim().GetAttribute('primvars:st').Set(
         [(1.0, 0.0), (0.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
     )
-  mesh_data = hdmitsuba_ext.extract_mesh_data(
-      stage, quad.GetPath(), Usd.TimeCode.Default()
-  )
   base_pts = np.array(quad.GetPointsAttr().Get())
+  transform = Gf.Matrix4d().SetScale(Gf.Vec3d(scale_x, 1.0, 1.0))
   for disp in (
       Gf.Vec3f(0.0, 1.0, 0.0),
       ('ND_bitangent_vector3', {'space': 'world'}),
@@ -853,20 +858,8 @@ def test_materialx_vector_displacement_bitangent(
     mat = _convert_mtlx_disp(
         'ND_displacement_vector3', displacement=disp, scale=0.25
     )
-    (sub,) = hdmitsuba_ext.process_mesh(
-        mesh_data,
-        0,
-        Gf.Matrix4d().SetScale(Gf.Vec3d(scale_x, 1.0, 1.0)),
-        [(
-            mat.displacement,
-            mat.requires_uv,
-            mat.is_vector,
-            mat.displacement_attributes,
-        )],
-        set(),
-    )
     np.testing.assert_allclose(
-        sub.primvars['points'],
+        _displace_mesh(stage, quad, mat, transform),
         base_pts * (scale_x, 1.0, 1.0) + (0.0, 0.25, 0.0),
         atol=1e-5,
     )
@@ -1126,26 +1119,12 @@ def test_materialx_displacement_object_space_and_primvars(
     UsdGeom.PrimvarsAPI(quad).CreatePrimvar(name, sdf_type, interp).Set(value)
   mat = _convert_mtlx_disp('ND_displacement_float', displacement=disp_expr)
   assert not mat.requires_uv
-  mesh_data = hdmitsuba_ext.extract_mesh_data(
-      stage, quad.GetPath(), Usd.TimeCode.Default()
-  )
-  (sub,) = hdmitsuba_ext.process_mesh(
-      mesh_data,
-      0,
-      transform,
-      [(
-          mat.displacement,
-          mat.requires_uv,
-          mat.is_vector,
-          mat.displacement_attributes,
-      )],
-      set(),
-  )
+  pts = _displace_mesh(stage, quad, mat, transform)
   expected_world = np.array([
       transform.TransformAffine(p + Gf.Vec3f(0.0, 0.0, d))
       for p, d in zip(quad.GetPointsAttr().Get(), expected_disp)
   ])
-  actual = np.unique(np.round(sub.primvars['points'], 6), axis=0)
+  actual = np.unique(np.round(pts, 6), axis=0)
   expected = np.unique(np.round(expected_world, 6), axis=0)
   np.testing.assert_allclose(actual, expected, atol=1e-5)
 
@@ -1257,8 +1236,7 @@ def test_heighttonormal_and_bump(
     inputs: Node inputs passed to `define_shader`.
     expected: Expected 3-channel tangent-space or world-space normal.
   """
-  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0))
-  si.uv = mi.Point2f(0.4, 0.6)
+  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0), uv=(0.4, 0.6))
   # Match a standard USD XY quad where MaterialX +V points along +Y (`-dp_dv`).
   si.dp_dv = mi.Vector3f(0.0, -1.0, 0.0)
   np.testing.assert_allclose(
@@ -1306,14 +1284,8 @@ def test_heighttonormal_unused_height_inputs(
     node_id: MaterialX NodeDef identifier.
     inputs: Node inputs passed to `define_shader`.
   """
-  _, emitter = mtlx.compile_mtlx_material(
-      'ND_surface_unlit', emission_color=(node_id, inputs)
-  )
-  assert not [
-      k
-      for k in mi.traverse(emitter).keys()
-      if k.startswith(('radiance.in', 'radiance.param'))
-  ]
+  emitter = mtlx.compile_emission((node_id, inputs))
+  assert mtlx.num_params(emitter, ('radiance.in', 'radiance.param')) == 0
 
 
 def test_heighttonormal_image_and_object_space(
@@ -1327,8 +1299,7 @@ def test_heighttonormal_image_and_object_space(
   # Linear horizontal ramp image: texel centers span `[0, 16]` across U.
   ramp = ((np.arange(64) + 0.5) * (16.0 / 64))[None, :]
   img_path = _write_bitmap(tmp_path / 'ramp.exr', ramp)
-  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0))
-  si.uv = mi.Point2f(0.5, 0.5)
+  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0), uv=(0.5, 0.5))
   np.testing.assert_allclose(
       mtlx.eval_emission_expr(
           (
@@ -1386,8 +1357,7 @@ def test_heighttonormal_image_and_object_space(
 
 def test_heighttonormal_shared_authored_inputs() -> None:
   """Tests authored inputs shared between outer scope and `heighttonormal`."""
-  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0))
-  si.uv = mi.Point2f(0.5, 0.5)
+  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0), uv=(0.5, 0.5))
   stage = Usd.Stage.CreateInMemory()
 
   def check(
@@ -1396,16 +1366,8 @@ def test_heighttonormal_shared_authored_inputs() -> None:
       expected: tuple[float, float, float] | np.ndarray,
       atol: float = 1e-3,
   ) -> None:
-    _, em = mtlx.compile_mtlx_material(
-        'ND_surface_unlit',
-        emission_color=('ND_convert_vector3_color3', {'in_': expr}),
-        stage=stage,
-    )
-    assert (
-        em is not None
-        and sum(k.startswith('radiance.param') for k in mi.traverse(em).keys())
-        == n_params
-    )
+    em = mtlx.compile_emission(expr, stage=stage)
+    assert mtlx.num_params(em) == n_params
     np.testing.assert_allclose(
         em.eval(si), mi.Color3f(*map(float, expected)), atol=atol
     )
@@ -1484,8 +1446,7 @@ def test_heighttonormal_shared_authored_inputs() -> None:
 
 def test_default_frame_normalmap() -> None:
   """Verifies default-frame `normalmap` matches explicit world-frame inputs."""
-  si = dr.zeros(mi.SurfaceInteraction3f, 3)
-  si.wi = mi.Vector3f(0.0, 0.0, 1.0)
+  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0), size=3)
   n0 = dr.normalize(mi.Vector3f(0.2, -0.3, 0.9))
   si.sh_frame = mi.Frame3f(n0)
   # Lane 0: right-handed UV, lane 1: mirrored V (`dot(n x t, dp_dv) > 0`),
@@ -1527,8 +1488,7 @@ def test_default_frame_normalmap() -> None:
 
 def test_heighttonormal_traverse_freeze_and_ad() -> None:
   """Verifies `mi.traverse()`, `@dr.freeze`, and AD through `heighttonormal`."""
-  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0))
-  si.uv = mi.Point2f(0.5, 0.5)
+  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0), uv=(0.5, 0.5))
   # `h = u * (k * 16 + 8)` has `dh_du = k + 0.5`, `dh_dv = 0`.
   expr = (
       'ND_heighttonormal_vector3',
@@ -1557,34 +1517,18 @@ def test_heighttonormal_traverse_freeze_and_ad() -> None:
           ),
       },
   )
-  _, em = mtlx.compile_mtlx_material('ND_surface_unlit', emission_color=expr)
-  assert em is not None
-  expected0 = mi.Color3f(*map(float, _h2n_expected(1.0, 0.0)))
-  expected1 = mi.Color3f(*map(float, _h2n_expected(2.0, 0.0)))
-  np.testing.assert_allclose(em.eval(si), expected0, atol=1e-4)
-
-  @dr.freeze
-  def eval_frozen(s: mi.SurfaceInteraction3f) -> mi.Color3f:
-    return em.eval(s)
-
-  for _ in range(2):
-    np.testing.assert_allclose(eval_frozen(si), expected0, atol=1e-4)
-
-  params = mi.traverse(em)
-  key = next(
-      k
-      for k in params.keys()
-      if k.startswith('radiance.param') and np.allclose(params[k], 0.5)
-  )
-  params[key] = mi.Float(1.5)
-  params.update()
-  np.testing.assert_allclose(eval_frozen(si), expected1, atol=1e-4)
-
   # `out.x = 0.5 - 0.5 * s / sqrt(1 + s^2)` with `s = k + 0.5 = 2` -> `-0.5 / 5^1.5`.
-  dr.enable_grad(params[key])
-  params.update()
-  dr.backward(em.eval(si).x)
-  np.testing.assert_allclose(dr.grad(params[key]), -0.5 / 5.0**1.5, rtol=1e-3)
+  mtlx.check_freeze_update_and_ad(
+      expr,
+      si,
+      0.5,
+      1.5,
+      mi.Color3f(*map(float, _h2n_expected(1.0, 0.0))),
+      mi.Color3f(*map(float, _h2n_expected(2.0, 0.0))),
+      -0.5 / 5.0**1.5,
+      atol=1e-4,
+      rtol=1e-3,
+  )
 
 
 def test_single_channel_image_narrowing(tmp_path: pathlib.Path) -> None:
@@ -1597,22 +1541,18 @@ def test_single_channel_image_narrowing(tmp_path: pathlib.Path) -> None:
   rgba_path = _write_bitmap(tmp_path / 'rgba.png', [[rgba]], dtype=np.uint8)
   missing_path = Sdf.AssetPath((tmp_path / 'missing_rgba.png').as_posix())
   expected = [c / 255.0 for c in rgba]
-  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0))
-  si.uv = mi.Point2f(0.5, 0.5)
+  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0), uv=(0.5, 0.5))
 
   def extract(
-      img: object, ch: int, node_id: str = 'ND_extract_vector4', **kw: object
+      img: object,
+      ch: int,
+      node_id: str = 'ND_extract_vector4',
+      *,
+      stage: Usd.Stage | None = None,
   ) -> mi.Emitter:
-    _, em = mtlx.compile_mtlx_material(
-        'ND_surface_unlit',
-        emission_color=(
-            'ND_convert_float_color3',
-            {'in_': (node_id, {'in_': img, 'index': ch})},
-        ),
-        **kw,
+    return mtlx.compile_emission(
+        (node_id, {'in_': img, 'index': ch}), stage=stage
     )
-    assert em is not None
-    return em
 
   for ch in (0, 2, 3):
     em = extract(('ND_image_vector4', {'file': rgba_path}), ch)
@@ -1644,8 +1584,7 @@ def test_single_channel_image_narrowing(tmp_path: pathlib.Path) -> None:
       ),
       2,
   )
-  si_oob = mtlx.make_test_si(wi=(0.0, 0.0, 1.0))
-  si_oob.uv = mi.Point2f([0.5, 1.5], [0.5, 0.5])
+  si_oob = mtlx.make_test_si(wi=(0.0, 0.0, 1.0), uv=([0.5, 1.5], [0.5, 0.5]))
   np.testing.assert_allclose(
       em_oob.eval(si_oob), mi.Color3f(mi.Float(expected[2], 0.5)), atol=1e-3
   )
@@ -1661,21 +1600,10 @@ def test_single_channel_image_narrowing(tmp_path: pathlib.Path) -> None:
   np.testing.assert_allclose(
       mtlx.eval_emission_expr(
           (
-              'ND_convert_float_color3',
+              'ND_add_float',
               {
-                  'in_': (
-                      'ND_add_float',
-                      {
-                          'in1': (
-                              'ND_extract_vector4',
-                              {'in_': m_img, 'index': 0},
-                          ),
-                          'in2': (
-                              'ND_extract_vector4',
-                              {'in_': m_img, 'index': 1},
-                          ),
-                      },
-                  )
+                  'in1': ('ND_extract_vector4', {'in_': m_img, 'index': 0}),
+                  'in2': ('ND_extract_vector4', {'in_': m_img, 'index': 1}),
               },
           ),
           stage=stage_m,

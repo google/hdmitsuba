@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import pathlib
@@ -35,10 +36,6 @@ from hdmitsuba.tests import materialx_test_helpers as mtlx
 from hdmitsuba.tests import test_helpers
 
 
-def _num_params(obj: Any, prefix: str = 'radiance.param') -> int:
-  return sum(k.startswith(prefix) for k in mi.traverse(obj).keys())
-
-
 def _code_size(obj: Any) -> int:
   match = re.search(r'code_size = (\d+)', str(obj))
   assert match is not None, str(obj)
@@ -52,9 +49,9 @@ def _make_uv_batch(us: Any, vs: Any = 0.0) -> tuple[
 ]:
   us_arr = np.asarray(us, dtype=np.float64)
   vs_arr = np.broadcast_to(np.asarray(vs, dtype=np.float64), us_arr.shape)
-  si = dr.zeros(mi.SurfaceInteraction3f, len(us_arr))
-  si.wi = mi.Vector3f(0.0, 0.0, 1.0)
-  si.uv = mi.Point2f(us_arr, 1.0 - vs_arr)
+  si = mtlx.make_test_si(
+      wi=(0.0, 0.0, 1.0), size=len(us_arr), uv=(us_arr, 1.0 - vs_arr)
+  )
   tc = ('ND_texcoord_vector2', {})
   return (
       si,
@@ -63,18 +60,16 @@ def _make_uv_batch(us: Any, vs: Any = 0.0) -> tuple[
   )
 
 
-def _compile_emission(expr: Any, stage: Usd.Stage | None = None) -> mi.Emitter:
-  _, em = mtlx.compile_mtlx_material(
-      'ND_surface_unlit', stage=stage, emission_color=expr
+def _eval_batch(
+    stage: Usd.Stage,
+    si: mi.SurfaceInteraction3f,
+    node_id: str,
+    channels: int = 1,
+    **kw: Any,
+) -> np.ndarray:
+  return mtlx.eval_emission_expr(
+      (node_id, kw), stage=stage, si=si, channels=channels
   )
-  assert em is not None
-  return em
-
-
-def _compile_float_emission(
-    expr: Any, stage: Usd.Stage | None = None
-) -> mi.Emitter:
-  return _compile_emission(('ND_convert_float_color3', {'in_': expr}), stage)
 
 
 def _const_ratio(num: int, den: int = 1) -> tuple[str, dict[str, Any]]:
@@ -100,39 +95,14 @@ def _check_op(
   )
 
 
-def _make_position_batch(
-    stage: Usd.Stage,
-    xs: list[float],
-    ys: list[float],
-    zs: list[float],
-) -> tuple[
-    mi.SurfaceInteraction3f, UsdShade.Shader, UsdShade.Shader, UsdShade.Shader
-]:
-  """Creates a batched `SurfaceInteraction3f` and world-position extractors."""
-  si = dr.zeros(mi.SurfaceInteraction3f, len(xs))
-  si.wi = mi.Vector3f(0.0, 0.0, 1.0)
-  si.p = mi.Point3f(xs, ys, zs)
-  pos = mtlx.define_shader(stage, 'Pos', 'ND_position_vector3', space='world')
-  px = mtlx.define_shader(stage, 'Px', 'ND_extract_vector3', in_=pos, index=0)
-  py = mtlx.define_shader(stage, 'Py', 'ND_extract_vector3', in_=pos, index=1)
-  pz = mtlx.define_shader(stage, 'Pz', 'ND_extract_vector3', in_=pos, index=2)
-  return si, px, py, pz
-
-
 def test_elementary_math_and_interpolation() -> None:
   """Tests elementary math, domain edge cases, and interpolation ops over dynamic batches."""
   stage = Usd.Stage.CreateInMemory()
   x = np.array([-2.0, -1.5, -0.5, -0.0, 0.0, 0.25, 0.5, 1.0, 2.0, 3.25])
   y = np.array([3.0, 2.0, 0.5, 0.0, -1.0, -2.0, 0.0, -0.5, 3.0, 0.5])
   z = np.array([-1.0, 0.0, -0.5, 0.5, -1.0, 0.0, 0.5, 1.0, 1.0, 2.0])
-  si, px, py, pz = _make_position_batch(
-      stage, x.tolist(), y.tolist(), z.tolist()
-  )
-
-  def eval_batch(node_id: str, channels: int = 1, **kw: Any) -> np.ndarray:
-    return mtlx.eval_emission_expr(
-        (node_id, kw), stage=stage, si=si, channels=channels
-    )
+  si, px, py, pz = mtlx.make_position_batch(stage, x, y, z)
+  eval_batch = functools.partial(_eval_batch, stage, si)
 
   # Unary math & domain edge cases (halfway rounding away from zero, sign(0)=0,
   # sqrt/ln on non-positive inputs -> 0).
@@ -291,20 +261,14 @@ def test_elementary_math_and_interpolation() -> None:
   )
 
   # Differentiable `atan2(0, 0)` must not poison AD gradients.
-  _, atan2_em = mtlx.compile_mtlx_material(
-      'ND_surface_unlit',
-      stage=stage,
-      emission_color=(
-          'ND_convert_float_color3',
-          {'in_': ('ND_atan2_float', {'iny': py, 'inx': px})},
-      ),
+  atan2_em = mtlx.compile_emission(
+      ('ND_atan2_float', {'iny': py, 'inx': px}), stage=stage
   )
-  assert atan2_em is not None
-  si_zero = dr.zeros(mi.SurfaceInteraction3f, 2)
-  si_zero.wi = mi.Vector3f(0.0, 0.0, 1.0)
   p_x = mi.Float([0.0, 1.0])
   dr.enable_grad(p_x)
-  si_zero.p = mi.Point3f(p_x, [0.0, 1.0], 0.0)
+  si_zero = mtlx.make_test_si(
+      wi=(0.0, 0.0, 1.0), size=2, p=(p_x, [0.0, 1.0], 0.0)
+  )
   dr.backward(dr.sum(atan2_em.eval(si_zero)))
   np.testing.assert_allclose(dr.grad(p_x), [0.0, -1.5], atol=1e-5)
 
@@ -315,14 +279,8 @@ def test_conditionals_logic_and_switch() -> None:
   x = np.array([-1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 5.0, 9.5, 10.0])
   y = np.array([-1.0, 0.5, 0.0, -0.5, 2.0, 1.0, 5.0, 1.0, -1.0])
   z = np.linspace(-1.0, 1.0, len(x))
-  si, px, py, pz = _make_position_batch(
-      stage, x.tolist(), y.tolist(), z.tolist()
-  )
-
-  def eval_batch(node_id: str, channels: int = 1, **kw: Any) -> np.ndarray:
-    return mtlx.eval_emission_expr(
-        (node_id, kw), stage=stage, si=si, channels=channels
-    )
+  si, px, py, pz = mtlx.make_position_batch(stage, x, y, z)
+  eval_batch = functools.partial(_eval_batch, stage, si)
 
   c4 = mtlx.define_shader(
       stage, 'C4', 'ND_combine4_color4', in1=px, in2=py, in3=pz, in4=px
@@ -474,9 +432,9 @@ def test_vector_and_channel_ops() -> None:
   ]:
     _check_op(stage, node_id, expected, **inputs)
 
-  si2 = dr.zeros(mi.SurfaceInteraction3f, 2)
-  si2.wi = mi.Vector3f(0.0, 0.0, 1.0)
-  si2.p = mi.Point3f([3.0, 0.0], [4.0, 0.0], [0.0, 0.0])
+  si2 = mtlx.make_test_si(
+      wi=(0.0, 0.0, 1.0), size=2, p=([3.0, 0.0], [4.0, 0.0], 0.0)
+  )
   pos = mtlx.define_shader(stage, 'Pos2', 'ND_position_vector3', space='world')
   px = mtlx.define_shader(stage, 'Px2', 'ND_extract_vector3', in_=pos, index=0)
   py = mtlx.define_shader(stage, 'Py2', 'ND_extract_vector3', in_=pos, index=1)
@@ -676,8 +634,7 @@ def test_colorspace_and_cycle_handling(
   assert cyc_em is not None
   # Breaking `NodeB.in1 -> NodeA` falls back to `in1 = 0`:
   # `NodeA = (0.1, 0.2, 0.3) + (0.2, 0.3, 0.4) = (0.3, 0.5, 0.7)`.
-  si_uv1 = mtlx.make_test_si(wi=(0.0, 0.0, 1.0))
-  si_uv1.uv = mi.Point2f(1.0, 0.5)
+  si_uv1 = mtlx.make_test_si(wi=(0.0, 0.0, 1.0), uv=(1.0, 0.5))
   np.testing.assert_allclose(
       cyc_em.eval(si_uv1), mi.Color3f(1.3, 1.5, 1.7), atol=1e-5
   )
@@ -802,8 +759,7 @@ def test_osl_arithmetic_and_pattern_nodes() -> None:
   )
   reference = json.loads(ref_path.read_text())
   with mi.variant_context('scalar_rgb'):
-    si = dr.zeros(mi.SurfaceInteraction3f)
-    si.wi = mi.Vector3f(0.0, 0.0, 1.0)
+    si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0))
     stage = Usd.Stage.CreateInMemory()
     failures = []
     for entry in reference['nodedefs']:
@@ -924,9 +880,7 @@ def test_expr_matrices() -> None:
       'ND_creatematrix_vector4_matrix44',
       {f'in{i + 1}': tuple(a4[i].tolist()) for i in range(4)},
   )
-  si2, px2, _, _ = _make_position_batch(
-      stage, [1.0, 0.0], [0.0, 0.0], [0.0, 0.0]
-  )
+  si2, px2, _, _ = mtlx.make_position_batch(stage, [1.0, 0.0])
   np.testing.assert_allclose(
       mtlx.eval_emission_expr(
           (
@@ -956,10 +910,8 @@ def test_expr_matrices() -> None:
   )
 
   # Singular matrix inversion returns zero without poisoning AD gradients.
-  _, inv_em = mtlx.compile_mtlx_material(
-      'ND_surface_unlit',
-      stage=stage,
-      emission_color=(
+  inv_em = mtlx.compile_emission(
+      (
           'ND_extract_matrix33',
           {
               'in_': (
@@ -981,13 +933,11 @@ def test_expr_matrices() -> None:
               'index': 0,
           },
       ),
+      stage=stage,
   )
-  assert inv_em is not None
-  si_inv = dr.zeros(mi.SurfaceInteraction3f, 2)
-  si_inv.wi = mi.Vector3f(0.0, 0.0, 1.0)
   p_x = mi.Float([0.0, 2.0])
   dr.enable_grad(p_x)
-  si_inv.p = mi.Point3f(p_x, 0.0, 0.0)
+  si_inv = mtlx.make_test_si(wi=(0.0, 0.0, 1.0), size=2, p=(p_x, 0.0, 0.0))
   out_inv = inv_em.eval(si_inv)
   np.testing.assert_allclose(out_inv[0], [0.0, 0.5], atol=1e-5)
   dr.backward(dr.sum(out_inv))
@@ -1093,9 +1043,7 @@ def test_edf_and_emissive_surface_shaders(
   )
 
   # Negative EDF colors/scales clamp to zero and mix weights clip to [0, 1].
-  si_b, px, _, _ = _make_position_batch(
-      stage, [-0.5, 1.5], [0.0, 0.0], [0.0, 0.0]
-  )
+  si_b, px, _, _ = mtlx.make_position_batch(stage, [-0.5, 1.5])
   u_edf = (
       'ND_uniform_edf',
       {'color': ('ND_combine3_color3', {'in1': px, 'in2': 0.5, 'in3': 1.0})},
@@ -1181,10 +1129,7 @@ def test_surface_unlit_opacity() -> None:
   )
 
 
-@pytest.mark.parametrize(
-    'variants',
-    [('cuda_ad_rgb', 'llvm_ad_rgb'), ('cuda_ad_spectral', 'llvm_ad_spectral')],
-)
+@pytest.mark.parametrize('variants', mtlx.RGB_AND_SPECTRAL_VARIANTS)
 def test_dynamic_material_edits_and_spectral_freezing(
     variants: tuple[str, str],
 ) -> None:
@@ -1247,18 +1192,14 @@ def test_dynamic_material_edits_and_spectral_freezing(
 def test_spectral_upsampling_matches_mitsuba() -> None:
   """Verifies spectral upsampling matches Mitsuba's own D65/SRGBModel evaluation."""
   mtlx.set_variant_or_skip('cuda_ad_spectral', 'llvm_ad_spectral')
-  _, mtlx_em = mtlx.compile_mtlx_material(
-      'ND_surface_unlit', emission_color=(0.2, 0.4, 0.6)
-  )
-  assert mtlx_em is not None
+  mtlx_em = mtlx.compile_emission((0.2, 0.4, 0.6))
   ref_em = mi.load_dict(
       {'type': 'area', 'radiance': {'type': 'd65', 'color': [0.2, 0.4, 0.6]}}
   )
   mtlx_params = mi.traverse(mtlx_em)
   ref_params = mi.traverse(ref_em)
 
-  si = dr.zeros(mi.SurfaceInteraction3f, 16)
-  si.wi = mi.Vector3f(0.0, 0.0, 1.0)
+  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0), size=16)
   si.wavelengths = mi.Spectrum(np.linspace(360.0, 830.0, 64).reshape(4, 16))
 
   for rgb in [
@@ -1287,14 +1228,10 @@ def test_spectral_upsampling_matches_mitsuba() -> None:
 
 def test_mi_traverse_emitter_param_update() -> None:
   """Verifies mi.traverse updates, param order, size-1 validation, and @dr.freeze state isolation."""
-  _, c4_em = mtlx.compile_mtlx_material(
-      'ND_surface_unlit',
-      emission_color=(
-          'ND_convert_color4_color3',
-          {'in_': ('ND_constant_color4', {'value': (0.2, 0.4, 0.6, 0.8)})},
-      ),
-  )
-  assert c4_em is not None
+  c4_em = mtlx.compile_emission((
+      'ND_convert_color4_color3',
+      {'in_': ('ND_constant_color4', {'value': (0.2, 0.4, 0.6, 0.8)})},
+  ))
   si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0))
   params = mi.traverse(c4_em)
   # Narrowing `color4 -> color3` drops the unused alpha opaque (`param3`).
@@ -1316,27 +1253,18 @@ def test_mi_traverse_emitter_param_update() -> None:
 
   # `@dr.freeze` must distinguish two `MtlxExprTexture` instances with identical
   # parameter counts and different bytecodes via `traverse_state`.
-  _, em_lr = mtlx.compile_mtlx_material(
-      'ND_surface_unlit',
-      emission_color=(
-          'ND_ramplr_color3',
-          {'valuel': (0.0, 0.0, 0.0), 'valuer': (1.0, 0.0, 0.0)},
-      ),
-  )
-  _, em_tb = mtlx.compile_mtlx_material(
-      'ND_surface_unlit',
-      emission_color=(
-          'ND_ramptb_color3',
-          {'valuet': (0.0, 0.0, 0.0), 'valueb': (1.0, 0.0, 0.0)},
-      ),
-  )
+  em_lr = mtlx.compile_emission((
+      'ND_ramplr_color3',
+      {'valuel': (0.0, 0.0, 0.0), 'valuer': (1.0, 0.0, 0.0)},
+  ))
+  em_tb = mtlx.compile_emission((
+      'ND_ramptb_color3',
+      {'valuet': (0.0, 0.0, 0.0), 'valueb': (1.0, 0.0, 0.0)},
+  ))
 
   @dr.freeze
   def eval_frozen(em: mi.Emitter, uv: mi.Point2f) -> mi.Spectrum:
-    si_f = dr.zeros(mi.SurfaceInteraction3f, 2)
-    si_f.wi = mi.Vector3f(0.0, 0.0, 1.0)
-    si_f.uv = uv
-    return em.eval(si_f)
+    return em.eval(mtlx.make_test_si(wi=(0.0, 0.0, 1.0), size=2, uv=uv))
 
   uv = mi.Point2f([0.9, 0.1], [0.5, 0.5])
   for _ in range(3):
@@ -1502,24 +1430,20 @@ def test_constant_folding_and_opaque_compaction() -> None:
       'ND_standard_surface_surfaceshader', stage=stage
   )
   assert bsdf_def is not None
-  assert _num_params(bsdf_def, 'param') == 0
+  assert mtlx.num_params(bsdf_def, 'param') == 0
 
   a = mtlx.define_shader(stage, 'A', 'ND_constant_float', value=0.25)
   b = mtlx.define_shader(stage, 'B', 'ND_constant_float', value=0.25)
-  _, em_pair = mtlx.compile_mtlx_material(
-      'ND_surface_unlit',
-      emission_color=('ND_combine3_color3', {'in1': a, 'in2': b, 'in3': 0.0}),
-      stage=stage,
+  em_pair = mtlx.compile_emission(
+      ('ND_combine3_color3', {'in1': a, 'in2': b, 'in3': 0.0}), stage=stage
   )
-  assert em_pair is not None
-  assert _num_params(em_pair) == 2
+  assert mtlx.num_params(em_pair) == 2
 
   # Dead `* 0` opaques (indices 0..2) are pruned and live `fg` opaques remap
   # from 3..5 -> 0..2; `mix` requires `FoldExpr` to fold `2.0 / 2.0 -> 1.0`.
-  two = ('ND_convert_integer_float', {'in_': 2})
-  _, em = mtlx.compile_mtlx_material(
-      'ND_surface_unlit',
-      emission_color=(
+  two = _const_ratio(2)
+  em = mtlx.compile_emission(
+      (
           'ND_add_color3',
           {
               'in1': (
@@ -1531,24 +1455,20 @@ def test_constant_folding_and_opaque_compaction() -> None:
                   {
                       'fg': (0.2, 0.3, 0.4),
                       'bg': (0.5, 0.6, 0.7),
-                      'mix': ('ND_divide_float', {'in1': two, 'in2': two}),
+                      'mix': _const_ratio(2, 2),
                   },
               ),
           },
       ),
       stage=stage,
   )
-  assert em is not None
-  assert _num_params(em) == 3
+  assert mtlx.num_params(em) == 3
   np.testing.assert_allclose(em.eval(si), mi.Color3f(0.2, 0.3, 0.4), atol=1e-5)
 
   # Widening an equal non-zero `vector2` (both folded constants and non-uniform
   # ops like a missing `geompropvalue`) to `vector3` zero-pads `.z`, and
   # `combine2(0, 0)` canonicalizes to zero and prunes dead operands.
-  half = (
-      'ND_divide_float',
-      {'in1': ('ND_convert_integer_float', {'in_': 1}), 'in2': two},
-  )
+  half = _const_ratio(1, 2)
   for v2_expr in [
       (
           'ND_add_vector2',
@@ -1571,16 +1491,10 @@ def test_constant_folding_and_opaque_compaction() -> None:
           },
       ),
   ]:
-    _, em_v2 = mtlx.compile_mtlx_material(
-        'ND_surface_unlit',
-        emission_color=(
-            'ND_convert_vector3_color3',
-            {'in_': ('ND_convert_vector2_vector3', {'in_': v2_expr})},
-        ),
-        stage=stage,
+    em_v2 = mtlx.compile_emission(
+        ('ND_convert_vector2_vector3', {'in_': v2_expr}), stage=stage
     )
-    assert em_v2 is not None
-    assert _num_params(em_v2) == 0
+    assert mtlx.num_params(em_v2) == 0
     np.testing.assert_allclose(
         em_v2.eval(si), mi.Color3f(0.5, 0.5, 0.0), atol=1e-5
     )
@@ -1613,7 +1527,7 @@ def test_constant_folding_and_opaque_compaction() -> None:
   )
   assert bsdf_mix is not None
   assert not mi.has_flag(bsdf_mix.flags(), mi.BSDFFlags.Null)
-  assert _num_params(bsdf_mix, 'param') == 0
+  assert mtlx.num_params(bsdf_mix, 'param') == 0
   bs_tir, _ = bsdf_mix.sample(
       mi.BSDFContext(),
       mtlx.make_test_si(wi=(0.8, 0.0, -0.6)),
@@ -1622,12 +1536,9 @@ def test_constant_folding_and_opaque_compaction() -> None:
   )
   assert dr.all(bs_tir.wo.z < 0.0)
 
-  exp100 = ('ND_exp_float', {'in_': ('ND_convert_integer_float', {'in_': 100})})
-  exp_m70 = (
-      'ND_exp_float',
-      {'in_': ('ND_convert_integer_float', {'in_': -70})},
-  )
-  exp50 = ('ND_exp_float', {'in_': ('ND_convert_integer_float', {'in_': 50})})
+  exp100 = ('ND_exp_float', {'in_': _const_ratio(100)})
+  exp_m70 = ('ND_exp_float', {'in_': _const_ratio(-70)})
+  exp50 = ('ND_exp_float', {'in_': _const_ratio(50)})
   _, em_ovf = mtlx.compile_mtlx_material(
       'ND_surface_unlit',
       emission=(
@@ -1648,49 +1559,12 @@ def test_constant_folding_and_opaque_compaction() -> None:
   np.testing.assert_allclose(em_ovf.eval(si), mi.Color3f(1.0), atol=1e-5)
 
 
-def _check_freeze_update_and_ad(
-    expr: tuple[str, dict[str, Any]],
-    si: mi.SurfaceInteraction3f,
-    param_init: float,
-    param_new: float,
-    expected0: Any,
-    expected1: Any,
-    expected_grad: float,
-    rtol: float = 1e-5,
-) -> mi.Emitter:
-  em = _compile_emission(expr)
-  np.testing.assert_allclose(em.eval(si), expected0, atol=1e-5)
-
-  @dr.freeze
-  def eval_frozen(s: mi.SurfaceInteraction3f) -> mi.Color3f:
-    return em.eval(s)
-
-  np.testing.assert_allclose(eval_frozen(si), expected0, atol=1e-5)
-  np.testing.assert_allclose(eval_frozen(si), expected0, atol=1e-5)
-
-  params = mi.traverse(em)
-  key = next(
-      k
-      for k in params.keys()
-      if k.startswith('radiance.param') and np.allclose(params[k], param_init)
-  )
-  params[key] = mi.Float(param_new)
-  params.update()
-  np.testing.assert_allclose(eval_frozen(si), expected1, atol=1e-5)
-
-  dr.enable_grad(params[key])
-  params.update()
-  dr.backward(dr.sum(em.eval(si).x))
-  np.testing.assert_allclose(dr.grad(params[key]), expected_grad, rtol=rtol)
-  return em
-
-
 def test_invariant_hoisting_freeze_and_ad() -> None:
   """Verifies parameter updates, `@dr.freeze`, and AD through hoisted temporaries."""
   u = [0.15, 0.55, 0.85]
   si_uv, u_node, _ = _make_uv_batch(u)
   base_rgb = mi.Color3f(u, 0.2, 0.4)
-  _check_freeze_update_and_ad(
+  mtlx.check_freeze_update_and_ad(
       (
           'ND_colorcorrect_color3',
           {
@@ -1709,27 +1583,22 @@ def test_invariant_hoisting_freeze_and_ad() -> None:
       sum(u) * 4.0 * math.log(2.0),
   )
 
-  si_p = dr.zeros(mi.SurfaceInteraction3f, 2)
-  si_p.wi = mi.Vector3f(0.0, 0.0, 1.0)
-  si_p.p = mi.Point3f([2.0, 4.0], [3.0, 6.0], [4.0, 8.0])
-  _check_freeze_update_and_ad(
+  si_p = mtlx.make_test_si(
+      wi=(0.0, 0.0, 1.0), size=2, p=([2.0, 4.0], [3.0, 6.0], [4.0, 8.0])
+  )
+  mtlx.check_freeze_update_and_ad(
       (
-          'ND_convert_vector3_color3',
+          'ND_transformmatrix_vector3',
           {
-              'in_': (
-                  'ND_transformmatrix_vector3',
+              'in_': ('ND_position_vector3', {'space': 'world'}),
+              'mat': (
+                  'ND_invertmatrix_matrix33',
                   {
-                      'in_': ('ND_position_vector3', {'space': 'world'}),
-                      'mat': (
-                          'ND_invertmatrix_matrix33',
-                          {
-                              'in_': Gf.Matrix3d(
-                                  2.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 4.0
-                              )
-                          },
-                      ),
+                      'in_': Gf.Matrix3d(
+                          2.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 4.0
+                      )
                   },
-              )
+              ),
           },
       ),
       si_p,
@@ -1752,28 +1621,22 @@ def test_dead_code_and_subprogram_pruning() -> None:
           'in2': ('ND_divide_float', {'in1': 0.0, 'in2': u_node}),
       },
   )
-  em_base = _compile_float_emission(u_node)
-  em_pruned = _compile_float_emission(
+  em_base = mtlx.compile_emission(u_node)
+  em_pruned = mtlx.compile_emission(
       ('ND_add_float', {'in1': u_node, 'in2': dead_term})
   )
-  assert _num_params(em_pruned) == 0
+  assert mtlx.num_params(em_pruned) == 0
   assert _code_size(em_pruned) == _code_size(em_base)
   np.testing.assert_allclose(em_pruned.eval(si), em_base.eval(si), atol=1e-6)
 
-  em_h2n_clean = _compile_emission((
-      'ND_convert_vector3_color3',
-      {'in_': ('ND_heighttonormal_vector3', {'in_': u_node})},
+  em_h2n_clean = mtlx.compile_emission(
+      ('ND_heighttonormal_vector3', {'in_': u_node})
+  )
+  em_h2n_dead = mtlx.compile_emission((
+      'ND_heighttonormal_vector3',
+      {'in_': ('ND_add_float', {'in1': u_node, 'in2': dead_term})},
   ))
-  em_h2n_dead = _compile_emission((
-      'ND_convert_vector3_color3',
-      {
-          'in_': (
-              'ND_heighttonormal_vector3',
-              {'in_': ('ND_add_float', {'in1': u_node, 'in2': dead_term})},
-          )
-      },
-  ))
-  assert _num_params(em_h2n_dead) == 0
+  assert mtlx.num_params(em_h2n_dead) == 0
   np.testing.assert_allclose(
       em_h2n_dead.eval(si), em_h2n_clean.eval(si), atol=1e-6
   )
@@ -1791,9 +1654,7 @@ def test_dead_code_and_subprogram_pruning() -> None:
           'scale': 20.0,
       },
   )
-  em_nested = _compile_emission(
-      ('ND_convert_vector3_color3', {'in_': h2n_outer})
-  )
+  em_nested = mtlx.compile_emission(h2n_outer)
   np.testing.assert_allclose(
       em_nested.eval(si_uv2),
       [
@@ -1858,7 +1719,7 @@ def test_affine_chain_collapse_freeze_and_ad() -> None:
     bg = np.array([0.1, 0.6, 0.8])
     return bg[:, None] + m * (fg - bg)[:, None]
 
-  em_aff = _check_freeze_update_and_ad(
+  em_aff = mtlx.check_freeze_update_and_ad(
       make_chain(inner),
       si,
       1.5,
@@ -1869,7 +1730,7 @@ def test_affine_chain_collapse_freeze_and_ad() -> None:
       float(np.sum(0.8 * 0.4 * u * 3.0 / (2.5**2))),
       rtol=1e-4,
   )
-  em_uncollapsed = _compile_emission(
+  em_uncollapsed = mtlx.compile_emission(
       make_chain(('ND_absval_float', {'in_': inner}))
   )
   assert _code_size(em_aff) < _code_size(em_uncollapsed)
@@ -1889,11 +1750,11 @@ def test_screen_and_clip01_fast_paths() -> None:
       u + v - u * v,
       atol=1e-6,
   )
-  em_screen_one = _compile_emission((
+  em_screen_one = mtlx.compile_emission((
       'ND_screen_color3',
       {'fg': (1.0, 1.0, 1.0), 'bg': (0.2, 0.4, 0.6)},
   ))
-  assert _num_params(em_screen_one) == 0
+  assert mtlx.num_params(em_screen_one) == 0
   np.testing.assert_allclose(em_screen_one.eval(si), mi.Color3f(1.0), atol=1e-6)
 
   # Matrix ops must keep `tmp_clipped01_` aligned for subsequent `clamp(0, 1)`.
@@ -1925,8 +1786,8 @@ def test_screen_and_clip01_fast_paths() -> None:
       'ND_combine3_color3',
       {'in1': _const_ratio(1, 2), 'in2': 0.0, 'in3': 1.0},
   )
-  em_c01 = _compile_emission(c01)
-  em_c01_clamped = _compile_emission((
+  em_c01 = mtlx.compile_emission(c01)
+  em_c01_clamped = mtlx.compile_emission((
       'ND_clamp_color3',
       {'in_': c01, 'low': (0.0, 0.0, 0.0), 'high': (1.0, 1.0, 1.0)},
   ))
@@ -2015,10 +1876,10 @@ def test_range_smoothstep_and_if_fast_paths() -> None:
       (False, t_lin),
       (True, np.clip(t_lin, -0.5, 1.5)),
   ]:
-    em_fast = _compile_float_emission(
+    em_fast = mtlx.compile_emission(
         ('ND_range_float', {**range_args, 'doclamp': doclamp})
     )
-    em_slow = _compile_float_emission((
+    em_slow = mtlx.compile_emission((
         'ND_range_float',
         {**range_args, 'gamma': gamma_15, 'doclamp': doclamp},
     ))
@@ -2049,8 +1910,8 @@ def test_range_smoothstep_and_if_fast_paths() -> None:
           'in3': ('ND_smoothstep_float', {'in_': 0.7, 'low': 0.2, 'high': 0.8}),
       },
   )
-  em_ss_c3 = _compile_emission(ss_c3)
-  em_ss_sep = _compile_emission(ss_sep)
+  em_ss_c3 = mtlx.compile_emission(ss_c3)
+  em_ss_sep = mtlx.compile_emission(ss_sep)
   assert _code_size(em_ss_c3) < _code_size(em_ss_sep)
   vals = np.stack([u, np.full_like(u, 0.3), np.full_like(u, 0.7)])
   ts = np.clip((vals - 0.2) / 0.6, 0.0, 1.0)
@@ -2065,10 +1926,10 @@ def test_range_smoothstep_and_if_fast_paths() -> None:
       ('ND_ifgreatereq_float', 1.0, 0.0, u >= 0.5),
       ('ND_ifgreatereq_float', 0.0, 1.0, u < 0.5),
   ]:
-    em_if = _compile_float_emission(
+    em_if = mtlx.compile_emission(
         (cat, {'value1': u_node, 'value2': 0.5, 'in1': in1, 'in2': in2})
     )
-    em_sel = _compile_float_emission(
+    em_sel = mtlx.compile_emission(
         (cat, {'value1': u_node, 'value2': 0.5, 'in1': 1.0, 'in2': 0.5})
     )
     assert _code_size(em_if) < _code_size(em_sel)
@@ -2099,18 +1960,10 @@ def test_identity_fast_paths(
   si, u_node, v_node = _make_uv_batch(u, v)
   if in_type == 'vector2':
     base_expr: Any = ('ND_texcoord_vector2', {})
-    em_in: Any = (
-        'ND_convert_vector3_color3',
-        {'in_': ('ND_convert_vector2_vector3', {'in_': base_expr})},
-    )
+    em_in: Any = ('ND_convert_vector2_vector3', {'in_': base_expr})
     fast_in: Any = (
-        'ND_convert_vector3_color3',
-        {
-            'in_': (
-                'ND_convert_vector2_vector3',
-                {'in_': (node_id, {'in_': base_expr, **extra_inputs})},
-            )
-        },
+        'ND_convert_vector2_vector3',
+        {'in_': (node_id, {'in_': base_expr, **extra_inputs})},
     )
   else:
     base_expr = (
@@ -2119,9 +1972,9 @@ def test_identity_fast_paths(
     )
     em_in = base_expr
     fast_in = (node_id, {'in_': base_expr, **extra_inputs})
-  em_base = _compile_emission(em_in)
-  em_fast = _compile_emission(fast_in)
-  assert _num_params(em_fast) == _num_params(em_base)
+  em_base = mtlx.compile_emission(em_in)
+  em_fast = mtlx.compile_emission(fast_in)
+  assert mtlx.num_params(em_fast) == mtlx.num_params(em_base)
   assert _code_size(em_fast) == _code_size(em_base)
   np.testing.assert_allclose(em_fast.eval(si), em_base.eval(si), atol=1e-5)
 
@@ -2130,28 +1983,26 @@ def test_power_fast_paths() -> None:
   """Verifies constant-exponent `power` fast paths (0, 1, 0.5, 2, 3)."""
   xs = [-0.25, 0.0, 0.4, 2.0]
   stage = Usd.Stage.CreateInMemory()
-  si, px, _, _ = _make_position_batch(stage, xs, [0.0] * 4, [0.0] * 4)
+  si, px, _, _ = mtlx.make_position_batch(stage, xs)
   xs_arr = np.array(xs)
 
   # `exp == 0` skips compiling `in1` and prunes its opaque parameters.
-  em_pow0 = _compile_float_emission(
+  em_pow0 = mtlx.compile_emission(
       (
           'ND_power_float',
           {'in1': ('ND_add_float', {'in1': px, 'in2': 0.25}), 'in2': 0.0},
       ),
       stage=stage,
   )
-  assert _num_params(em_pow0) == 0
+  assert mtlx.num_params(em_pow0) == 0
   np.testing.assert_allclose(em_pow0.eval(si), mi.Color3f(1.0), atol=1e-6)
 
-  em_base = _compile_float_emission(px, stage=stage)
-  em_pow1 = _compile_float_emission(
-      ('ND_power_float', {'in1': px}), stage=stage
-  )
+  em_base = mtlx.compile_emission(px, stage=stage)
+  em_pow1 = mtlx.compile_emission(('ND_power_float', {'in1': px}), stage=stage)
   assert _code_size(em_pow1) == _code_size(em_base)
   np.testing.assert_allclose(em_pow1.eval(si), em_base.eval(si), atol=1e-6)
 
-  em_pow25 = _compile_float_emission(
+  em_pow25 = mtlx.compile_emission(
       ('ND_power_float', {'in1': px, 'in2': _const_ratio(5, 2)}), stage=stage
   )
   for exp_node, expected, expect_smaller in [
@@ -2159,7 +2010,7 @@ def test_power_fast_paths() -> None:
       (_const_ratio(2), xs_arr**2, False),
       (_const_ratio(3), xs_arr**3, False),
   ]:
-    em_p = _compile_float_emission(
+    em_p = mtlx.compile_emission(
         ('ND_power_float', {'in1': px, 'in2': exp_node}), stage=stage
     )
     if expect_smaller:
