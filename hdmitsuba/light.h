@@ -64,8 +64,28 @@ class HdMitsubaLight final : public HdLight {
   // Properties that determine the Mitsuba plugin type, whose changes require
   // rebuilding the light object rather than updating it in place. `lightLink`
   // changes require rebuilding the scene, as they may change the active dome.
-  using RebuildKey = std::tuple<bool, bool, bool, std::string, ShapingSpec,
-                                bool, std::string, bool, GfVec3f>;
+  struct RebuildKey {
+    bool treat_as_point = false;
+    bool has_angle = false;
+    bool has_shaping_cone = false;
+    std::string texture_file_path;
+    ShapingSpec shaping;
+    bool is_animated = false;
+    std::string visibility;
+    bool light_link_everything = true;
+    GfVec3f textured_dome_tint{1.0f};
+
+    bool operator==(const RebuildKey& o) const {
+      return std::tie(treat_as_point, has_angle, has_shaping_cone,
+                      texture_file_path, shaping, is_animated, visibility,
+                      light_link_everything, textured_dome_tint) ==
+             std::tie(o.treat_as_point, o.has_angle, o.has_shaping_cone,
+                      o.texture_file_path, o.shaping, o.is_animated,
+                      o.visibility, o.light_link_everything,
+                      o.textured_dome_tint);
+    }
+    bool operator!=(const RebuildKey& o) const { return !(*this == o); }
+  };
 
   TfToken type_id_;
   std::optional<RebuildKey> rebuild_key_;

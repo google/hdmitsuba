@@ -243,13 +243,13 @@ struct ParticleFieldSpec : public BaseSpec {
   bool opacities_dirty = true;
   bool sh_dirty = true;
 
-  bool attributes_dirty() const { return opacities_dirty || sh_dirty; }
+  bool AttributesDirty() const { return opacities_dirty || sh_dirty; }
 
   void FoldPendingFrom(const ParticleFieldSpec& prev) {
-    needs_rebuild |= prev.needs_rebuild;
     geometry_dirty |= prev.geometry_dirty;
     opacities_dirty |= prev.opacities_dirty;
     sh_dirty |= prev.sh_dirty;
+    BaseSpec::FoldPendingFrom(prev);
   }
 
   void MarkClean() {

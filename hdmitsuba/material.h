@@ -59,7 +59,7 @@ struct TranslatedMaterial {
   MeshAttributeRequests mesh_attributes;
 };
 
-TfTokenVector GetMaterialRenderContexts();
+const TfTokenVector& GetMaterialRenderContexts();
 HdMaterialNetwork2 ConvertMaterialSchema(const HdMaterialSchema& schema);
 
 // Returns `{connection, priority}` (higher = higher priority across

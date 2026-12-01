@@ -234,7 +234,7 @@ constexpr std::string_view kInstancePrefix = "instance_";
 template <typename Float, typename Spectrum>
 void SetTransform(mitsuba::Shape<Float, Spectrum>* instance,
                   const MotionTransform& transform) {
-  TraversalCallback cb("", nullptr, /*recurse_objects=*/transform.IsAnimated());
+  TraversalCallback cb(/*recurse_objects=*/transform.IsAnimated());
   instance->traverse(&cb);
   PrimTranslator<Float, Spectrum>::SetTransformParameter(cb, transform);
   instance->parameters_changed({"to_world"});
@@ -1073,7 +1073,7 @@ class SceneModel final : public SceneManager {
       }
       bool has_in_place_update = false;
       if constexpr (std::is_same_v<SpecType, ParticleFieldSpec>) {
-        has_in_place_update = spec.geometry_dirty || spec.attributes_dirty();
+        has_in_place_update = spec.geometry_dirty || spec.AttributesDirty();
       }
       if (spec.needs_rebuild || spec.dirty_bits != 0 || needs_bsdf_update ||
           has_in_place_update) {
@@ -1748,7 +1748,7 @@ class SceneModel final : public SceneManager {
                   "UpdateParticleFieldInPlace: %s (geometry: %d, "
                   "attributes: %d)\n",
                   spec->id.GetText(), spec->geometry_dirty,
-                  spec->attributes_dirty());
+                  spec->AttributesDirty());
           PrimTranslator::UpdateParticleFieldInPlace(it->second.get(), *spec);
         },
         [&](ParticleFieldSpec* spec, mitsuba::ref<Shape>& res) {

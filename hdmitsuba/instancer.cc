@@ -29,7 +29,6 @@
 #include <pxr/imaging/hd/instancerTopologySchema.h>
 #include <pxr/imaging/hd/primvarsSchema.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
-#include <pxr/imaging/hd/sceneIndex.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/imaging/hd/xformSchema.h>
 #include <pxr/pxr.h>
@@ -73,15 +72,10 @@ VtMatrix4dArray HdMitsubaInstancer::ComputeInstanceTransformsAtTime(
   static const HdDataSourceLocator transform_locator(
       HdXformSchema::GetSchemaToken(), HdXformSchemaTokens->matrix);
 
-  const SdfPath& instancer_id = GetId();
-  HdRenderIndex& render_index = GetDelegate()->GetRenderIndex();
-  HdSceneIndexBaseRefPtr scene_index = render_index.GetTerminalSceneIndex();
-  if (!TF_VERIFY(scene_index)) {
-    return {};
-  }
-  HdSceneIndexPrim prim = scene_index->GetPrim(instancer_id);
+  HdContainerDataSourceHandle prim_source =
+      GetPrimDataSource(GetDelegate(), GetId());
   HdInstancerTopologySchema topology_schema =
-      HdInstancerTopologySchema::GetFromParent(prim.dataSource);
+      HdInstancerTopologySchema::GetFromParent(prim_source);
   VtIntArray instance_indices;
   if (topology_schema.IsDefined()) {
     instance_indices =
@@ -102,7 +96,7 @@ VtMatrix4dArray HdMitsubaInstancer::ComputeInstanceTransformsAtTime(
   VtQuatfArray instancer_rotations_qf;
 
   HdPrimvarsSchema primvars_schema =
-      HdPrimvarsSchema::GetFromParent(prim.dataSource);
+      HdPrimvarsSchema::GetFromParent(prim_source);
   if (primvars_schema.IsDefined()) {
     HdContainerDataSourceHandle primvars_container =
         primvars_schema.GetContainer();
@@ -132,7 +126,7 @@ VtMatrix4dArray HdMitsubaInstancer::ComputeInstanceTransformsAtTime(
   }
 
   GfMatrix4d instancer_transform = GetParam<GfMatrix4d>(
-      prim.dataSource, transform_locator, GfMatrix4d(1.0), time);
+      prim_source, transform_locator, GfMatrix4d(1.0), time);
 
   const size_t num_scales = instancer_scales.size();
   const size_t num_rotations = instancer_rotations.size();
@@ -192,7 +186,8 @@ VtMatrix4dArray HdMitsubaInstancer::ComputeInstanceTransformsAtTime(
   const SdfPath parent_instancer_id = GetParentId();
   if (!parent_instancer_id.IsEmpty()) {
     if (HdMitsubaInstancer* parent_instancer = static_cast<HdMitsubaInstancer*>(
-            render_index.GetInstancer(parent_instancer_id))) {
+            GetDelegate()->GetRenderIndex().GetInstancer(
+                parent_instancer_id))) {
       const VtMatrix4dArray parent_transforms =
           parent_instancer->ComputeInstanceTransformsAtTime(GetId(), time);
       if (!parent_transforms.empty()) {

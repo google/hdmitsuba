@@ -28,25 +28,6 @@ PXR_NAMESPACE_OPEN_SCOPE
 
 using mitsuba::Object;
 
-TraversalCallback::TraversalCallback(std::string_view prefix, Object* parent,
-                                     bool recurse_objects)
-    : prefix_(prefix), recurse_objects_(recurse_objects) {
-  if (parent != nullptr) {
-    hierarchy_.insert(parent);
-  }
-}
-
-TraversalCallback::TraversalCallback(
-    std::string_view prefix, Object* parent,
-    const absl::flat_hash_set<void*>& parent_hierarchy, bool recurse_objects)
-    : hierarchy_(parent_hierarchy),
-      prefix_(prefix),
-      recurse_objects_(recurse_objects) {
-  if (parent != nullptr) {
-    hierarchy_.insert(parent);
-  }
-}
-
 void TraversalCallback::put_value(std::string_view name, void* value,
                                   uint32_t /*flags*/,
                                   const std::type_info& type) {

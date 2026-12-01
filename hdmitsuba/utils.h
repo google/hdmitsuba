@@ -79,23 +79,6 @@ std::string ParseMitsubaVisibility(const VtValue& value,
 std::string GetShapeVisibility(const HdContainerDataSourceHandle& prim_source);
 
 template <typename T>
-T GetParam(const HdContainerDataSourceHandle& container, const TfToken& name,
-           const T& default_value = T()) {
-  if (!container) return default_value;
-  if (auto data_source = HdSampledDataSource::Cast(container->Get(name))) {
-    VtValue value = data_source->GetValue(0.0f);
-    if (value.IsHolding<T>()) {
-      return value.UncheckedGet<T>();
-    } else {
-      TF_WARN("GetParam type mismatch for '%s': expected %s, got %s (empty=%d)",
-              name.GetText(), TfType::Find<T>().GetTypeName().c_str(),
-              value.GetTypeName().c_str(), value.IsEmpty());
-    }
-  }
-  return default_value;
-}
-
-template <typename T>
 T GetParam(const HdContainerDataSourceHandle& container,
            const HdDataSourceLocator& locator, const T& default_value = T(),
            HdSampledDataSource::Time shutter_offset = 0.0f) {
@@ -105,15 +88,20 @@ T GetParam(const HdContainerDataSourceHandle& container,
     VtValue value = data_source->GetValue(shutter_offset);
     if (value.IsHolding<T>()) {
       return value.UncheckedGet<T>();
-    } else {
-      TF_WARN(
-          "GetParam type mismatch for locator '%s': expected %s, got %s "
-          "(empty=%d)",
-          locator.GetString().c_str(), TfType::Find<T>().GetTypeName().c_str(),
-          value.GetTypeName().c_str(), value.IsEmpty());
     }
+    TF_WARN(
+        "GetParam type mismatch for locator '%s': expected %s, got %s "
+        "(empty=%d)",
+        locator.GetString().c_str(), TfType::Find<T>().GetTypeName().c_str(),
+        value.GetTypeName().c_str(), value.IsEmpty());
   }
   return default_value;
+}
+
+template <typename T>
+T GetParam(const HdContainerDataSourceHandle& container, const TfToken& name,
+           const T& default_value = T()) {
+  return GetParam<T>(container, HdDataSourceLocator(name), default_value);
 }
 
 inline HdContainerDataSourceHandle GetPrimDataSource(

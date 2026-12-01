@@ -426,18 +426,14 @@ std::optional<TextureKey> ExtractTextureKey(const HdMaterialNetwork2& network,
                                             const TfToken& input_name,
                                             const TfToken& output_name) {
   const auto& parameters = node.parameters;
-  const TfToken& nodeTypeId = node.nodeTypeId;
+  const bool is_usd_uv = (node.nodeTypeId == TfToken("UsdUVTexture"));
+  if (!is_usd_uv && node.nodeTypeId != TfToken("mitsuba_bitmap")) {
+    return std::nullopt;
+  }
   std::string resolved_path;
-  if (nodeTypeId == TfToken("UsdUVTexture")) {
-    if (auto file_it = parameters.find(TfToken("file"));
-        file_it != parameters.end()) {
-      resolved_path = ResolvePathFromValue(file_it->second);
-    }
-  } else if (nodeTypeId == TfToken("mitsuba_bitmap")) {
-    if (auto filename_it = parameters.find(TfToken("filename"));
-        filename_it != parameters.end()) {
-      resolved_path = ResolvePathFromValue(filename_it->second);
-    }
+  if (auto file_it = parameters.find(TfToken(is_usd_uv ? "file" : "filename"));
+      file_it != parameters.end()) {
+    resolved_path = ResolvePathFromValue(file_it->second);
   }
   if (resolved_path.empty()) {
     return std::nullopt;
@@ -455,7 +451,7 @@ std::optional<TextureKey> ExtractTextureKey(const HdMaterialNetwork2& network,
 
   TextureKey key;
   key.filename = std::move(resolved_path);
-  if (nodeTypeId == TfToken("UsdUVTexture")) {
+  if (is_usd_uv) {
     key.channel = UsdUVTextureChannel(output_name);
     auto get_str = [&](const TfToken& k) {
       std::string s;
@@ -489,7 +485,7 @@ std::optional<TextureKey> ExtractTextureKey(const HdMaterialNetwork2& network,
 
     std::tie(key.scale, key.bias) =
         UsdUVTextureScaleBias(node, input_name, key.channel);
-  } else if (nodeTypeId == TfToken("mitsuba_bitmap")) {
+  } else {
     // Each setter returns false if `v` does not hold the expected type.
     auto set_as = [](const VtValue& v, auto& dst) {
       using T = std::decay_t<decltype(dst)>;
