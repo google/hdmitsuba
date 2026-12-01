@@ -16,7 +16,7 @@
 
 This module provides functionality to convert Mitsuba BSDF descriptions
 (in dictionary format) into USD shader networks. This is useful to
-create USD stages that use specific Mituba BSDFs & textures.
+create USD stages that use specific Mitsuba BSDFs & textures.
 """
 
 from __future__ import annotations
@@ -53,7 +53,6 @@ MI_TO_USD_PRINCIPLED_RENAMING = {
 
 _USD_INPUT_TYPES = {
     'diffuseColor': Sdf.ValueTypeNames.Color3f,
-    'emissiveColor': Sdf.ValueTypeNames.Color3f,
     'roughness': Sdf.ValueTypeNames.Float,
     'clearcoat': Sdf.ValueTypeNames.Float,
     'clearcoatRoughness': Sdf.ValueTypeNames.Float,
@@ -61,7 +60,6 @@ _USD_INPUT_TYPES = {
     'specular': Sdf.ValueTypeNames.Float,
     'ior': Sdf.ValueTypeNames.Float,
     'opacity': Sdf.ValueTypeNames.Float,
-    'normal': Sdf.ValueTypeNames.Normal3f,
 }
 
 
@@ -107,12 +105,11 @@ def _add_texture_to_shader(
     output_channel: str,
     texture_path: str,
 ) -> UsdShade.Shader:
-  """Creates and connects a texture sampler network to a given shader input.
+  """Creates and connects a UsdUVTexture sampler to a given shader input.
 
-  This helper function sets up a UsdPrimvarReader_float2 to read UV
-  coordinates and a UsdUVTexture sampler to read the texture file. It then
-  connects the appropriate output channel (e.g., 'rgb', 'r') of the texture
-  sampler to the specified input on the main shader.
+  This helper function sets up a UsdUVTexture sampler to read the texture file
+  and connects the appropriate output channel (e.g., 'rgb', 'r') to the
+  specified input on the main shader.
 
   Args:
       shader: The shader to which the texture will be connected.
@@ -181,50 +178,29 @@ def _convert_mitsuba_node_to_usd(
       child_type = _resolve_node_type(child_node, child_dict)
       if child_type == mi.ObjectType.Texture:
         is_color = key not in MI_SINGLE_CHANNEL_PROPERTY
-        output_channel = 'rgb' if is_color else 'r'
+        output_name = 'rgb' if is_color else 'r'
         if child_node.props.plugin_name() == 'bitmap':
-          texture_path = child_node.props['filename']
-          _add_texture_to_shader(shader, key, output_channel, texture_path)
-        else:
-          output_type = (
-              Sdf.ValueTypeNames.Float3
-              if is_color
-              else Sdf.ValueTypeNames.Float
+          _add_texture_to_shader(
+              shader, key, output_name, child_node.props['filename']
           )
-          tex_shader_path = material_path.AppendPath(key)
-          tex_shader = UsdShade.Shader.Define(stage, tex_shader_path)
-          _convert_mitsuba_node_to_usd(
-              stage,
-              tex_shader_path,
-              tex_shader,
-              state,
-              child_node,
-              child_dict,
-          )
-          if is_color:
-            tex_shader.CreateOutput('rgb', Sdf.ValueTypeNames.Float3)
-          else:
-            tex_shader.CreateOutput('r', Sdf.ValueTypeNames.Float)
-
-          shader.CreateInput(key, output_type).ConnectToSource(
-              tex_shader.ConnectableAPI(), output_channel
-          )
-      elif child_type in _SUPPORTED_CHILD_OBJECT_TYPES:
-        child_shader_path = material_path.AppendPath(key)
-        child_shader = UsdShade.Shader.Define(stage, child_shader_path)
-        _convert_mitsuba_node_to_usd(
-            stage,
-            child_shader_path,
-            child_shader,
-            state,
-            child_node,
-            child_dict,
+          continue
+        output_type = (
+            Sdf.ValueTypeNames.Float3 if is_color else Sdf.ValueTypeNames.Float
         )
-        child_shader.CreateOutput('out', Sdf.ValueTypeNames.Token)
-        child_input = shader.CreateInput(key, Sdf.ValueTypeNames.Token)
-        child_input.ConnectToSource(child_shader.ConnectableAPI(), 'out')
+      elif child_type in _SUPPORTED_CHILD_OBJECT_TYPES:
+        output_name = 'out'
+        output_type = Sdf.ValueTypeNames.Token
       else:
         raise ValueError(f'Unsupported child object type: {child_type}')
+      child_shader_path = material_path.AppendPath(key)
+      child_shader = UsdShade.Shader.Define(stage, child_shader_path)
+      _convert_mitsuba_node_to_usd(
+          stage, child_shader_path, child_shader, state, child_node, child_dict
+      )
+      child_shader.CreateOutput(output_name, output_type)
+      shader.CreateInput(key, output_type).ConnectToSource(
+          child_shader.ConnectableAPI(), output_name
+      )
     else:
       if key == 'filename' and isinstance(prop_val, str):
         sdf_type, sdf_val = (
@@ -233,8 +209,7 @@ def _convert_mitsuba_node_to_usd(
         )
       else:
         sdf_type, sdf_val = _get_sdf_type_and_value(prop_val)
-      if sdf_type:
-        shader.CreateInput(key, sdf_type).Set(sdf_val)
+      shader.CreateInput(key, sdf_type).Set(sdf_val)
 
 
 def add_mitsuba_shader(
@@ -280,7 +255,6 @@ def _parse_mi_node_to_usd_preview(
     mi_node: Any,
     mi_state: Any,
     usd_shader: UsdShade.Shader,
-    stage: Usd.Stage,
     base_path: Sdf.Path,
 ) -> None:
   """Recursive helper to parse a Mitsuba node and populate a UsdPreviewSurface.
@@ -289,7 +263,6 @@ def _parse_mi_node_to_usd_preview(
     mi_node: The current Mitsuba node (from mi.parser.State).
     mi_state: The Mitsuba parser state (for resolving references).
     usd_shader: The UsdPreviewSurface shader to populate.
-    stage: The Usd.Stage to define new nodes on.
     base_path: The Sdf.Path of the main shader (for scoping child nodes).
   """
   inverse_renaming = MI_TO_USD_PRINCIPLED_RENAMING
@@ -309,7 +282,7 @@ def _parse_mi_node_to_usd_preview(
           f"'{plugin_name}' at {base_path} misses nested BSDF or texture"
       )
     _parse_mi_node_to_usd_preview(
-        nested_bsdf_node, mi_state, usd_shader, stage, base_path
+        nested_bsdf_node, mi_state, usd_shader, base_path
     )
     if normal_tex_node.props.plugin_name() != 'bitmap':
       raise ValueError(f'Unsupported {plugin_name} texture type at {base_path}')
@@ -363,7 +336,7 @@ def _parse_mi_node_to_usd_preview(
         )
       else:
         raise ValueError(
-            f"Warning: Unsupported texture type for '{mi_name}' at {base_path}"
+            f"Unsupported texture type for '{mi_name}' at {base_path}"
         )
     elif prop_type == mi.Properties.Type.Color:
       usd_input = usd_shader.CreateInput(usd_name, usd_type)
@@ -389,8 +362,8 @@ def _parse_mi_node_to_usd_preview(
 
 def add_mitsuba_shader_as_usd_preview_surface(
     stage: Usd.Stage,
+    path: Sdf.Path,
     bsdf_dict: dict[str, Any],
-    prim_path: Sdf.Path,
     displacement_texture: str | None = None,
 ) -> UsdShade.Shader:
   """Converts a Mitsuba BSDF dictionary to a UsdPreviewSurface shader.
@@ -401,25 +374,24 @@ def add_mitsuba_shader_as_usd_preview_surface(
 
   Args:
       stage: The Usd.Stage to define the shader on.
+      path: The Sdf.Path to create the UsdPreviewSurface shader at.
       bsdf_dict: The Mitsuba BSDF dictionary.
-      prim_path: The Sdf.Path to create the UsdPreviewSurface shader at.
       displacement_texture: Optional path to a displacement texture.
 
   Returns:
-      The created UsdShade.Shader (UsdPreviewSurface) or None if failed.
+      The created UsdShade.Shader (UsdPreviewSurface).
   """
   config = mi.parser.ParserConfig('scalar_rgb')
   state = mi.parser.parse_dict(config, bsdf_dict)
   root_node = state.root
   if root_node.type != mi.ObjectType.BSDF:
     raise ValueError(
-        f'Error: Root object in dict at {prim_path} is not a BSDF (got'
-        f' {root_node.type}).'
+        f'Root object in dict at {path} is not a BSDF (got {root_node.type}).'
     )
 
-  shader = UsdShade.Shader.Define(stage, prim_path)
+  shader = UsdShade.Shader.Define(stage, path)
   shader.CreateIdAttr('UsdPreviewSurface')
-  _parse_mi_node_to_usd_preview(root_node, state, shader, stage, prim_path)
+  _parse_mi_node_to_usd_preview(root_node, state, shader, path)
   if displacement_texture is not None:
     _add_texture_to_shader(shader, 'displacement', 'r', displacement_texture)
   return shader

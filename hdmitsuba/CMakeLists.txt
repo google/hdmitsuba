@@ -60,6 +60,15 @@ target_include_directories(hdMitsuba PUBLIC
   ${HDMITSUBA_COMMON_INCLUDES}
 )
 
+set(_mitsuba_libs
+  ${MITSUBA_LIBRARY}
+  ${DRJIT_CORE_LIBRARY}
+  ${NANOTHREAD_LIBRARY}
+)
+if(MITSUBA_HAS_AD)
+  list(APPEND _mitsuba_libs ${DRJIT_EXTRA_LIBRARY})
+endif()
+
 # Link dependencies
 # We try to use targets, fallback to variables if needed (especially for OpenSubdiv)
 target_link_libraries(hdMitsuba
@@ -95,14 +104,8 @@ target_link_libraries(hdMitsuba
     absl::synchronization
     hio
     sdr
-    ${MITSUBA_LIBRARY}
-    ${DRJIT_CORE_LIBRARY}
-    ${NANOTHREAD_LIBRARY}
+    ${_mitsuba_libs}
 )
-
-if(MITSUBA_HAS_AD)
-  target_link_libraries(hdMitsuba PRIVATE ${DRJIT_EXTRA_LIBRARY})
-endif()
 
 # OpenSubdiv handling
 # Try to use standard CMake targets if they exist (usually defined by modern FindOpenSubdiv)
@@ -156,20 +159,11 @@ file(COPY resources/curve.txt DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/resources)
 nanobind_add_module(hdmitsuba_ext
   hdmitsuba_ext.cc
 )
-target_include_directories(hdmitsuba_ext PRIVATE
-  ${HDMITSUBA_COMMON_INCLUDES}
-)
 target_link_libraries(hdmitsuba_ext PRIVATE
   hdMitsuba
-  usd
   usdSkel
-  ${MITSUBA_LIBRARY}
-  ${DRJIT_CORE_LIBRARY}
-  ${NANOTHREAD_LIBRARY}
+  ${_mitsuba_libs}
 )
-if(MITSUBA_HAS_AD)
-  target_link_libraries(hdmitsuba_ext PRIVATE ${DRJIT_EXTRA_LIBRARY})
-endif()
 set_target_properties(hdmitsuba_ext PROPERTIES
   INSTALL_RPATH "${PLATFORM_ORIGIN}/../../../plugin/usd;${PLATFORM_ORIGIN}/../../../lib"
 )
@@ -179,22 +173,12 @@ if(HDMITSUBA_BUILD_TESTS)
   # Helper function to define a test
   function(add_hdmitsuba_test Name Source)
     add_executable(${Name} ${Source})
-    target_include_directories(${Name} PRIVATE
-      ${HDMITSUBA_COMMON_INCLUDES}
-    )
     target_link_libraries(${Name} PRIVATE
       hdMitsuba
       gtest_main
       gmock
-      usdImaging
-      usd
-      ${MITSUBA_LIBRARY}
-      ${DRJIT_CORE_LIBRARY}
-      ${NANOTHREAD_LIBRARY}
+      ${_mitsuba_libs}
     )
-    if(MITSUBA_HAS_AD)
-      target_link_libraries(${Name} PRIVATE ${DRJIT_EXTRA_LIBRARY})
-    endif()
     if(Houdini_FOUND AND HOUDINI_TCMALLOC_LIBRARY)
       target_link_libraries(${Name} PRIVATE "${HOUDINI_TCMALLOC_LIBRARY}")
     endif()

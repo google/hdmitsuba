@@ -51,13 +51,12 @@ def _parse_aov_var(
     return None
 
   var_name = var_prim.GetName()
-  data_type = render_var.GetDataTypeAttr().Get()
   source_name = render_var.GetSourceNameAttr().Get()
   source_name = _AOV_ALIASES.get(source_name, source_name)
   if source_name not in _SUPPORTED_AOVS:
     Tf.Warn(
-        f'  [Var] Name: {var_name} | Type: {data_type} |'
-        f' Source: {source_name} (unsupported, skipping)'
+        f"Unsupported render var '{var_name}' (source '{source_name}');"
+        ' skipping.'
     )
     return None
 

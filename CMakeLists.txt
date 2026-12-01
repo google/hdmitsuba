@@ -183,6 +183,7 @@ execute_process(
   RESULT_VARIABLE PYTHON_RESULT
 )
 
+set(MITSUBA_HAS_AD FALSE)
 if(NOT PYTHON_RESULT EQUAL 0)
   message(WARNING "Could not query mitsuba variants using Python (Result: ${PYTHON_RESULT}, Error: ${PYTHON_ERRORS}). Using fallback compile definitions.")
   add_compile_definitions(
@@ -193,6 +194,8 @@ if(NOT PYTHON_RESULT EQUAL 0)
   if(APPLE)
     add_compile_definitions(MI_ENABLE_METAL=1)
   endif()
+  # Fallback: assume AD is enabled to be safe
+  set(MITSUBA_HAS_AD TRUE)
 else()
   set(HAS_JIT_VARIANT FALSE)
   if(MITSUBA_VARIANTS_LIST MATCHES "cuda_")
@@ -213,19 +216,11 @@ else()
   if(HAS_JIT_VARIANT)
     add_compile_definitions(MI_ENABLE_JIT=1)
   endif()
-  # Embree is typically enabled in mitsuba3
-  add_compile_definitions(MI_ENABLE_EMBREE=1)
-endif()
-
-# Determine if Mitsuba has AD variants enabled
-set(MITSUBA_HAS_AD FALSE)
-if(PYTHON_RESULT EQUAL 0)
   if(MITSUBA_VARIANTS_LIST MATCHES "ad_")
     set(MITSUBA_HAS_AD TRUE)
   endif()
-else()
-  # Fallback: assume AD is enabled to be safe
-  set(MITSUBA_HAS_AD TRUE)
+  # Embree is typically enabled in mitsuba3
+  add_compile_definitions(MI_ENABLE_EMBREE=1)
 endif()
 
 if(MITSUBA_HAS_AD)

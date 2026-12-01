@@ -104,26 +104,16 @@ def usd_to_mitsuba(
   if image_size is None:
     image_size = (512, int(dr.round(512 * aperture_y / aperture_x)))
 
-  if prim.GetAttribute('mitsuba:sensor:type').Get():
-    sensor_dict = util.extract_nested_dict(prim, 'mitsuba:sensor:')
+  if prim.GetAttribute('mitsuba:sensor:type').Get(time):
+    sensor_dict = util.extract_nested_dict(prim, 'mitsuba:sensor:', time)
     sensor_dict.pop('shape', None)
     # Irradiancemeter sensors cannot have a transform.
     if sensor_dict.get('type') != 'irradiancemeter':
       sensor_dict['to_world'] = world_transform
-    film_dict = sensor_dict.setdefault('film', {})
-    assert isinstance(film_dict, dict)
-    film_dict.setdefault('type', 'hdrfilm')
-    film_dict.setdefault('width', image_size[0])
-    film_dict.setdefault('height', image_size[1])
   else:
     sensor_dict = {
         'type': 'perspective',
         'to_world': world_transform,
-        'film': {
-            'type': 'hdrfilm',
-            'width': image_size[0],
-            'height': image_size[1],
-        },
     }
     focal_length = camera.GetFocalLengthAttr().Get(time)
     f_stop = camera.GetFStopAttr().Get(time)
@@ -158,17 +148,19 @@ def usd_to_mitsuba(
     if filter_type := prim.GetAttribute(
         'mitsuba:sensor:film:pixel_filter:type'
     ).Get(time):
-      sensor_dict['film']['pixel_filter'] = {'type': filter_type}
+      sensor_dict['film'] = {'pixel_filter': {'type': filter_type}}
 
-  film_dict = sensor_dict['film']
+  film_dict = sensor_dict.setdefault('film', {})
   assert isinstance(film_dict, dict)
+  film_dict.setdefault('type', 'hdrfilm')
+  film_dict.setdefault('width', image_size[0])
+  film_dict.setdefault('height', image_size[1])
 
   # Apply crop window if present in render settings
   if render_settings:
     ndc_attr = render_settings.GetDataWindowNDCAttr()
     if ndc_attr.HasAuthoredValue():
       ndc = ndc_attr.Get(time)
-      ndc = tuple(ndc)
       if ndc != (0.0, 0.0, 1.0, 1.0):
         width, height = image_size
         xmin, ymin, xmax, ymax = ndc
@@ -195,8 +187,7 @@ def usd_to_mitsuba(
     sampler_dict = util.extract_nested_dict(
         render_settings.GetPrim(), 'mitsuba:sampler:', time
     )
-  if not sampler_dict.get('type'):
-    sampler_dict['type'] = 'independent'
+  sampler_dict.setdefault('type', 'independent')
   sampler_dict.setdefault('sample_count', _DEFAULT_SAMPLE_COUNT)
   sensor_dict['sampler'] = sampler_dict
 
