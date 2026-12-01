@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -77,23 +78,22 @@ class SceneManager {
   virtual mitsuba::Object* GetScene() = 0;
 
   void TransferSpecsFrom(SceneManager& other) {
-    material_specs_ = std::move(other.material_specs_);
-    mesh_specs_ = std::move(other.mesh_specs_);
-    curve_specs_ = std::move(other.curve_specs_);
-    particle_field_specs_ = std::move(other.particle_field_specs_);
-    light_specs_ = std::move(other.light_specs_);
-    camera_specs_ = std::move(other.camera_specs_);
-    for (auto& [_, spec] : material_specs_) spec.needs_rebuild = true;
-    for (auto& [_, spec] : mesh_specs_) spec.needs_rebuild = true;
-    for (auto& [_, spec] : curve_specs_) spec.needs_rebuild = true;
-    for (auto& [_, spec] : particle_field_specs_) spec.needs_rebuild = true;
-    for (auto& [_, spec] : light_specs_) spec.needs_rebuild = true;
-    for (auto& [_, spec] : camera_specs_) spec.needs_rebuild = true;
+    auto transfer = [](auto& dst, auto& src) {
+      dst = std::move(src);
+      for (auto& [_, spec] : dst) spec.needs_rebuild = true;
+    };
+    transfer(material_specs_, other.material_specs_);
+    transfer(mesh_specs_, other.mesh_specs_);
+    transfer(curve_specs_, other.curve_specs_);
+    transfer(particle_field_specs_, other.particle_field_specs_);
+    transfer(light_specs_, other.light_specs_);
+    transfer(camera_specs_, other.camera_specs_);
     shape_sensors_dirty_ = !camera_specs_.empty();
     has_pending_commits_ = true;
   }
 
-  static SceneManager* CreateSceneManager(const std::string& variant);
+  static std::unique_ptr<SceneManager> CreateSceneManager(
+      const std::string& variant);
 
  protected:
   absl::flat_hash_map<SdfPath, MaterialSpec, SdfPath::Hash> material_specs_;

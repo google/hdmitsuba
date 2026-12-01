@@ -51,10 +51,7 @@
 
 PXR_NAMESPACE_OPEN_SCOPE
 
-namespace dr = drjit;
-
-template <typename Float, typename Spectrum>
-struct JITInputs {
+struct JitInputs {
   std::vector<uint32_t> flat_indices;
   std::vector<uint8_t> layout;
 
@@ -72,11 +69,11 @@ struct JITInputs {
 
 // Gathers all JIT variables from the scene, sensor, and integrator.
 template <typename Float, typename Spectrum>
-JITInputs<Float, Spectrum> GatherAllJitInputs(
-    mitsuba::Scene<Float, Spectrum>* scene,
-    mitsuba::Sensor<Float, Spectrum>* sensor,
-    mitsuba::Integrator<Float, Spectrum>* integrator) {
-  JITInputs<Float, Spectrum> inputs;
+JitInputs GatherAllJitInputs(mitsuba::Scene<Float, Spectrum>* scene,
+                             mitsuba::Sensor<Float, Spectrum>* sensor,
+                             mitsuba::Integrator<Float, Spectrum>* integrator) {
+  namespace dr = drjit;
+  JitInputs inputs;
 
   if constexpr (dr::is_jit_v<Float>) {
     enum class Tag : uint8_t {
@@ -96,7 +93,7 @@ JITInputs<Float, Spectrum> GatherAllJitInputs(
     };
 
     struct CollectPayload {
-      JITInputs<Float, Spectrum>* inputs;
+      JitInputs* inputs;
       absl::flat_hash_map<uint32_t, uint32_t> slot_of_index;
       absl::flat_hash_map<dr::TraversableBase*, uint32_t> visited_objects;
       std::vector<VarMeta> var_metas;
@@ -243,7 +240,7 @@ JITInputs<Float, Spectrum> GatherAllJitInputs(
 template <typename Float, typename Spectrum>
 class FrozenRender {
  public:
-  using TensorXf = dr::Tensor<mitsuba::DynamicBuffer<Float>>;
+  using TensorXf = drjit::Tensor<mitsuba::DynamicBuffer<Float>>;
 
   explicit FrozenRender(JitBackend backend) : backend_(backend) {}
 
@@ -258,6 +255,7 @@ class FrozenRender {
                   mitsuba::Sensor<Float, Spectrum>* sensor,
                   mitsuba::Integrator<Float, Spectrum>* integrator,
                   uint32_t sample_index, uint32_t samples_to_render) {
+    namespace dr = drjit;
     if constexpr (!dr::is_jit_v<Float>) {
       return integrator->render(scene, sensor, sample_index, samples_to_render,
                                 true, true);
@@ -347,7 +345,7 @@ class FrozenRender {
 
   struct CachedRecording {
     std::unique_ptr<Recording, Deleter> recording;
-    dr::vector<size_t> output_shape;
+    drjit::vector<size_t> output_shape;
     CacheKey key;
     std::vector<uint8_t> recorded_layout;
   };
@@ -369,7 +367,7 @@ PXR_NAMESPACE_OPEN_SCOPE
 template <typename Float, typename Spectrum>
 class FrozenRender {
  public:
-  using TensorXf = dr::Tensor<mitsuba::DynamicBuffer<Float>>;
+  using TensorXf = drjit::Tensor<mitsuba::DynamicBuffer<Float>>;
 
   template <typename T>
   FrozenRender(T&&) {}

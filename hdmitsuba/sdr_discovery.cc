@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include <absl/base/no_destructor.h>
 #include <pxr/base/tf/staticTokens.h>
 #include <pxr/base/tf/stringUtils.h>
 #include <pxr/pxr.h>
@@ -37,7 +38,7 @@ class SdrMitsubaDiscoveryPlugin : public SdrDiscoveryPlugin {
     SdrShaderNodeDiscoveryResultVec ret;
 
     // TODO: Dynamically discover all Mitsuba plugins.
-    static const std::vector<std::string>* nodes = new std::vector<std::string>{
+    static const absl::NoDestructor<std::vector<std::string>> nodes({
         "blendbsdf",
         "bumpmap",
         "conductor",
@@ -83,7 +84,7 @@ class SdrMitsubaDiscoveryPlugin : public SdrDiscoveryPlugin {
         "blendphase",
         "sggx",
         "tabphase",
-    };
+    });
     ret.reserve(nodes->size());
     for (const auto& node : *nodes) {
       std::string mitsuba_id = "mitsuba_" + node;
@@ -95,7 +96,7 @@ class SdrMitsubaDiscoveryPlugin : public SdrDiscoveryPlugin {
   }
 
   const SdrStringVec& GetSearchURIs() const override {
-    static const SdrStringVec* result = new SdrStringVec{"<built-in>"};
+    static const absl::NoDestructor<SdrStringVec> result({"<built-in>"});
     return *result;
   }
 };

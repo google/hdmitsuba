@@ -66,61 +66,54 @@ TF_DEFINE_PUBLIC_TOKENS(HdMitsubaRenderSettingsTokens,
                         HDMITSUBA_RENDER_SETTINGS_TOKENS);
 
 const TfTokenVector& HdMitsubaRenderDelegate::GetSupportedRprimTypes() const {
-  static const TfTokenVector* kSupportedRprimTypes =
+  static const absl::NoDestructor<TfTokenVector> kSupportedRprimTypes(
       HdMitsubaConfig::GetInstance().tessellate_implicit_surfaces
-          ? new TfTokenVector{HdPrimTypeTokens->mesh,
-                              HdPrimTypeTokens->basisCurves,
-                              HdPrimTypeTokens->particleField,
-                              HdPrimTypeTokens->points}
-          : new TfTokenVector{
-                HdPrimTypeTokens->mesh,          HdPrimTypeTokens->basisCurves,
-                HdPrimTypeTokens->particleField, HdPrimTypeTokens->sphere,
-                HdPrimTypeTokens->cylinder,      HdPrimTypeTokens->points};
+          ? TfTokenVector{HdPrimTypeTokens->mesh, HdPrimTypeTokens->basisCurves,
+                          HdPrimTypeTokens->particleField,
+                          HdPrimTypeTokens->points}
+          : TfTokenVector{HdPrimTypeTokens->mesh, HdPrimTypeTokens->basisCurves,
+                          HdPrimTypeTokens->particleField,
+                          HdPrimTypeTokens->sphere, HdPrimTypeTokens->cylinder,
+                          HdPrimTypeTokens->points});
   return *kSupportedRprimTypes;
 }
 
 const TfTokenVector& HdMitsubaRenderDelegate::GetSupportedSprimTypes() const {
-  static const TfTokenVector* kSupportedSprimTypes = new TfTokenVector{
-      HdPrimTypeTokens->camera,         HdPrimTypeTokens->sphereLight,
-      HdPrimTypeTokens->domeLight,      HdPrimTypeTokens->distantLight,
-      HdPrimTypeTokens->rectLight,      HdPrimTypeTokens->diskLight,
-      HdPrimTypeTokens->cylinderLight,  HdPrimTypeTokens->material,
+  static const absl::NoDestructor<TfTokenVector> kSupportedSprimTypes({
+      HdPrimTypeTokens->camera,
+      HdPrimTypeTokens->sphereLight,
+      HdPrimTypeTokens->domeLight,
+      HdPrimTypeTokens->distantLight,
+      HdPrimTypeTokens->rectLight,
+      HdPrimTypeTokens->diskLight,
+      HdPrimTypeTokens->cylinderLight,
+      HdPrimTypeTokens->material,
       HdPrimTypeTokens->extComputation,
-  };
+  });
   return *kSupportedSprimTypes;
 }
 
 const TfTokenVector& HdMitsubaRenderDelegate::GetSupportedBprimTypes() const {
-  static const TfTokenVector* kSupportedBprimTypes = new TfTokenVector{
+  static const absl::NoDestructor<TfTokenVector> kSupportedBprimTypes({
       HdPrimTypeTokens->renderBuffer,
       HdPrimTypeTokens->renderSettings,
-  };
+  });
   return *kSupportedBprimTypes;
 }
 
-HdMitsubaRenderDelegate::HdMitsubaRenderDelegate() : HdRenderDelegate() {
-  Initialize();
-}
+HdMitsubaRenderDelegate::HdMitsubaRenderDelegate()
+    : HdMitsubaRenderDelegate(HdRenderSettingsMap()) {}
 
 HdMitsubaRenderDelegate::HdMitsubaRenderDelegate(
     const HdRenderSettingsMap& settingsMap)
     : HdRenderDelegate(settingsMap) {
-  Initialize();
-  for (const auto& [key, _] : settingsMap) {
-    delegate_settings_.insert(key);
-  }
-}
-
-HdMitsubaRenderDelegate::~HdMitsubaRenderDelegate() = default;
-
-void HdMitsubaRenderDelegate::Initialize() {
   // Initialize the settings and settings descriptors.
   const HdMitsubaConfig& config = HdMitsubaConfig::GetInstance();
   setting_descriptors_ = {
       {"Variant", HdMitsubaRenderSettingsTokens->variant,
        VtValue(config.variant)},
       {"Samples Per Pixel", HdMitsubaRenderSettingsTokens->sampler_sample_count,
-       VtValue(128)},
+       VtValue(kDefaultSampleCount)},
       {"Seed", HdMitsubaRenderSettingsTokens->seed, VtValue(0)},
       {"Interactive Samples Per Pass",
        HdMitsubaRenderSettingsTokens->interactive_samples_per_pass, VtValue(1)},
@@ -132,21 +125,24 @@ void HdMitsubaRenderDelegate::Initialize() {
        VtValue(true)},
       {"Enable Kernel Freezing",
        HdMitsubaRenderSettingsTokens->use_kernel_freezing,
-       VtValue(config.use_kernel_freezing != 0)},
+       VtValue(config.use_kernel_freezing)},
       {"Enable Denoising (OptiX on CUDA, OIDN on Metal/CPU)",
        HdMitsubaRenderSettingsTokens->denoise, VtValue(false)},
   };
   _PopulateDefaultSettings(setting_descriptors_);
 
-  current_variant_ =
-      GetRenderSetting(HdMitsubaRenderSettingsTokens->variant)
-          .Cast<std::string>()
-          .GetWithDefault<std::string>(HdMitsubaConfig::GetInstance().variant);
-  scene_impl_ = std::unique_ptr<SceneManager>(
-      SceneManager::CreateSceneManager(current_variant_));
+  current_variant_ = GetRenderSetting(HdMitsubaRenderSettingsTokens->variant)
+                         .Cast<std::string>()
+                         .GetWithDefault<std::string>(config.variant);
+  scene_impl_ = SceneManager::CreateSceneManager(current_variant_);
   render_param_ = std::make_unique<HdMitsubaRenderParam>(scene_impl_.get());
   settings_dirty_ = true;
+  for (const auto& [key, _] : settingsMap) {
+    delegate_settings_.insert(key);
+  }
 }
+
+HdMitsubaRenderDelegate::~HdMitsubaRenderDelegate() = default;
 
 HdRprim* HdMitsubaRenderDelegate::CreateRprim(const TfToken& typeId,
                                               const SdfPath& rprimId) {
@@ -194,7 +190,7 @@ void HdMitsubaRenderDelegate::DestroySprim(HdSprim* sPrim) { delete sPrim; }
 HdBprim* HdMitsubaRenderDelegate::CreateBprim(const TfToken& typeId,
                                               const SdfPath& bprimId) {
   TF_DEBUG(HDMITSUBA_LIFECYCLE)
-      .Msg("CreateBprim: %s %s\n", typeId.GetText(), bprimId.GetText());
+      .Msg("CreateBprim: %s %s\n", bprimId.GetText(), typeId.GetText());
   if (typeId == HdPrimTypeTokens->renderBuffer) {
     return new HdMitsubaRenderBuffer(bprimId);
   } else if (typeId == HdPrimTypeTokens->renderSettings) {
@@ -265,11 +261,8 @@ void HdMitsubaRenderDelegate::CommitResources(HdChangeTracker* /*tracker*/) {
             "Mitsuba variant changed from '%s' to '%s'. Recreating "
             "SceneManager.\n",
             current_variant_.c_str(), target_variant.c_str());
-    auto new_scene = std::unique_ptr<SceneManager>(
-        SceneManager::CreateSceneManager(target_variant));
-    if (scene_impl_) {
-      new_scene->TransferSpecsFrom(*scene_impl_);
-    }
+    auto new_scene = SceneManager::CreateSceneManager(target_variant);
+    new_scene->TransferSpecsFrom(*scene_impl_);
     scene_impl_ = std::move(new_scene);
     render_param_->SetScene(scene_impl_.get());
     current_variant_ = target_variant;
@@ -338,11 +331,9 @@ VtValue HdMitsubaRenderDelegate::ResolveSetting(const TfToken& key) const {
 
 VtDictionary HdMitsubaRenderDelegate::GetRenderStats() const {
   VtDictionary stats;
-  if (scene_impl_) {
-    stats[HdPerfTokens->numCompletedSamples.GetString()] =
-        scene_impl_->GetCurrentSampleCount();
-    stats["totalSamples"] = scene_impl_->GetTargetSampleCount();
-  }
+  stats[HdPerfTokens->numCompletedSamples.GetString()] =
+      scene_impl_->GetCurrentSampleCount();
+  stats["totalSamples"] = scene_impl_->GetTargetSampleCount();
   return stats;
 }
 
@@ -372,55 +363,53 @@ const MitsubaAovSpec* FindMitsubaAovSpec(const TfToken& name) {
       absl::flat_hash_map<TfToken, MitsubaAovSpec, TfToken::HashFunctor>>
       kAovSpecs({
           {HdAovTokens->color,
-           {"", 4, HdFormatFloat32Vec4, VtValue(GfVec4f(0.0f))}},
-          {TfToken("raw"),
-           {"", 3, HdFormatFloat32Vec3, VtValue(GfVec3f(0.0f))}},
-          {HdAovTokens->depth,
-           {"depth:depth", 1, HdFormatFloat32, VtValue(1.0f)}},
+           {"", HdFormatFloat32Vec4, VtValue(GfVec4f(0.0f))}},
+          {TfToken("raw"), {"", HdFormatFloat32Vec3, VtValue(GfVec3f(0.0f))}},
+          {HdAovTokens->depth, {"depth:depth", HdFormatFloat32, VtValue(1.0f)}},
           {HdAovTokens->primId,
-           {"primId:shape_index", 1, HdFormatInt32, VtValue(-1)}},
+           {"primId:shape_index", HdFormatInt32, VtValue(-1)}},
           {TfToken("shape_index"),
-           {"shape_index:shape_index", 1, HdFormatInt32, VtValue(-1)}},
+           {"shape_index:shape_index", HdFormatInt32, VtValue(-1)}},
           {HdAovTokens->elementId,
-           {"elementId:prim_index", 1, HdFormatInt32, VtValue(-1)}},
+           {"elementId:prim_index", HdFormatInt32, VtValue(-1)}},
           {TfToken("prim_index"),
-           {"prim_index:prim_index", 1, HdFormatInt32, VtValue(-1)}},
+           {"prim_index:prim_index", HdFormatInt32, VtValue(-1)}},
           {HdAovTokens->instanceId,
-           {"instanceId:shape_index", 1, HdFormatInt32, VtValue(-1)}},
+           {"instanceId:shape_index", HdFormatInt32, VtValue(-1)}},
           {HdAovTokens->normal,
-           {"sh_normal:sh_normal", 3, HdFormatFloat32Vec3,
+           {"sh_normal:sh_normal", HdFormatFloat32Vec3,
             VtValue(GfVec3f(0.0f, 0.0f, 0.0f))}},
           {TfToken("sh_normal"),
-           {"sh_normal:sh_normal", 3, HdFormatFloat32Vec3,
+           {"sh_normal:sh_normal", HdFormatFloat32Vec3,
             VtValue(GfVec3f(0.0f, 0.0f, 0.0f))}},
           {TfToken("geo_normal"),
-           {"geo_normal:geo_normal", 3, HdFormatFloat32Vec3,
+           {"geo_normal:geo_normal", HdFormatFloat32Vec3,
             VtValue(GfVec3f(0.0f, 0.0f, 0.0f))}},
           {TfToken("position"),
-           {"position:position", 3, HdFormatFloat32Vec3,
+           {"position:position", HdFormatFloat32Vec3,
             VtValue(GfVec3f(0.0f, 0.0f, 0.0f))}},
           {TfToken("albedo"),
-           {"albedo:albedo", 3, HdFormatFloat32Vec3,
+           {"albedo:albedo", HdFormatFloat32Vec3,
             VtValue(GfVec3f(0.0f, 0.0f, 0.0f))}},
           {TfToken("diffuse_albedo"),
-           {"diffuse_albedo:diffuse_albedo", 3, HdFormatFloat32Vec3,
+           {"diffuse_albedo:diffuse_albedo", HdFormatFloat32Vec3,
             VtValue(GfVec3f(0.0f, 0.0f, 0.0f))}},
           {TfToken("specular_reflectance"),
-           {"specular_reflectance:specular_reflectance", 3, HdFormatFloat32Vec3,
+           {"specular_reflectance:specular_reflectance", HdFormatFloat32Vec3,
             VtValue(GfVec3f(0.0f, 0.0f, 0.0f))}},
           {TfToken("specular_transmittance"),
-           {"specular_transmittance:specular_transmittance", 3,
+           {"specular_transmittance:specular_transmittance",
             HdFormatFloat32Vec3, VtValue(GfVec3f(0.0f, 0.0f, 0.0f))}},
           {TfToken("roughness"),
-           {"roughness:roughness", 1, HdFormatFloat32, VtValue(0.0f)}},
+           {"roughness:roughness", HdFormatFloat32, VtValue(0.0f)}},
           {TfToken("dp_du"),
-           {"dp_du:dp_du", 3, HdFormatFloat32Vec3,
+           {"dp_du:dp_du", HdFormatFloat32Vec3,
             VtValue(GfVec3f(0.0f, 0.0f, 0.0f))}},
           {TfToken("dp_dv"),
-           {"dp_dv:dp_dv", 3, HdFormatFloat32Vec3,
+           {"dp_dv:dp_dv", HdFormatFloat32Vec3,
             VtValue(GfVec3f(0.0f, 0.0f, 0.0f))}},
           {TfToken("uv"),
-           {"uv:uv", 2, HdFormatFloat32Vec2, VtValue(GfVec2f(0.0f, 0.0f))}},
+           {"uv:uv", HdFormatFloat32Vec2, VtValue(GfVec2f(0.0f, 0.0f))}},
       });
   auto it = kAovSpecs->find(name);
   return it != kAovSpecs->end() ? &it->second : nullptr;

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <absl/strings/match.h>
 #include <absl/strings/str_split.h>
@@ -46,17 +47,16 @@ bool IsVariantBackendAvailable(std::string_view variant) {
   if (absl::StartsWith(variant, "scalar_")) {
     return true;
   }
-  if (absl::StartsWith(variant, "cuda_")) {
-    jit_init(1u << static_cast<uint32_t>(JitBackend::CUDA));
-    return jit_has_backend(JitBackend::CUDA);
-  }
-  if (absl::StartsWith(variant, "llvm_")) {
-    jit_init(1u << static_cast<uint32_t>(JitBackend::LLVM));
-    return jit_has_backend(JitBackend::LLVM);
-  }
-  if (absl::StartsWith(variant, "metal_")) {
-    jit_init(1u << static_cast<uint32_t>(JitBackend::Metal));
-    return jit_has_backend(JitBackend::Metal);
+  constexpr std::pair<std::string_view, JitBackend> kBackends[] = {
+      {"cuda_", JitBackend::CUDA},
+      {"llvm_", JitBackend::LLVM},
+      {"metal_", JitBackend::Metal},
+  };
+  for (const auto& [prefix, backend] : kBackends) {
+    if (absl::StartsWith(variant, prefix)) {
+      jit_init(1u << static_cast<uint32_t>(backend));
+      return jit_has_backend(backend);
+    }
   }
   return false;
 }
@@ -82,8 +82,8 @@ TF_DEFINE_ENV_SETTING(
     HDMITSUBA_PRINT_CONFIGURATION, 0,
     "Should HdMitsuba print configuration on startup? (values > 0 are true)");
 TF_DEFINE_ENV_SETTING(
-    HDMITSUBA_USE_KERNEL_FREEZING, -1,
-    "Force kernel freezing on (1) or off (0), or use USD settings (-1)");
+    HDMITSUBA_USE_KERNEL_FREEZING, true,
+    "Default value for the mitsuba:use_kernel_freezing render setting.");
 TF_DEFINE_ENV_SETTING(
     HDMITSUBA_TESSELLATE_IMPLICIT_SURFACES, false,
     "Tessellate all implicit surfaces instead of rendering spheres and "

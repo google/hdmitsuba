@@ -45,9 +45,10 @@ PXR_NAMESPACE_OPEN_SCOPE
 TF_DECLARE_PUBLIC_TOKENS(HdMitsubaRenderSettingsTokens,
                          HDMITSUBA_RENDER_SETTINGS_TOKENS);
 
+inline constexpr int kDefaultSampleCount = 128;
+
 struct MitsubaAovSpec {
   std::string mitsuba_aov;  // Empty for primary color/raw buffer
-  int channels;
   HdFormat format;
   VtValue clear_value;
 };
@@ -116,8 +117,6 @@ class HdMitsubaRenderDelegate final : public HdRenderDelegate {
   }
 
  private:
-  void Initialize();
-
   // Returns the value of a setting. Settings are either set on the render
   // delegate (at construction or through SetRenderSetting(), e.g., as an
   // override of the host) or authored on the render settings prim, and the
