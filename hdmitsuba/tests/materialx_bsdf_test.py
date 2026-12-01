@@ -32,11 +32,6 @@ from hdmitsuba.tests import materialx_test_helpers as mtlx
 from usd_mitsuba import translator as usd_mitsuba_translator
 
 
-@pytest.fixture(autouse=True)
-def _set_default_variant() -> None:
-  mtlx.set_default_variant()
-
-
 def _compile_bsdf(
     node_id: str,
     *,

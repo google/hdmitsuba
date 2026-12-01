@@ -68,11 +68,6 @@ def _load_ies(filename: str) -> mi.Emitter:
   })
 
 
-@pytest.fixture(autouse=True)
-def _set_mitsuba_variant():
-  mi.set_variant('cuda_ad_rgb', 'llvm_ad_rgb')
-
-
 @pytest.mark.parametrize('shape', ['disk', 'sphere', 'point'])
 def test_uniform_ies_renders_like_plain_light(shape: str):
   """A uniform 1 cd profile over the full sphere doesn't change the render."""

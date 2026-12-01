@@ -17,21 +17,13 @@ from __future__ import annotations
 import mitsuba as mi
 import numpy as np
 from pxr import Gf
-from pxr import Sdf
 from pxr import Usd
-from pxr import UsdGeom
 from pxr import UsdVol
 from pxr import Vt
-import pytest
 
 from usd_mitsuba import gaussian_splatting
 from usd_mitsuba import translator
 from usd_mitsuba import util
-
-
-@pytest.fixture(autouse=True)
-def _set_mitsuba_variant():
-  mi.set_variant('llvm_ad_rgb')
 
 
 def test_convert_gaussian_splats():

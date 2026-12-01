@@ -16,8 +16,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import drjit as dr
-import mitsuba as mi
 import numpy as np
 from pxr import Sdf
 from pxr import Usd
@@ -28,11 +29,6 @@ import pytest
 
 from hdmitsuba.tests import test_helpers
 import usd_render
-
-
-@pytest.fixture(autouse=True)
-def _set_mitsuba_variant():
-  mi.set_variant('cuda_ad_rgb', 'llvm_ad_rgb')
 
 
 def _define_light(stage: Usd.Stage, path: str = '/light') -> None:
@@ -53,12 +49,7 @@ def _setup_stage(stage: Usd.Stage, freeze_enabled: bool) -> None:
   camera.AddTranslateOp().Set((0, 2, 5))  # Look down at the plane
   camera.AddRotateXOp().Set(-20)
   _define_light(stage)
-  render_settings_path = '/Render/PrimarySettings'
-  render_settings = UsdRender.Settings.Define(stage, render_settings_path)
-  render_settings.GetPrim().CreateAttribute(
-      'mitsuba:variant', Sdf.ValueTypeNames.String
-  ).Set(mi.variant())
-
+  render_settings = UsdRender.Settings.Define(stage, '/Render/PrimarySettings')
   render_settings.GetPrim().CreateAttribute(
       'mitsuba:use_kernel_freezing', Sdf.ValueTypeNames.Bool
   ).Set(freeze_enabled)
@@ -80,71 +71,56 @@ def _create_engine(
   return stage, engine
 
 
-def test_kernel_freezing_camera_motion():
-  # Compare renderings using modified camera with and without freezing.
-  stage_frozen, engine_frozen = _create_engine(freeze_enabled=True)
-  img_frozen_1 = engine_frozen.render()['color']
-  translate_op_frozen = UsdGeom.Xformable(
-      UsdGeom.Camera.Get(stage_frozen, '/camera')
-  ).GetOrderedXformOps()[0]
-  translate_op_frozen.Set((0.5, 2.0, 5.0))
-  img_frozen_2 = engine_frozen.render()['color']
-  translate_op_frozen.Set((1.0, 2.0, 5.0))
-  img_frozen_3 = engine_frozen.render()['color']
-
-  # Render the same images with freezing disabled.
-  stage_ref, engine_ref = _create_engine(freeze_enabled=False)
-  img_ref_1 = engine_ref.render()['color']
-  translate_op_ref = UsdGeom.Xformable(
-      UsdGeom.Camera.Get(stage_ref, '/camera')
-  ).GetOrderedXformOps()[0]
-  translate_op_ref.Set((0.5, 2.0, 5.0))
-  img_ref_2 = engine_ref.render()['color']
-  translate_op_ref.Set((1.0, 2.0, 5.0))
-  img_ref_3 = engine_ref.render()['color']
-
-  # Validate close match of all renderings at matching camera positions.
-  assert not np.allclose(img_frozen_1, img_frozen_2, atol=1e-3)
-  assert not np.allclose(img_frozen_2, img_frozen_3, atol=1e-3)
-  np.testing.assert_allclose(img_frozen_1, img_ref_1, atol=1e-4, rtol=1e-4)
-  np.testing.assert_allclose(img_frozen_2, img_ref_2, atol=1e-4, rtol=1e-4)
-  np.testing.assert_allclose(img_frozen_3, img_ref_3, atol=1e-4, rtol=1e-4)
+def _render_outputs(
+    engine: usd_render.RenderEngine, expect_replay: bool
+) -> dict[str, np.ndarray]:
+  if not expect_replay:
+    return engine.render()
+  with dr.kernel_history() as kh:
+    outputs = engine.render()
+  modes = {entry.recording_mode for entry in kh}
+  assert dr.KernelRecordingMode.Replayed in modes
+  assert dr.KernelRecordingMode.Recorded not in modes
+  return outputs
 
 
-def test_kernel_freezing_interactive_rendering():
-  # Similar to the test above, but with interactive (progressive) rendering enabled.
-  stage_frozen, engine_frozen = _create_engine(
-      freeze_enabled=True,
-      overrides={'mitsuba:sampler:sample_count': 4, 'enableInteractive': True},
-  )
-  img_frozen_1 = engine_frozen.render()['color']
+def _check_frozen_sequence(
+    render_sequence: Callable[[bool], list[np.ndarray]],
+) -> None:
+  # Render sequentially: a live second engine would invalidate the recording.
+  frozen_frames = render_sequence(True)
+  ref_frames = render_sequence(False)
+  for prev, curr in zip(frozen_frames, frozen_frames[1:]):
+    assert not np.allclose(prev, curr, atol=1e-3)
+  for frozen, ref in zip(frozen_frames, ref_frames):
+    np.testing.assert_allclose(frozen, ref, atol=1e-4, rtol=1e-4)
 
-  translate_op_frozen = UsdGeom.Xformable(
-      UsdGeom.Camera.Get(stage_frozen, '/camera')
-  ).GetOrderedXformOps()[0]
-  translate_op_frozen.Set((0.5, 2.0, 5.0))
-  img_frozen_2 = engine_frozen.render()['color']
-  translate_op_frozen.Set((1.0, 2.0, 5.0))
-  img_frozen_3 = engine_frozen.render()['color']
 
-  stage_ref, engine_ref = _create_engine(
-      freeze_enabled=False,
-      overrides={'mitsuba:sampler:sample_count': 4, 'enableInteractive': True},
-  )
-  img_ref_1 = engine_ref.render()['color']
-  translate_op_ref = UsdGeom.Xformable(
-      UsdGeom.Camera.Get(stage_ref, '/camera')
-  ).GetOrderedXformOps()[0]
-  translate_op_ref.Set((0.5, 2.0, 5.0))
-  img_ref_2 = engine_ref.render()['color']
-  translate_op_ref.Set((1.0, 2.0, 5.0))
-  img_ref_3 = engine_ref.render()['color']
+@pytest.mark.parametrize(
+    'overrides',
+    [
+        pytest.param(None, id='batch'),
+        pytest.param(
+            {'mitsuba:sampler:sample_count': 4, 'enableInteractive': True},
+            id='interactive',
+        ),
+    ],
+)
+def test_kernel_freezing_camera_motion(overrides: dict | None) -> None:
+  def run_sequence(freeze_enabled: bool) -> list[np.ndarray]:
+    stage, engine = _create_engine(
+        freeze_enabled=freeze_enabled, overrides=overrides
+    )
+    translate_op = UsdGeom.Xformable(
+        UsdGeom.Camera.Get(stage, '/camera')
+    ).GetOrderedXformOps()[0]
+    frames = [engine.render()['color']]
+    for x_offset in (0.5, 1.0):
+      translate_op.Set((x_offset, 2.0, 5.0))
+      frames.append(engine.render()['color'])
+    return frames
 
-  assert not np.allclose(img_frozen_1, img_frozen_2, atol=1e-3)
-  assert not np.allclose(img_frozen_2, img_frozen_3, atol=1e-3)
-  np.testing.assert_allclose(img_frozen_1, img_ref_1, atol=1e-4, rtol=1e-4)
-  np.testing.assert_allclose(img_frozen_2, img_ref_2, atol=1e-4, rtol=1e-4)
-  np.testing.assert_allclose(img_frozen_3, img_ref_3, atol=1e-4, rtol=1e-4)
+  _check_frozen_sequence(run_sequence)
 
 
 def test_kernel_freezing_structural_change_invalidation():
@@ -190,40 +166,25 @@ def _render_instancing_frames(freeze_enabled: bool) -> list[np.ndarray]:
   ).GetOrderedXformOps()[0]
   points = UsdGeom.Mesh.Get(stage, '/mesh').GetPointsAttr()
 
-  def render(expect_replay: bool = False) -> np.ndarray:
-    with dr.kernel_history() as kh:
-      img = engine.render()['color']
-    if freeze_enabled and expect_replay:
-      modes = {entry.recording_mode for entry in kh}
-      assert dr.KernelRecordingMode.Replayed in modes
-      assert dr.KernelRecordingMode.Recorded not in modes
-    return img
-
-  frames = [render()]  # Warm-up.
+  frames = [_render_outputs(engine, False)['color']]  # Warm-up.
   camera.Set((0.5, 2.0, 5.0))
-  frames.append(render())  # Records the frozen kernel.
+  frames.append(_render_outputs(engine, False)['color'])  # Records the kernel.
   camera.Set((1.0, 2.0, 5.0))
-  frames.append(render(expect_replay=True))
+  frames.append(_render_outputs(engine, freeze_enabled)['color'])
   positions.Set([(-1.2, 0.8, 0.3), (1.5, 0.5, -0.2)])
-  frames.append(render(expect_replay=True))
+  frames.append(_render_outputs(engine, freeze_enabled)['color'])
   points.Set([p * 1.4 for p in points.Get()])
-  frames.append(render(expect_replay=True))
+  frames.append(_render_outputs(engine, freeze_enabled)['color'])
   # Changing the instance count is structural and must invalidate the kernel.
   proto_indices.Set([0, 0, 0])
   positions.Set([(-1.2, 0.8, 0.3), (1.5, 0.5, -0.2), (0.0, 1.0, 1.5)])
-  frames.append(render())
+  frames.append(_render_outputs(engine, False)['color'])
   return frames
 
 
 def test_kernel_freezing_instancing():
   """Tests frozen kernel replay and invalidation with a PointInstancer."""
-  # Render sequentially: a live second engine would invalidate the recording.
-  frozen_frames = _render_instancing_frames(freeze_enabled=True)
-  ref_frames = _render_instancing_frames(freeze_enabled=False)
-  for prev, curr in zip(frozen_frames, frozen_frames[1:]):
-    assert not np.allclose(prev, curr, atol=1e-3)
-  for frozen, ref in zip(frozen_frames, ref_frames):
-    np.testing.assert_allclose(frozen, ref, atol=1e-4, rtol=1e-4)
+  _check_frozen_sequence(_render_instancing_frames)
 
 
 @pytest.mark.parametrize('kind', ['dome', 'point', 'rect', 'distant'])
@@ -248,11 +209,7 @@ def test_kernel_freezing_light_emission_updates(kind: str) -> None:
   intensity.Set(2.0 * intensity.Get())
   assert np.max(engine.render()['color'][..., :3]) > 0.0  # Records the kernel.
   intensity.Set(0.0)
-  with dr.kernel_history() as kh:
-    img = engine.render()['color'][..., :3]
-  modes = {entry.recording_mode for entry in kh}
-  assert dr.KernelRecordingMode.Replayed in modes
-  assert dr.KernelRecordingMode.Recorded not in modes
+  img = _render_outputs(engine, expect_replay=True)['color'][..., :3]
   assert np.max(img) == 0.0
 
 
@@ -285,48 +242,20 @@ def _render_area_light_frames(
   light.AddRotateXOp().Set(-90)
   light.CreateIntensityAttr(4.0)
 
-  def render(expect_replay: bool = False) -> np.ndarray:
-    with dr.kernel_history() as kh:
-      img = engine.render()['color']
-    if freeze_enabled and expect_replay:
-      modes = {entry.recording_mode for entry in kh}
-      assert dr.KernelRecordingMode.Replayed in modes
-      assert dr.KernelRecordingMode.Recorded not in modes
-    return img
-
-  frames = [render()]  # Warm-up.
+  frames = [_render_outputs(engine, False)['color']]  # Warm-up.
   translate.Set((-0.8, 2.0, 0.3))
-  frames.append(render())  # Records the frozen kernel.
+  frames.append(_render_outputs(engine, False)['color'])  # Records the kernel.
   translate.Set((0.8, 1.5, -0.3))
-  frames.append(render(expect_replay=True))
+  frames.append(_render_outputs(engine, freeze_enabled)['color'])
   resize()
-  frames.append(render(expect_replay=True))
+  frames.append(_render_outputs(engine, freeze_enabled)['color'])
   return frames
 
 
 @pytest.mark.parametrize('kind', ['rect', 'disk', 'sphere', 'cylinder'])
 def test_kernel_freezing_area_light_updates(kind: str) -> None:
   """Tests that area light moves and resizes replay without re-recording."""
-  # Render sequentially: a live second engine would invalidate the recording.
-  frozen_frames = _render_area_light_frames(kind, freeze_enabled=True)
-  ref_frames = _render_area_light_frames(kind, freeze_enabled=False)
-  for prev, curr in zip(frozen_frames, frozen_frames[1:]):
-    assert not np.allclose(prev, curr, atol=1e-3)
-  for frozen, ref in zip(frozen_frames, ref_frames):
-    np.testing.assert_allclose(frozen, ref, atol=1e-4, rtol=1e-4)
-
-
-def _render_outputs(
-    engine: usd_render.RenderEngine, expect_replay: bool
-) -> dict[str, np.ndarray]:
-  if not expect_replay:
-    return engine.render()
-  with dr.kernel_history() as kh:
-    outputs = engine.render()
-  modes = {entry.recording_mode for entry in kh}
-  assert dr.KernelRecordingMode.Replayed in modes
-  assert dr.KernelRecordingMode.Recorded not in modes
-  return outputs
+  _check_frozen_sequence(lambda freeze: _render_area_light_frames(kind, freeze))
 
 
 def test_kernel_freezing_progressive_pass_ramping() -> None:
@@ -376,18 +305,7 @@ def test_kernel_freezing_dynamic_resolution_switching() -> None:
     stage, engine = _create_engine(freeze_enabled=freeze_enabled)
     # Attach a depth AOV to verify per-pass aov_integrator preservation across
     # dynamic resolution switches.
-    render_settings = UsdRender.Settings.Get(stage, '/Render/PrimarySettings')
-    product = UsdRender.Product.Define(stage, '/Render/Product')
-    color_var = UsdRender.Var.Define(stage, '/Render/Vars/color')
-    color_var.CreateDataTypeAttr('color3f')
-    color_var.CreateSourceNameAttr('color')
-    depth_var = UsdRender.Var.Define(stage, '/Render/Vars/depth')
-    depth_var.CreateDataTypeAttr('float')
-    depth_var.CreateSourceNameAttr('depth')
-    product.CreateOrderedVarsRel().SetTargets(
-        [color_var.GetPath(), depth_var.GetPath()]
-    )
-    render_settings.CreateProductsRel().SetTargets([product.GetPath()])
+    test_helpers.create_aov_render_settings(stage, ('color', 'depth'))
 
     translate_op = UsdGeom.Camera.Get(stage, '/camera').GetOrderedXformOps()[0]
     outputs = []
@@ -483,9 +401,4 @@ def test_kernel_freezing_camera_fast_path() -> None:
     frames.append(render(expect_replay=True))
     return frames
 
-  frozen_frames = run_sequence(True)
-  ref_frames = run_sequence(False)
-  for prev, curr in zip(frozen_frames, frozen_frames[1:]):
-    assert not np.allclose(prev, curr, atol=1e-3)
-  for frozen, ref in zip(frozen_frames, ref_frames):
-    np.testing.assert_allclose(frozen, ref, atol=1e-4, rtol=1e-4)
+  _check_frozen_sequence(run_sequence)

@@ -21,14 +21,8 @@ from pxr import Sdf
 from pxr import Usd
 from pxr import UsdGeom
 from pxr import Vt
-import pytest
 
 from usd_mitsuba import translator
-
-
-@pytest.fixture(autouse=True)
-def _set_mitsuba_variant():
-  mi.set_variant("llvm_ad_rgb")
 
 
 def _create_quad_mesh(stage: Usd.Stage, path: str) -> UsdGeom.Mesh:

@@ -25,11 +25,6 @@ import pytest
 from hdmitsuba.tests import materialx_test_helpers as mtlx
 
 
-@pytest.fixture(autouse=True)
-def _set_default_variant() -> None:
-  mtlx.set_default_variant()
-
-
 def test_worley_solid_large_jitter() -> None:
   """Verifies that Solid Worley with `jitter > 1` hashes the jittered cell."""
   stage = Usd.Stage.CreateInMemory()

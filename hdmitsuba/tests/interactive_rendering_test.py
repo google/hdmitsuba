@@ -33,11 +33,6 @@ import pytest
 import usd_render
 
 
-@pytest.fixture(autouse=True)
-def _set_mitsuba_variant():
-  mi.set_variant('cuda_ad_rgb', 'llvm_ad_rgb')
-
-
 def _create_stage() -> Usd.Stage:
   stage = Usd.Stage.CreateInMemory()
   UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)

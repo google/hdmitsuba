@@ -55,8 +55,6 @@ static MitsubaStaticState<Scene> global_static_state;
 TEST(HdMitsubaCameraTest, Sync) {
   using ScalarFloat = float;
 
-  // Create a render delegate and a render index.
-
   // Create a camera prim in the USD stage.
   UsdStageRefPtr stage = UsdStage::CreateInMemory();
   SdfPath camera_path("/World/camera");
@@ -101,21 +99,17 @@ TEST(HdMitsubaCameraTest, Sync) {
   mitsuba::AffineTransform<mitsuba::Point<Float, 3>> transform =
       scene->sensors()[0]->world_transform();
   drjit::Matrix<Float, 4> matrix = transform.matrix;
-  EXPECT_NEAR(matrix[0][0], -1.0f, kTolerance);
-  EXPECT_NEAR(matrix[0][1], 0.0f, kTolerance);
-  EXPECT_NEAR(matrix[0][2], 0.0f, kTolerance);
-  EXPECT_NEAR(matrix[0][3], 0.0f, kTolerance);
-  EXPECT_NEAR(matrix[1][0], 0.0f, kTolerance);
-  EXPECT_NEAR(matrix[1][1], 1.0f, kTolerance);
-  EXPECT_NEAR(matrix[1][2], 0.0f, kTolerance);
-  EXPECT_NEAR(matrix[1][3], 0.0f, kTolerance);
-  EXPECT_NEAR(matrix[2][0], 0.0f, kTolerance);
-  EXPECT_NEAR(matrix[2][1], 0.0f, kTolerance);
-  EXPECT_NEAR(matrix[2][2], -1.0f, kTolerance);
-  EXPECT_NEAR(matrix[2][3], 0.0f, kTolerance);
-  EXPECT_NEAR(matrix[3][0], 0.0f, kTolerance);
-  EXPECT_NEAR(matrix[3][1], 0.0f, kTolerance);
-  EXPECT_NEAR(matrix[3][2], 0.0f, kTolerance);
+  constexpr float kExpected[4][4] = {
+      {-1.0f, 0.0f, 0.0f, 0.0f},
+      {0.0f, 1.0f, 0.0f, 0.0f},
+      {0.0f, 0.0f, -1.0f, 0.0f},
+      {0.0f, 0.0f, 0.0f, 1.0f},
+  };
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      EXPECT_NEAR(matrix[r][c], kExpected[r][c], kTolerance);
+    }
+  }
   scene_delegate.reset();
   render_index.reset();
   render_delegate.reset();

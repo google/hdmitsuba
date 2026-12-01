@@ -16,22 +16,15 @@
 
 from __future__ import annotations
 
-import mitsuba as mi
 import numpy as np
 from pxr import Usd
 from pxr import UsdGeom
 from pxr import UsdLux
 from pxr import UsdRender
 from pxr import UsdShade
-import pytest
 
 from hdmitsuba.tests import test_helpers
 import usd_render
-
-
-@pytest.fixture(autouse=True)
-def _set_mitsuba_variant():
-  mi.set_variant('cuda_ad_rgb', 'llvm_ad_rgb')
 
 
 def test_alpha_channel():
@@ -71,10 +64,7 @@ def test_alpha_channel():
 
 
 def test_purposes_update_dynamically():
-  stage = Usd.Stage.CreateInMemory()
-  stage.GetRootLayer().subLayerPaths.append(
-      f'{test_helpers.TEST_ASSETS_PATH}/shapes/implicit_surfaces.usda'
-  )
+  stage = test_helpers.open_test_stage('shapes/implicit_surfaces.usda')
   test_helpers.create_render_settings(stage, resolution=(64, 64), spp=4)
   UsdGeom.Imageable.Get(stage, '/root/Sphere').CreatePurposeAttr(
       UsdGeom.Tokens.render
