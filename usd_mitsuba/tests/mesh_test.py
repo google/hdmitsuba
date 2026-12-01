@@ -35,11 +35,6 @@ _COUNTS = [4, 4]
 _INDICES = [0, 1, 4, 3, 1, 2, 5, 4]
 
 
-@pytest.fixture(autouse=True)
-def _set_mitsuba_variant():
-  mi.set_variant('cuda_ad_rgb', 'llvm_ad_rgb')
-
-
 _Displacement = tuple[Any, bool, bool, tuple[tuple[str, int], ...]]
 
 

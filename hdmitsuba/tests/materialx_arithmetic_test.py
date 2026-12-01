@@ -35,11 +35,6 @@ from hdmitsuba.tests import materialx_test_helpers as mtlx
 from hdmitsuba.tests import test_helpers
 
 
-@pytest.fixture(autouse=True)
-def _set_default_variant() -> None:
-  mtlx.set_default_variant()
-
-
 def _num_params(obj: Any, prefix: str = 'radiance.param') -> int:
   return sum(k.startswith(prefix) for k in mi.traverse(obj).keys())
 

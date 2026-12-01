@@ -39,11 +39,6 @@ _STDSURF = 'ND_standard_surface_surfaceshader'
 _GLTF = 'ND_gltf_pbr_surfaceshader'
 
 
-@pytest.fixture(autouse=True)
-def _set_default_variant() -> None:
-  mtlx.set_default_variant()
-
-
 def _cond(r: float, **extra: Any) -> dict[str, Any]:
   return {
       'ior': _WHITE,

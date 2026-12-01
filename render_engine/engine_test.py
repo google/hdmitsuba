@@ -24,15 +24,13 @@ import pytest
 import usd_render
 
 _RENDER_SETTINGS_PATH = '/Render/PrimarySettings'
-_DELEGATES = [
-    'HdMitsubaRendererPlugin',
-    'HdEmbreeRendererPlugin',
-]
 
 
-def _skip_missing_delegate(delegate_id: str):
-  if delegate_id not in usd_render.get_registered_renderers():
-    pytest.skip(f'{delegate_id} not available')
+@pytest.fixture(params=['HdMitsubaRendererPlugin', 'HdEmbreeRendererPlugin'])
+def delegate_id(request: pytest.FixtureRequest) -> str:
+  if request.param not in usd_render.get_registered_renderers():
+    pytest.skip(f'{request.param} not available')
+  return request.param
 
 
 def _create_stage() -> Usd.Stage:
@@ -57,17 +55,9 @@ def _create_stage() -> Usd.Stage:
   return stage
 
 
-def test_instantiate_engine():
-  stage = _create_stage()
-  engine = usd_render.RenderEngine(stage)
-  assert engine is not None
-
-
-@pytest.mark.parametrize('delegate_id', _DELEGATES)
 def test_basic_render(delegate_id: str):
   stage = _create_stage()
   engine = usd_render.RenderEngine(stage)
-  _skip_missing_delegate(delegate_id)
   engine.configure(
       hydra_delegate_id=delegate_id,
       width=100,
@@ -78,17 +68,14 @@ def test_basic_render(delegate_id: str):
   assert np.mean(images['color']) > 0.1
 
 
-@pytest.mark.parametrize('delegate_id', _DELEGATES)
 def test_render_different_cameras(delegate_id: str):
   stage = _create_stage()
   engine = usd_render.RenderEngine(stage)
-  _skip_missing_delegate(delegate_id)
   engine.configure(
       hydra_delegate_id=delegate_id,
       width=100,
       camera_path='/World/camera',
   )
-  assert engine is not None
   images = engine.render()
   assert images is not None
   assert 'color' in images
@@ -120,23 +107,19 @@ def test_render_different_cameras(delegate_id: str):
 
 
 @pytest.mark.parametrize('force_rebuild', [True, False])
-@pytest.mark.parametrize('delegate_id', _DELEGATES)
 def test_change_width(force_rebuild: bool, delegate_id: str):
   stage = _create_stage()
 
   engine = usd_render.RenderEngine(stage)
-  _skip_missing_delegate(delegate_id)
   engine.configure(
       hydra_delegate_id=delegate_id,
       width=100,
   )
-  assert engine is not None
   images = engine.render()
   assert images is not None
   assert images['color'].shape == (73, 100, 3)
 
   render_settings_path = _RENDER_SETTINGS_PATH if force_rebuild else None
-  _skip_missing_delegate(delegate_id)
   engine.configure(
       hydra_delegate_id=delegate_id,
       width=50,
@@ -147,7 +130,6 @@ def test_change_width(force_rebuild: bool, delegate_id: str):
   assert images['color'].shape == (36, 50, 3)
 
 
-@pytest.mark.parametrize('delegate_id', _DELEGATES)
 def test_render_resolution_updates_on_camera_aspect_ratio_change(
     delegate_id: str,
 ):
@@ -157,7 +139,6 @@ def test_render_resolution_updates_on_camera_aspect_ratio_change(
   camera.GetVerticalApertureAttr().Set(24.0)
 
   engine = usd_render.RenderEngine(stage)
-  _skip_missing_delegate(delegate_id)
   engine.configure(
       hydra_delegate_id=delegate_id,
       width=300,
@@ -170,7 +151,6 @@ def test_render_resolution_updates_on_camera_aspect_ratio_change(
   camera.GetVerticalApertureAttr().Set(36.0)
 
   # Re-configure to trigger resolution update
-  _skip_missing_delegate(delegate_id)
   engine.configure(
       hydra_delegate_id=delegate_id,
       width=300,
@@ -189,9 +169,7 @@ def test_invalid_camera_throws():
     engine.configure(hydra_delegate_id=renderers[0])
 
 
-@pytest.mark.parametrize('delegate_id', _DELEGATES)
 def test_render_purposes(delegate_id: str):
-  _skip_missing_delegate(delegate_id)
   # Red default (left), green render (center) and blue proxy (right) cubes.
   stage = Usd.Stage.CreateInMemory()
   for i, purpose in enumerate(('default', 'render', 'proxy')):

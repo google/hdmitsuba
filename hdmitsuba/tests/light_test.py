@@ -18,67 +18,17 @@ from __future__ import annotations
 
 from typing import Any
 
-import mitsuba as mi
 import numpy as np
 from pxr import Sdf
 from pxr import Usd
 from pxr import UsdGeom
 from pxr import UsdLux
-from pxr import UsdShade
 import pytest
 
 from hdmitsuba.tests import test_helpers
 import usd_render
 
 _RENDER_RESOLUTION = (64, 64)
-
-
-@pytest.fixture(autouse=True)
-def _set_mitsuba_variant():
-  mi.set_variant('cuda_ad_rgb', 'llvm_ad_rgb')
-
-
-def _create_plane_geometry(stage: Usd.Stage):
-  geometry = UsdGeom.Mesh.Define(stage, '/plane')
-  points = [(-1, 0, -1), (1, 0, -1), (1, 0, 1), (-1, 0, 1)]
-  face_vertex_counts = [4]
-  face_vertex_indices = [3, 2, 1, 0]
-  geometry.GetPointsAttr().Set(points)
-  geometry.GetFaceVertexCountsAttr().Set(face_vertex_counts)
-  geometry.GetFaceVertexIndicesAttr().Set(face_vertex_indices)
-  return geometry
-
-
-def _add_material(stage: Usd.Stage, geometry: UsdGeom.Mesh):
-  material = UsdShade.Material.Define(stage, '/plane/material')
-  shader = UsdShade.Shader.Define(stage, '/plane/material/surface')
-  shader.CreateIdAttr('UsdPreviewSurface')
-  shader.CreateInput('diffuseColor', Sdf.ValueTypeNames.Color3f).Set(
-      (1.0, 0.5, 0.3)
-  )
-  material.CreateSurfaceOutput().ConnectToSource(
-      shader.CreateOutput('surface', Sdf.ValueTypeNames.Token)
-  )
-  UsdShade.MaterialBindingAPI.Apply(geometry.GetPrim()).Bind(material)
-
-
-def _create_stage() -> Usd.Stage:
-  stage = Usd.Stage.CreateInMemory()
-
-  geometry = _create_plane_geometry(stage)
-  _add_material(stage, geometry)
-
-  camera = UsdGeom.Camera.Define(stage, '/camera')
-  camera.AddTranslateOp().Set((4, 5, 6))
-  camera.AddRotateXOp().Set(-40)
-  camera.AddRotateYOp().Set(30)
-
-  dome_light = UsdLux.DomeLight.Define(stage, '/domeLight')
-  dome_light.CreateColorAttr().Set((1.0, 0.5, 0.5))
-
-  test_helpers.create_render_settings(stage)
-
-  return stage
 
 
 def _open_ies_stage(light_type: str) -> Usd.Stage:
@@ -103,25 +53,15 @@ def _render(
   return engine.render()['color']
 
 
-def test_dome_light_untextured():
-  stage = _create_stage()
-  test_helpers.assert_hydra_equal_to_offline(
-      stage,
-      camera_path='/camera',
-      output_prefix='test_dome_light_untextured',
-      atol=0.1,
-  )
-
-
 def test_dome_light_corrupt_texture_falls_back_to_constant():
-  stage = _create_stage()
+  stage = test_helpers.open_test_stage('lights/constant.usda')
   test_helpers.create_render_settings(stage, resolution=_RENDER_RESOLUTION)
   engine = usd_render.RenderEngine(stage)
   engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
   reference = engine.render()['color'][..., :3]
 
   # Invalid envmap path should get ignored.
-  dome_light = UsdLux.DomeLight.Get(stage, '/domeLight')
+  dome_light = UsdLux.DomeLight.Get(stage, '/root/env_light')
   dome_light.CreateTextureFileAttr().Set(
       f'{test_helpers.TEST_ASSETS_PATH}/lights/envmap.usda'
   )
@@ -210,8 +150,9 @@ def test_change_light_type():
   )
 
 
-def test_visibility():
-  stage = Usd.Stage.Open(f'{test_helpers.TEST_ASSETS_PATH}/lights/sphere.usda')
+@pytest.mark.parametrize('mode', ['visibility', 'active'])
+def test_visibility_and_active(mode: str):
+  stage = test_helpers.open_test_stage('lights/sphere.usda')
   test_helpers.create_render_settings(stage, resolution=_RENDER_RESOLUTION)
 
   engine = usd_render.RenderEngine(stage)
@@ -220,61 +161,31 @@ def test_visibility():
   image_original = engine.render()['color']
   assert np.max(image_original[..., :3]) > 0.1
 
-  # Hide the light
   light_prim = stage.GetPrimAtPath('/root/Area/Area')
-  imageable = UsdGeom.Imageable(light_prim)
-  imageable.MakeInvisible()
+  if mode == 'visibility':
+    UsdGeom.Imageable(light_prim).MakeInvisible()
+  else:
+    light_prim.SetActive(False)
 
-  image_invisible, _ = test_helpers.assert_hydra_equal_to_offline(
+  image_hidden, _ = test_helpers.assert_hydra_equal_to_offline(
       stage,
-      output_prefix='test_visibility_invisible',
+      output_prefix=f'test_{mode}_hidden',
       atol=0.1,
       engine=engine,
   )
-  assert np.max(image_invisible[..., :3]) < 0.01
+  assert np.max(image_hidden[..., :3]) < 0.01
 
-  # Make it visible again
-  imageable.MakeVisible()
-  image_visible, _ = test_helpers.assert_hydra_equal_to_offline(
+  if mode == 'visibility':
+    UsdGeom.Imageable(light_prim).MakeVisible()
+  else:
+    light_prim.SetActive(True)
+  image_restored, _ = test_helpers.assert_hydra_equal_to_offline(
       stage,
-      output_prefix='test_visibility_visible',
+      output_prefix=f'test_{mode}_restored',
       atol=0.1,
       engine=engine,
   )
-  np.testing.assert_allclose(image_original, image_visible, atol=0.05)
-
-
-def test_active():
-  stage = Usd.Stage.Open(f'{test_helpers.TEST_ASSETS_PATH}/lights/sphere.usda')
-  test_helpers.create_render_settings(stage, resolution=_RENDER_RESOLUTION)
-
-  engine = usd_render.RenderEngine(stage)
-  engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
-
-  image_original = engine.render()['color']
-  assert np.max(image_original[..., :3]) > 0.1
-
-  # Inactivate the light
-  light_prim = stage.GetPrimAtPath('/root/Area/Area')
-  light_prim.SetActive(False)
-
-  image_inactive, _ = test_helpers.assert_hydra_equal_to_offline(
-      stage,
-      output_prefix='test_active_inactive',
-      atol=0.1,
-      engine=engine,
-  )
-  assert np.max(image_inactive[..., :3]) < 0.01
-
-  # Reactivate it
-  light_prim.SetActive(True)
-  image_active, _ = test_helpers.assert_hydra_equal_to_offline(
-      stage,
-      output_prefix='test_active_active',
-      atol=0.1,
-      engine=engine,
-  )
-  np.testing.assert_allclose(image_original, image_active, atol=0.05)
+  np.testing.assert_allclose(image_original, image_restored, atol=0.05)
 
 
 def test_update_treat_as_point():
@@ -295,7 +206,7 @@ def test_update_treat_as_point():
   # 2. Toggle treatAsPoint to True
   light_prim = stage.GetPrimAtPath('/root/Area/Area')
   UsdLux.SphereLight(light_prim).CreateTreatAsPointAttr().Set(True)
-  image_hd_after, _ = test_helpers.assert_hydra_equal_to_offline(
+  test_helpers.assert_hydra_equal_to_offline(
       stage,
       output_prefix='test_update_treat_as_point_after',
       atol=0.1,

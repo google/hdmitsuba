@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import gc
 import threading
+from typing import Any
 
 import drjit as dr
 import mitsuba as mi
@@ -35,11 +36,29 @@ from usd_mitsuba import translator as usd_mitsuba
 import usd_render
 
 _SPP = 4
+_AOV_SPECS = (
+    ("color", slice(0, 3), 0.05),
+    ("albedo", slice(3, 6), 0.05),
+    ("normal", slice(6, 9), 0.05),
+    ("depth", slice(9, 10), 0.5),
+)
 
 
-@pytest.fixture(autouse=True)
-def _set_mitsuba_variant():
-  mi.set_variant("cuda_ad_rgb", "llvm_ad_rgb")
+def _assert_aovs_match(
+    results_hd: dict[str, np.ndarray],
+    scene_dict: dict[str, Any],
+    aov_specs: tuple[tuple[str, slice, float], ...],
+    prefix: str,
+) -> None:
+  image_mi = np.array(mi.render(mi.load_dict(scene_dict), spp=_SPP))
+  for aov_name, channel_slice, atol in aov_specs:
+    hd_img = results_hd[aov_name]
+    hd_img_compare = hd_img[..., :3] if aov_name == "color" else hd_img
+    mi_img = image_mi[:, :, channel_slice]
+    suffix = "" if aov_name == "color" else f"_{aov_name}"
+    test_helpers.write_image(hd_img, f"{prefix}{suffix}_hd.png")
+    test_helpers.write_image(mi_img, f"{prefix}{suffix}_usd.png")
+    test_helpers.robust_assert_close(hd_img_compare, mi_img, atol=atol)
 
 
 def test_basic_render_settings():
@@ -51,12 +70,7 @@ def test_basic_render_settings():
   plane.GetWidthAttr().Set(10)
   plane.GetLengthAttr().Set(10)
 
-  render_settings = test_helpers.create_render_settings(stage)
-  settings_prim = render_settings.GetPrim()
-
-  settings_prim.CreateAttribute(
-      "mitsuba:sampler:sample_count", Sdf.ValueTypeNames.Int
-  ).Set(4)
+  settings_prim = test_helpers.create_render_settings(stage, spp=4).GetPrim()
   settings_prim.CreateAttribute(
       "mitsuba:integrator:type", Sdf.ValueTypeNames.String
   ).Set("direct")
@@ -89,23 +103,7 @@ def test_aovs():
   assert scene_dict["integrator"]["integrator"]["type"] == "path"
 
   assert set(results_hd.keys()) == {"color", "albedo", "normal", "depth"}
-
-  image_mi = mi.render(mi.load_dict(scene_dict), spp=_SPP)
-  image_mi_np = np.array(image_mi)
-
-  for aov_name, channel_slice, atol in [
-      ("color", slice(0, 3), 0.05),
-      ("albedo", slice(3, 6), 0.05),
-      ("normal", slice(6, 9), 0.05),
-      ("depth", slice(9, 10), 0.5),
-  ]:
-    hd_img = results_hd[aov_name]
-    hd_img_compare = hd_img[..., :3] if aov_name == "color" else hd_img
-    mi_img = image_mi_np[:, :, channel_slice]
-    suffix = "" if aov_name == "color" else f"_{aov_name}"
-    test_helpers.write_image(hd_img, f"test_aovs{suffix}_hd.png")
-    test_helpers.write_image(mi_img, f"test_aovs{suffix}_usd.png")
-    test_helpers.robust_assert_close(hd_img_compare, mi_img, atol=atol)
+  _assert_aovs_match(results_hd, scene_dict, _AOV_SPECS, "test_aovs")
 
 
 def test_aovs_multiple_products():
@@ -129,33 +127,12 @@ def test_aovs_multiple_products():
   )
 
   assert set(results_hd.keys()) == {"color", "albedo", "normal", "depth"}
-
-  image_mi = mi.render(mi.load_dict(scene_dict), spp=_SPP)
-  image_mi_np = np.array(image_mi)
-
-  color_hd = results_hd["color"]
-  color_mi = image_mi_np[:, :, :3]
-  test_helpers.write_image(color_hd, "test_aovs_multiple_products_hd.png")
-  test_helpers.write_image(color_mi, "test_aovs_multiple_products_usd.png")
-  test_helpers.robust_assert_close(color_hd[..., :3], color_mi, atol=0.05)
-
-  image_mi_aov = mi.render(mi.load_dict(scene_dict_aov), spp=_SPP)
-  image_mi_aov_np = np.array(image_mi_aov)
-
-  for aov_name, channel_slice, atol in [
-      ("albedo", slice(3, 6), 0.05),
-      ("normal", slice(6, 9), 0.05),
-      ("depth", slice(9, 10), 0.5),
-  ]:
-    hd_img = results_hd[aov_name]
-    mi_img = image_mi_aov_np[:, :, channel_slice]
-    test_helpers.write_image(
-        hd_img, f"test_aovs_multiple_products_{aov_name}_hd.png"
-    )
-    test_helpers.write_image(
-        mi_img, f"test_aovs_multiple_products_{aov_name}_usd.png"
-    )
-    test_helpers.robust_assert_close(hd_img, mi_img, atol=atol)
+  _assert_aovs_match(
+      results_hd, scene_dict, _AOV_SPECS[:1], "test_aovs_multiple_products"
+  )
+  _assert_aovs_match(
+      results_hd, scene_dict_aov, _AOV_SPECS[1:], "test_aovs_multiple_products"
+  )
 
 
 def test_aovs_dynamic_update():
@@ -189,12 +166,7 @@ def test_aovs_dynamic_update():
 
 
 def test_aovs_camera_from_configure():
-  original_path = f"{test_helpers.TEST_ASSETS_PATH}/render_settings/aovs.usda"
-  stage = Usd.Stage.CreateInMemory()
-  stage.GetRootLayer().subLayerPaths.append(original_path)
-  stage.SetMetadata(
-      UsdRender.Tokens.renderSettingsPrimPath, "/root/Render/Settings"
-  )
+  stage = test_helpers.open_test_stage("render_settings/aovs.usda")
   UsdRender.Product(
       stage.GetPrimAtPath("/root/Render/Products/MainOutput")
   ).GetCameraRel().SetTargets([])
@@ -213,30 +185,10 @@ def test_aovs_camera_from_configure():
 
 
 def test_aovs_duplicate_resolving():
-  original_path = f"{test_helpers.TEST_ASSETS_PATH}/render_settings/aovs.usda"
-  # We sublayer the loaded USD since we modify its content. This
-  # otherwise could pollute the stage cache and break other tests.
-  stage = Usd.Stage.CreateInMemory()
-  stage.GetRootLayer().subLayerPaths.append(original_path)
-  stage.SetMetadata(
-      UsdRender.Tokens.renderSettingsPrimPath, "/root/Render/Settings"
-  )
-
+  stage = test_helpers.open_test_stage("render_settings/aovs.usda")
   # Internally, both AOVs will request the `shape_index` from Mitsuba. This
   # test ensures that this is handled correctly.
-  prim_id_var = UsdRender.Var.Define(stage, "/root/Render/Vars/primId")
-  prim_id_var.GetDataTypeAttr().Set("int")
-  prim_id_var.GetSourceNameAttr().Set("primId")
-  instance_id_var = UsdRender.Var.Define(stage, "/root/Render/Vars/instanceId")
-  instance_id_var.GetDataTypeAttr().Set("int")
-  instance_id_var.GetSourceNameAttr().Set("instanceId")
-
-  product_prim = stage.GetPrimAtPath("/root/Render/Products/MainOutput")
-  render_product = UsdRender.Product(product_prim)
-  render_product.GetOrderedVarsRel().SetTargets([
-      Sdf.Path("/root/Render/Vars/primId"),
-      Sdf.Path("/root/Render/Vars/instanceId"),
-  ])
+  test_helpers.create_aov_render_settings(stage, ("primId", "instanceId"))
 
   engine = usd_render.RenderEngine(stage)
   engine.configure(hydra_delegate_id="HdMitsubaRendererPlugin")
@@ -250,13 +202,8 @@ def test_aovs_duplicate_resolving():
 def test_crop_rendering():
   stage = Usd.Stage.Open(f"{test_helpers.TEST_ASSETS_PATH}/shapes/cube.usda")
   render_settings = test_helpers.create_render_settings(
-      stage, resolution=(512, 512)
+      stage, resolution=(512, 512), spp=4
   )
-  settings_prim = render_settings.GetPrim()
-
-  settings_prim.CreateAttribute(
-      "mitsuba:sampler:sample_count", Sdf.ValueTypeNames.Int
-  ).Set(4)
 
   # Render full image first
   engine = usd_render.RenderEngine(stage)
@@ -286,19 +233,19 @@ def test_crop_rendering():
 
 def test_variant_change_dynamic():
   stage = Usd.Stage.Open(f"{test_helpers.TEST_ASSETS_PATH}/shapes/cube.usda")
-  render_settings = test_helpers.create_render_settings(stage)
-  settings_prim = render_settings.GetPrim()
-
-  settings_prim.CreateAttribute(
-      "mitsuba:variant", Sdf.ValueTypeNames.String
-  ).Set("scalar_rgb")
+  variant_attr = (
+      test_helpers.create_render_settings(stage)
+      .GetPrim()
+      .GetAttribute("mitsuba:variant")
+  )
+  variant_attr.Set("scalar_rgb")
 
   engine = usd_render.RenderEngine(stage)
   engine.configure(hydra_delegate_id="HdMitsubaRendererPlugin")
   results_scalar = engine.render()
 
   # Change the variant setting dynamically without reconfiguring the engine
-  settings_prim.GetAttribute("mitsuba:variant").Set("llvm_ad_rgb")
+  variant_attr.Set("llvm_ad_rgb")
   results_llvm = engine.render()
 
   test_helpers.robust_assert_close(
@@ -395,10 +342,7 @@ def test_denoise_render_settings(variant: str):
   except ImportError as error:
     pytest.skip(f"Variant {variant} is not available: {error}")
 
-  stage = Usd.Stage.Open(
-      f"{test_helpers.TEST_ASSETS_PATH}/render_settings/aovs.usda"
-  )
-  stage.SetEditTarget(stage.GetSessionLayer())
+  stage = test_helpers.open_test_stage("render_settings/aovs.usda")
   # Request alpha to cover the RGBA denoising path.
   UsdRender.Var.Get(stage, "/root/Render/Vars/color").GetDataTypeAttr().Set(
       "color4f"
@@ -639,10 +583,7 @@ def test_integrator_parameters():
 
 
 def test_switch_active_render_settings_prim():
-  stage = Usd.Stage.CreateInMemory()
-  stage.GetRootLayer().subLayerPaths.append(
-      f"{test_helpers.TEST_ASSETS_PATH}/shapes/cube.usda"
-  )
+  stage = test_helpers.open_test_stage("shapes/cube.usda")
   first_settings = UsdRender.Settings.Define(stage, "/Render/FirstSettings")
   first_settings.CreateResolutionAttr().Set(Gf.Vec2i(8, 8))
   sample_count_attr = first_settings.GetPrim().CreateAttribute(
@@ -682,11 +623,7 @@ def test_switch_active_render_settings_prim():
 
 
 def test_nested_integrator_settings():
-  stage = Usd.Stage.CreateInMemory()
-  stage.GetRootLayer().subLayerPaths.append(
-      f"{test_helpers.TEST_ASSETS_PATH}/render_settings/nested_integrator.usda"
-  )
-  stage.SetMetadata(UsdRender.Tokens.renderSettingsPrimPath, "/Render/Settings")
+  stage = test_helpers.open_test_stage("render_settings/nested_integrator.usda")
   settings_prim = stage.GetPrimAtPath("/Render/Settings")
 
   # Invalid non-string `:type` or empty `:id` entries must not create ghost
@@ -744,11 +681,9 @@ def test_nested_integrator_settings():
 
 
 def test_sampler_render_settings():
-  stage = Usd.Stage.CreateInMemory()
-  stage.GetRootLayer().subLayerPaths.append(
-      f"{test_helpers.TEST_ASSETS_PATH}/render_settings/sampler_stratified.usda"
+  stage = test_helpers.open_test_stage(
+      "render_settings/sampler_stratified.usda"
   )
-  stage.SetMetadata(UsdRender.Tokens.renderSettingsPrimPath, "/Render/Settings")
 
   engine = usd_render.RenderEngine(stage)
   engine.configure(hydra_delegate_id="HdMitsubaRendererPlugin")

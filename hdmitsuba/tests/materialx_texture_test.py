@@ -34,12 +34,6 @@ from hdmitsuba.tests import test_helpers
 from usd_mitsuba import material as material_lib
 from usd_mitsuba import translator as usd_mitsuba
 
-
-@pytest.fixture(autouse=True)
-def _set_default_variant() -> None:
-  mtlx.set_default_variant()
-
-
 _UV_QUADRANTS = Sdf.AssetPath(
     f'{test_helpers.TEST_ASSETS_PATH}/materials/textures/uv_quadrants.png'
 )

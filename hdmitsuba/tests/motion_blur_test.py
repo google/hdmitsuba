@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import mitsuba as mi
 import numpy as np
 from pxr import Gf
 from pxr import Sdf
@@ -31,11 +30,6 @@ import usd_render
 _CAMERA_PATH = '/root/Camera/Camera'
 _SPP = 256
 _TIME = Usd.TimeCode(0.5)
-
-
-@pytest.fixture(autouse=True)
-def _set_mitsuba_variant():
-  mi.set_variant('cuda_ad_rgb', 'llvm_ad_rgb')
 
 
 def _set_keyframes(
@@ -61,10 +55,7 @@ def _set_shutter(
 
 def _load_stage(scene_name: str = 'point') -> Usd.Stage:
   subdir = 'shapes' if scene_name == 'geom_subsets' else 'lights'
-  stage = Usd.Stage.Open(
-      f'{test_helpers.TEST_ASSETS_PATH}/{subdir}/{scene_name}.usda'
-  )
-  stage.GetRootLayer().Reload()
+  stage = test_helpers.open_test_stage(f'{subdir}/{scene_name}.usda')
   _set_shutter(stage, (-0.5, 0.5))
   test_helpers.create_render_settings(stage, resolution=(32, 32), spp=_SPP)
   return stage
@@ -247,13 +238,14 @@ def test_emissive_mesh_renders_static():
 def test_point_instancer_motion_blur():
   stage = _load_stage()
   instancer = UsdGeom.PointInstancer.Define(stage, '/root/Instancer')
+  plane_prim = stage.GetPrimAtPath('/root/Plane')
   Sdf.CopySpec(
-      stage.GetRootLayer(),
+      plane_prim.GetPrimStack()[-1].layer,
       '/root/Plane',
       stage.GetRootLayer(),
       '/root/Instancer/ProtoPlane',
   )
-  stage.RemovePrim('/root/Plane')
+  plane_prim.SetActive(False)
   UsdGeom.Xformable.Get(stage, '/root/Instancer/ProtoPlane').AddScaleOp().Set(
       (0.7, 0.7, 1.0)
   )

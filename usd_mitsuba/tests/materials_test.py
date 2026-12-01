@@ -79,11 +79,6 @@ MITSUBA_EXAMPLE_BSDFS = [
 ]
 
 
-@pytest.fixture(autouse=True)
-def _set_mitsuba_variant():
-  mi.set_variant('cuda_ad_rgb', 'llvm_ad_rgb')
-
-
 def _assert_pytree_equals(a, b, atol: float = 1e-6, rtol: float = 1e-6):
   """Asserts that two pytrees (e.g. trees of NumPy arrays) are equal."""
   if not isinstance(a, type(b)):

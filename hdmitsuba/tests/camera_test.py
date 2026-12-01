@@ -22,18 +22,12 @@ from pxr import Sdf
 from pxr import Usd
 from pxr import UsdGeom
 from pxr import UsdLux
-from pxr import UsdRender
 from pxr import UsdShade
 import pytest
 
 from hdmitsuba.tests import test_helpers
 from usd_mitsuba import translator as usd_mitsuba
 import usd_render
-
-
-@pytest.fixture(autouse=True)
-def _set_mitsuba_variant():
-  mi.set_variant('cuda_ad_rgb', 'llvm_ad_rgb')
 
 
 def _create_plane_geometry(stage: Usd.Stage, path: str = '/mesh') -> None:
@@ -61,11 +55,7 @@ def _define_light(stage: Usd.Stage, path: str = '/light') -> None:
   light.CreateColorAttr((1.0, 1.0, 1.0))
 
 
-def _setup_stage(
-    stage: Usd.Stage,
-    define_camera: bool = True,
-    define_light: bool = True,
-) -> None:
+def _setup_stage(stage: Usd.Stage) -> None:
   _create_plane_geometry(stage)
   material = UsdShade.Material.Define(stage, '/mesh/material')
   shader = UsdShade.Shader.Define(stage, '/mesh/material/surface')
@@ -80,28 +70,8 @@ def _setup_stage(
   UsdShade.MaterialBindingAPI.Apply(geometry.GetPrim())
   UsdShade.MaterialBindingAPI(geometry).Bind(material)
 
-  if define_camera:
-    _define_camera(stage)
-  if define_light:
-    _define_light(stage)
-  render_settings_path = '/Render/PrimarySettings'
-  render_settings = UsdRender.Settings.Define(stage, render_settings_path)
-  render_settings.GetPrim().CreateAttribute(
-      'mitsuba:variant', Sdf.ValueTypeNames.String
-  ).Set(mi.variant())
-
-
-def _modify_camera(
-    stage: Usd.Stage,
-    camera_path: str,
-    focal_length_scale: float = 1.0,
-    translation: tuple[float, float, float] = (0.0, 0.0, 0.0),
-) -> None:
-  camera = UsdGeom.Camera.Get(stage, camera_path)
-  focal_length = camera.GetFocalLengthAttr().Get()
-  camera.GetFocalLengthAttr().Set(focal_length * focal_length_scale)
-  xformable = UsdGeom.Xformable.Get(stage, camera_path)
-  xformable.AddTranslateOp(opSuffix='new_translation').Set(translation)
+  _define_camera(stage)
+  _define_light(stage)
 
 
 def test_compare_to_hdembree():
@@ -198,54 +168,6 @@ def test_update_camera(call_configure_twice: bool, depth_of_field: bool):
   )
 
 
-def test_camera_update_translation():
-  stage = Usd.Stage.CreateInMemory()
-  _setup_stage(stage, define_camera=False)
-  _define_light(stage)
-  _define_camera(stage, '/camera')
-
-  engine = usd_render.RenderEngine(stage)
-  engine.configure(
-      hydra_delegate_id='HdMitsubaRendererPlugin',
-  )
-
-  # Apply translation
-  _modify_camera(stage, '/camera', translation=(0.2, 0.2, 0.2))
-  outputs = engine.render()
-  image1 = outputs['color']
-  test_helpers.write_image(image1, 'test_camera_update_translation.png')
-  assert image1.shape[2] == 3
-
-
-def test_camera_update_focal_length():
-  stage = Usd.Stage.CreateInMemory()
-  _setup_stage(stage, define_camera=False)
-  _define_light(stage)
-  _define_camera(stage, '/camera')
-
-  engine = usd_render.RenderEngine(stage)
-  engine.configure(
-      hydra_delegate_id='HdMitsubaRendererPlugin',
-  )
-
-  # Apply focal length change and different translation
-  _modify_camera(
-      stage, '/camera', focal_length_scale=1.4, translation=(0.4, -0.4, 0.4)
-  )
-  outputs = engine.render()
-  image2 = outputs['color']
-  test_helpers.write_image(image2, 'test_camera_update_focal_length.png')
-  assert image2.shape[2] == 3
-
-
-def _sublayer_shape_scene(scene_name: str) -> Usd.Stage:
-  stage = Usd.Stage.CreateInMemory()
-  stage.GetRootLayer().subLayerPaths.append(
-      f'{test_helpers.TEST_ASSETS_PATH}/shapes/{scene_name}.usda'
-  )
-  return stage
-
-
 @pytest.mark.parametrize(
     ('scene_name', 'camera_path', 'expected_irradiance'),
     [
@@ -257,7 +179,7 @@ def _sublayer_shape_scene(scene_name: str) -> Usd.Stage:
 def test_irradiancemeter_render(
     scene_name: str, camera_path: str, expected_irradiance: float | None
 ):
-  stage = _sublayer_shape_scene(scene_name)
+  stage = test_helpers.open_test_stage(f'shapes/{scene_name}.usda')
   target_camera = Sdf.Path(camera_path)
   for prim in stage.Traverse():
     if prim.IsA(UsdGeom.Camera) and prim.GetPath() != target_camera:

@@ -28,11 +28,6 @@ from usd_mitsuba import camera
 _APERTURE_SIZE = (36.0, 18.0)
 
 
-@pytest.fixture(autouse=True)
-def _set_mitsuba_variant():
-  mi.set_variant("llvm_ad_rgb")
-
-
 def _create_camera_stage() -> tuple[Usd.Stage, Gf.Matrix4d]:
   """Creates a USD in-memory stage with a configured perspective camera.
 

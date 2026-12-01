@@ -30,15 +30,9 @@ import pytest
 
 from usd_mitsuba import light
 
-_EXR_PATH = os.path.abspath('hdmitsuba/test_assets/lights/textures/envmap.png')
 _IES_PATH = os.path.abspath(
     'hdmitsuba/test_assets/lights/textures/ies/step.ies'
 )
-
-
-@pytest.fixture(autouse=True)
-def _set_mitsuba_variant():
-  mi.set_variant('cuda_ad_rgb', 'llvm_ad_rgb')
 
 
 def _create_stage_with_light(
@@ -125,39 +119,33 @@ def test_dome_light_constant():
   )
 
 
-def test_dome_light_textured():
-  stage, prim = _create_stage_with_light(UsdLux.DomeLight)
-  usd_light = UsdLux.DomeLight(prim)
-  usd_light.GetTextureFileAttr().Set(Sdf.AssetPath(_EXR_PATH))
-  usd_light.GetIntensityAttr().Set(2.5)
-
-  emitter_dict = light.convert_light(prim)
-
-  assert emitter_dict['type'] == 'envmap'
-  assert 'bitmap' in emitter_dict
-  assert emitter_dict['scale'] == 2.5
-
-
-def test_dome_light_textured_1x1():
-  """USD scenes may provide 1x1 environment maps which Mitsuba supports directly."""
-  path_1x1 = os.path.abspath(
-      'hdmitsuba/test_assets/lights/textures/envmap_1x1.png'
+@pytest.mark.parametrize(
+    ('texture_name', 'expected_size'),
+    [
+        ('envmap.png', None),
+        ('envmap_1x1.png', (1, 1)),
+    ],
+)
+def test_dome_light_textured(
+    texture_name: str, expected_size: tuple[int, int] | None
+):
+  path = os.path.abspath(
+      f'hdmitsuba/test_assets/lights/textures/{texture_name}'
   )
   stage, prim = _create_stage_with_light(UsdLux.DomeLight)
   usd_light = UsdLux.DomeLight(prim)
-  usd_light.GetTextureFileAttr().Set(Sdf.AssetPath(path_1x1))
+  usd_light.GetTextureFileAttr().Set(Sdf.AssetPath(path))
   usd_light.GetIntensityAttr().Set(2.5)
 
   emitter_dict = light.convert_light(prim)
 
   assert emitter_dict['type'] == 'envmap'
   assert 'bitmap' in emitter_dict
-  bitmap = emitter_dict['bitmap']
-  assert bitmap.width() == 1
-  assert bitmap.height() == 1
+  if expected_size is not None:
+    bitmap = emitter_dict['bitmap']
+    assert (bitmap.width(), bitmap.height()) == expected_size
   assert emitter_dict['scale'] == 2.5
-  emitter = mi.load_dict(emitter_dict)
-  assert emitter is not None
+  assert mi.load_dict(emitter_dict) is not None
 
 
 # Area of a unit sphere scaled by (2, 0.5, 1), with hdEmbree's approximation.
@@ -242,28 +230,17 @@ def test_sphere_light_area():
   # Radius should scale the to_world transform
   scale = emitter_dict['to_world'] @ mi.ScalarVector3f(1, 0, 0)
   assert abs(dr.norm(scale) - 2.0) < 1e-6
-
   np.testing.assert_allclose(
       emitter_dict['emitter']['radiance']['value'],
       mi.ScalarColor3f(5.0, 0.0, 0.0),
   )
 
-
-def test_sphere_light_area_normalized():
-  stage, prim = _create_stage_with_light(UsdLux.SphereLight)
-  usd_light = UsdLux.SphereLight(prim)
-  usd_light.GetColorAttr().Set(Gf.Vec3f(1.0, 0.0, 0.0))
-  usd_light.GetIntensityAttr().Set(5.0)
-  usd_light.GetRadiusAttr().Set(2.0)
+  # With normalize=True, radiance is divided by 4 * pi * radius^2.
   usd_light.GetNormalizeAttr().Set(True)
-
-  emitter_dict = light.convert_light(prim)
-
-  assert emitter_dict['type'] == 'sphere'
-  # Radiance should be divided by 4 * pi * radius^2
-  # 5.0 / (4 * pi * 4) = 5.0 / (16 * pi) = 5.0 / 50.26548 = 0.09947
+  normalized = light.convert_light(prim)
+  assert normalized['type'] == 'sphere'
   np.testing.assert_allclose(
-      emitter_dict['emitter']['radiance']['value'],
+      normalized['emitter']['radiance']['value'],
       mi.ScalarColor3f(5.0 / (4 * dr.pi * 4), 0.0, 0.0),
       atol=1e-5,
   )
@@ -287,29 +264,17 @@ def test_rect_light():
   sy = dr.norm(to_world @ mi.ScalarVector3f(0, 1, 0))
   assert abs(sx - 1.0) < 1e-6  # 0.5 * 2.0
   assert abs(sy - 2.0) < 1e-6  # 0.5 * 4.0
-
   np.testing.assert_allclose(
       emitter_dict['emitter']['radiance']['value'],
       mi.ScalarColor3f(0.0, 3.0, 0.0),
   )
 
-
-def test_rect_light_normalized():
-  stage, prim = _create_stage_with_light(UsdLux.RectLight)
-  usd_light = UsdLux.RectLight(prim)
-  usd_light.GetColorAttr().Set(Gf.Vec3f(0.0, 1.0, 0.0))
-  usd_light.GetIntensityAttr().Set(3.0)
-  usd_light.GetWidthAttr().Set(2.0)
-  usd_light.GetHeightAttr().Set(4.0)
+  # With normalize=True, radiance is divided by area (2 * 4 = 8).
   usd_light.GetNormalizeAttr().Set(True)
-
-  emitter_dict = light.convert_light(prim)
-
-  assert emitter_dict['type'] == 'rectangle'
-  # Area of 2x4 rectangle is 8.
-  # Radiance = 3.0 / 8.0 = 0.375
+  normalized = light.convert_light(prim)
+  assert normalized['type'] == 'rectangle'
   np.testing.assert_allclose(
-      emitter_dict['emitter']['radiance']['value'],
+      normalized['emitter']['radiance']['value'],
       mi.ScalarColor3f(0.0, 0.375, 0.0),
   )
 
@@ -351,28 +316,17 @@ def test_disk_light():
   to_world = emitter_dict['to_world']
   sx = dr.norm(to_world @ mi.ScalarVector3f(1, 0, 0))
   assert abs(sx - 3.0) < 1e-6
-
   np.testing.assert_allclose(
       emitter_dict['emitter']['radiance']['value'],
       mi.ScalarColor3f(0.0, 0.0, 4.0),
   )
 
-
-def test_disk_light_normalized():
-  stage, prim = _create_stage_with_light(UsdLux.DiskLight)
-  usd_light = UsdLux.DiskLight(prim)
-  usd_light.GetColorAttr().Set(Gf.Vec3f(0.0, 0.0, 1.0))
-  usd_light.GetIntensityAttr().Set(4.0)
-  usd_light.GetRadiusAttr().Set(3.0)
+  # With normalize=True, radiance is divided by area (pi * 3^2 = 9 * pi).
   usd_light.GetNormalizeAttr().Set(True)
-
-  emitter_dict = light.convert_light(prim)
-
-  assert emitter_dict['type'] == 'disk'
-  # Area of radius 3 disk is pi * 9.
-  # Radiance = 4.0 / (9 * pi) = 0.14147
+  normalized = light.convert_light(prim)
+  assert normalized['type'] == 'disk'
   np.testing.assert_allclose(
-      emitter_dict['emitter']['radiance']['value'],
+      normalized['emitter']['radiance']['value'],
       mi.ScalarColor3f(0.0, 0.0, 4.0 / (9 * dr.pi)),
   )
 

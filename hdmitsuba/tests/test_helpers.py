@@ -36,6 +36,18 @@ TEST_ASSETS_PATH = 'hdmitsuba/test_assets'
 OUTPUTS_DIR = os.environ.get('TEST_UNDECLARED_OUTPUTS_DIR', 'test_outputs')
 
 
+def open_test_stage(rel_path: str) -> Usd.Stage:
+  """Opens `rel_path` under `TEST_ASSETS_PATH` isolated via a sublayer."""
+  path = f'{TEST_ASSETS_PATH}/{rel_path}'
+  stage = Usd.Stage.CreateInMemory()
+  stage.GetRootLayer().subLayerPaths.append(path)
+  if rs_path := Sdf.Layer.FindOrOpen(path).pseudoRoot.GetInfo(
+      UsdRender.Tokens.renderSettingsPrimPath
+  ):
+    stage.SetMetadata(UsdRender.Tokens.renderSettingsPrimPath, rs_path)
+  return stage
+
+
 def create_render_settings(
     stage: Usd.Stage,
     resolution: tuple[int, int] = (200, 140),
@@ -184,11 +196,14 @@ def assert_hydra_equal_to_offline(
 # USD render var data types of the AOVs rendered by `render_aovs`.
 _AOV_DATA_TYPES = {
     'albedo': 'color3f',
+    'color': 'color3f',
     'depth': 'float',
     'dp_du': 'vector3f',
     'dp_dv': 'vector3f',
     'geo_normal': 'normal3f',
+    'instanceId': 'int',
     'position': 'point3f',
+    'primId': 'int',
     'prim_index': 'int',
     'sh_normal': 'normal3f',
     'shape_index': 'int',

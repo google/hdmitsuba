@@ -361,11 +361,6 @@ def make_test_si(
   return si
 
 
-def set_default_variant() -> None:
-  """Sets the default Mitsuba variant for MaterialX tests."""
-  mi.set_variant('cuda_ad_rgb', 'llvm_ad_rgb')
-
-
 def set_variant_or_skip(*variants: str) -> None:
   """Sets the first available Mitsuba variant from `variants`, or skips the test.
 

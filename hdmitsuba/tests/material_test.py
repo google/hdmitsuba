@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import mitsuba as mi
 import numpy as np
 from pxr import Gf
 from pxr import Plug
@@ -27,11 +26,6 @@ import pytest
 
 from hdmitsuba.tests import test_helpers
 import usd_render
-
-
-@pytest.fixture(autouse=True)
-def _set_mitsuba_variant():
-  mi.set_variant('cuda_ad_rgb', 'llvm_ad_rgb')
 
 
 @pytest.mark.parametrize(
@@ -100,60 +94,33 @@ def test_render_usdz(tmp_path, scene_name: str, textures: list[str]):
   )
 
 
-def test_texture_fallback():
+@pytest.mark.parametrize(
+    ('scene_name', 'output_prefix', 'dominant_channel'),
+    [
+        ('texture_fallback', 'test_fallback_texture', 1),
+        ('texture_fallback_corrupt', 'test_fallback_texture_corrupt', 2),
+    ],
+)
+def test_texture_fallback(
+    scene_name: str, output_prefix: str, dominant_channel: int
+):
   stage = Usd.Stage.Open(
-      f'{test_helpers.TEST_ASSETS_PATH}/materials/texture_fallback.usda'
+      f'{test_helpers.TEST_ASSETS_PATH}/materials/{scene_name}.usda'
   )
-  camera_path = '/root/Camera/Camera'
   test_helpers.create_render_settings(stage)
 
   image_hd, image_usd = test_helpers.assert_hydra_equal_to_offline(
-      stage, camera_path, 'test_fallback_texture', spp=8, atol=0.05
+      stage, '/root/Camera/Camera', output_prefix, spp=8, atol=0.05
   )
-
-  info_msg = (
-      'The fallback color being green central pixel should have its green'
-      ' component dominant.'
-  )
-  center_pixel_hd = image_hd[70, 100, :3]
-  assert center_pixel_hd[1] > center_pixel_hd[0], info_msg
-  assert center_pixel_hd[1] > center_pixel_hd[2], info_msg
-
-  center_pixel_usd = image_usd[70, 100, :3]
-  assert center_pixel_usd[1] > center_pixel_usd[0], info_msg
-  assert center_pixel_usd[1] > center_pixel_usd[2], info_msg
-
-
-def test_texture_fallback_corrupt():
-  stage = Usd.Stage.Open(
-      f'{test_helpers.TEST_ASSETS_PATH}/materials/texture_fallback_corrupt.usda'
-  )
-  camera_path = '/root/Camera/Camera'
-  test_helpers.create_render_settings(stage)
-
-  image_hd, image_usd = test_helpers.assert_hydra_equal_to_offline(
-      stage, camera_path, 'test_fallback_texture_corrupt', spp=8, atol=0.05
-  )
-
-  info_msg = (
-      'The fallback color being blue central pixel should have its blue'
-      ' component dominant.'
-  )
-  center_pixel_hd = image_hd[70, 100, :3]
-  assert center_pixel_hd[2] > center_pixel_hd[0], info_msg
-  assert center_pixel_hd[2] > center_pixel_hd[1], info_msg
-
-  center_pixel_usd = image_usd[70, 100, :3]
-  assert center_pixel_usd[2] > center_pixel_usd[0], info_msg
-  assert center_pixel_usd[2] > center_pixel_usd[1], info_msg
+  other_channels = [c for c in range(3) if c != dominant_channel]
+  for image in (image_hd, image_usd):
+    center_pixel = image[70, 100, :3]
+    for other in other_channels:
+      assert center_pixel[dominant_channel] > center_pixel[other]
 
 
 def test_modify_material():
-  stage = Usd.Stage.Open(
-      f'{test_helpers.TEST_ASSETS_PATH}/materials/materials.usda'
-  )
-  session_layer = stage.GetSessionLayer()
-  stage.SetEditTarget(session_layer)
+  stage = test_helpers.open_test_stage('materials/materials.usda')
 
   camera_path = '/root/Camera/Camera'
   test_helpers.create_render_settings(stage)
@@ -190,10 +157,7 @@ def test_modify_material():
 
 @pytest.mark.parametrize('render_context', ['', 'glslfx'])
 def test_unsupported_diffuse_falls_back_to_display_color(render_context: str):
-  stage = Usd.Stage.Open(
-      f'{test_helpers.TEST_ASSETS_PATH}/materials/display_color.usda'
-  )
-  stage.SetEditTarget(stage.GetSessionLayer())
+  stage = test_helpers.open_test_stage('materials/display_color.usda')
   cube = stage.GetPrimAtPath('/root/Cube/Cube')
   cube.GetAttribute('primvars:displayColor').Set([(0.1, 0.9, 0.15)])
   mat = UsdShade.Material.Define(stage, '/root/_materials/PtexMat')
@@ -239,10 +203,7 @@ def test_unsupported_diffuse_falls_back_to_display_color(render_context: str):
 
 
 def test_unused_texture_not_loaded(capfd):
-  stage = Usd.Stage.Open(
-      f'{test_helpers.TEST_ASSETS_PATH}/materials/display_color.usda'
-  )
-  stage.SetEditTarget(stage.GetSessionLayer())
+  stage = test_helpers.open_test_stage('materials/display_color.usda')
   mat = UsdShade.Material.Define(stage, '/root/Mat')
   surf = UsdShade.Shader.Define(stage, '/root/Mat/Surface')
   surf.CreateIdAttr('UsdPreviewSurface')

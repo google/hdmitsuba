@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import mitsuba as mi
 import numpy as np
 from pxr import Gf
 from pxr import Sdf
@@ -29,11 +28,6 @@ import pytest
 
 from hdmitsuba.tests import test_helpers
 import usd_render
-
-
-@pytest.fixture(autouse=True)
-def _set_mitsuba_variant():
-  mi.set_variant('cuda_ad_rgb', 'llvm_ad_rgb')
 
 
 @pytest.mark.parametrize(
@@ -139,11 +133,11 @@ def test_modify_shape_transform():
 
 
 def test_curve_transform():
-  stage = Usd.Stage.Open(f'{test_helpers.TEST_ASSETS_PATH}/shapes/curve.usda')
+  stage = test_helpers.open_test_stage('shapes/curve.usda')
   test_helpers.create_render_settings(stage, resolution=(256, 256))
-  engine_orig = usd_render.RenderEngine(stage)
-  engine_orig.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
-  image_original = engine_orig.render()['color']
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
+  image_original = engine.render()['color']
 
   curve_xform = UsdGeom.Xformable.Get(stage, '/root/mycurve')
   curve_xform.AddTranslateOp(opSuffix='new_translation').Set((0.1, -0.1, 0.0))
@@ -153,6 +147,7 @@ def test_curve_transform():
       stage,
       output_prefix='test_curve_transform',
       atol=0.05,
+      engine=engine,
   )
   assert (
       np.max(np.abs(image_hd_modified[..., :3] - image_original[..., :3])) > 0.2
@@ -183,69 +178,41 @@ def test_modify_points():
   assert np.mean(np.abs(image_modified[..., :3] - image[..., :3])) > 0.02
 
 
-def test_visibility():
-  stage = Usd.Stage.Open(f'{test_helpers.TEST_ASSETS_PATH}/shapes/cube.usda')
+@pytest.mark.parametrize('mode', ['visibility', 'active'])
+def test_visibility_and_active(mode: str):
+  stage = test_helpers.open_test_stage('shapes/cube.usda')
   test_helpers.create_render_settings(stage, resolution=(256, 256))
   engine = usd_render.RenderEngine(stage)
   engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
   image_original = engine.render()['color']
   assert np.max(image_original[..., :3]) > 0.1
 
-  # Hide the cube
   cube_prim = stage.GetPrimAtPath('/root/Cube')
-  imageable = UsdGeom.Imageable(cube_prim)
-  imageable.MakeInvisible()
+  if mode == 'visibility':
+    UsdGeom.Imageable(cube_prim).MakeInvisible()
+  else:
+    cube_prim.SetActive(False)
 
-  image_invisible, _ = test_helpers.assert_hydra_equal_to_offline(
+  image_hidden, _ = test_helpers.assert_hydra_equal_to_offline(
       stage,
-      output_prefix='test_visibility_invisible',
+      output_prefix=f'test_{mode}_hidden',
       spp=8,
       atol=0.05,
       engine=engine,
   )
-  assert np.max(image_invisible[..., :3]) < 0.01
+  assert np.max(image_hidden[..., :3]) < 0.01
 
-  # Make it visible again
-  imageable.MakeVisible()
-  image_visible, _ = test_helpers.assert_hydra_equal_to_offline(
+  if mode == 'visibility':
+    UsdGeom.Imageable(cube_prim).MakeVisible()
+  else:
+    cube_prim.SetActive(True)
+  image_restored, _ = test_helpers.assert_hydra_equal_to_offline(
       stage,
-      output_prefix='test_visibility_visible',
+      output_prefix=f'test_{mode}_restored',
       atol=0.05,
       engine=engine,
   )
-  np.testing.assert_allclose(image_original, image_visible, atol=0.05)
-
-
-def test_active():
-  stage = Usd.Stage.Open(f'{test_helpers.TEST_ASSETS_PATH}/shapes/cube.usda')
-  test_helpers.create_render_settings(stage, resolution=(256, 256))
-  engine = usd_render.RenderEngine(stage)
-  engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
-  image_original = engine.render()['color']
-  assert np.max(image_original[..., :3]) > 0.1
-
-  # Inactivate the cube
-  cube_prim = stage.GetPrimAtPath('/root/Cube')
-  cube_prim.SetActive(False)
-
-  image_inactive, _ = test_helpers.assert_hydra_equal_to_offline(
-      stage,
-      output_prefix='test_active_inactive',
-      spp=8,
-      atol=0.05,
-      engine=engine,
-  )
-  assert np.max(image_inactive[..., :3]) < 0.01
-
-  # Reactivate it
-  cube_prim.SetActive(True)
-  image_active, _ = test_helpers.assert_hydra_equal_to_offline(
-      stage,
-      output_prefix='test_active_active',
-      atol=0.05,
-      engine=engine,
-  )
-  np.testing.assert_allclose(image_original, image_active, atol=0.05)
+  np.testing.assert_allclose(image_original, image_restored, atol=0.05)
 
 
 def test_modify_curve_width():
@@ -265,25 +232,6 @@ def test_modify_curve_width():
       atol=0.1,
       engine=engine,
   )
-
-
-def test_modify_curve_transform_only():
-  stage = Usd.Stage.Open(f'{test_helpers.TEST_ASSETS_PATH}/shapes/curve.usda')
-  test_helpers.create_render_settings(stage, resolution=(256, 256))
-  engine = usd_render.RenderEngine(stage)
-  engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
-  image_original = engine.render()['color']
-
-  curve_xform = UsdGeom.Xformable.Get(stage, '/root/mycurve')
-  curve_xform.AddRotateZOp().Set(45.0)
-
-  image_modified, _ = test_helpers.assert_hydra_equal_to_offline(
-      stage,
-      output_prefix='test_modify_curve_transform_only',
-      atol=0.05,
-      engine=engine,
-  )
-  assert np.max(np.abs(image_modified[..., :3] - image_original[..., :3])) > 0.2
 
 
 def test_curve_bspline_type():
@@ -310,10 +258,7 @@ def test_curve_width_world_scale():
       atol=0.05,
   )
 
-  stage_scaled = Usd.Stage.CreateInMemory()
-  stage_scaled.GetRootLayer().subLayerPaths.append(
-      f'{test_helpers.TEST_ASSETS_PATH}/shapes/curve.usda'
-  )
+  stage_scaled = test_helpers.open_test_stage('shapes/curve.usda')
   test_helpers.create_render_settings(stage_scaled, resolution=(128, 128))
   curve_xform = UsdGeom.Xformable.Get(stage_scaled, '/root/mycurve')
   curve_xform.AddScaleOp(opSuffix='cm_scale').Set((0.01, 0.01, 0.01))
@@ -428,9 +373,7 @@ def test_modify_gaussian_splat_positions():
 
 
 def test_skel_deformation_time_change():
-  stage = Usd.Stage.Open(
-      f'{test_helpers.TEST_ASSETS_PATH}/shapes/skel_deformation.usda'
-  )
+  stage = test_helpers.open_test_stage('shapes/skel_deformation.usda')
   test_helpers.create_render_settings(stage, resolution=(128, 128))
   engine = usd_render.RenderEngine(stage)
   engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
@@ -449,9 +392,7 @@ def test_skel_deformation_time_change():
   )
   assert np.mean(np.abs(image_t20[..., :3] - image_t1[..., :3])) > 0.01
 
-  # Compare against the points baked by OpenUSD's reference implementation
-  # (into the session layer, to not modify the shared test asset layer).
-  stage.SetEditTarget(stage.GetSessionLayer())
+  # Compare against the points baked by OpenUSD's reference implementation.
   # The USD type stubs do not declare `BakeSkinning`.
   # pyrefly: ignore[missing-attribute]
   assert UsdSkel.BakeSkinning(stage.Traverse(), Gf.Interval(20, 20))

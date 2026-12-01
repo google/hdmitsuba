@@ -36,8 +36,6 @@
 
 PXR_NAMESPACE_OPEN_SCOPE
 
-using mitsuba::Object;
-
 template <typename Scene>
 struct MitsubaStaticState {
   MitsubaStaticState() {
