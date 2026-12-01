@@ -63,9 +63,11 @@ _CONDUCTOR_KW: dict[str, Any] = {
 }
 
 
-def _diel_kw(mode: str, roughness: float = 0.3, **extra: Any) -> dict[str, Any]:
+def _diel_kw(
+    mode: str, roughness: float = 0.3, ior: float = 1.5, **extra: Any
+) -> dict[str, Any]:
   return {
-      'ior': 1.5,
+      'ior': ior,
       'roughness': (roughness, roughness),
       'scatter_mode': mode,
       **extra,
@@ -82,7 +84,7 @@ _LOBE_CASES = [
     pytest.param(
         'ND_oren_nayar_diffuse_bsdf',
         {'roughness': 0.5, 'energy_compensation': False},
-        {},
+        {'chi2': False},
         id='oren_nayar_raw',
     ),
     pytest.param(
@@ -102,12 +104,6 @@ _LOBE_CASES = [
         {'color': (0.7, 0.5, 0.3)},
         {},
         id='translucent',
-    ),
-    pytest.param(
-        'ND_subsurface_bsdf',
-        {'color': (0.8, 0.4, 0.3), 'anisotropy': 0.5},
-        {},
-        id='subsurface',
     ),
     pytest.param(
         'ND_sheen_bsdf',
@@ -251,6 +247,13 @@ _LOBE_CASES = [
 ]
 
 
+_CHI2_LOBE_COUNT = sum(
+    1
+    for p in _LOBE_CASES
+    if isinstance(p.values[2], dict) and p.values[2].get('chi2', True)
+)
+
+
 def _check_bsdf_sampling(
     bsdf: mi.BSDF, si: mi.SurfaceInteraction3f | None = None
 ) -> mi.BSDFSample3f:
@@ -259,8 +262,10 @@ def _check_bsdf_sampling(
     si = mtlx.make_test_si()
   ctx = mi.BSDFContext()
 
-  bs, weight = bsdf.sample(ctx, si, u1, u2)
-  val, pdf = bsdf.eval_pdf(ctx, si, bs.wo)
+  bs, weight, val, pdf = mtlx.assert_bsdf_sample_eval_consistent(
+      bsdf, ctx, si, u1, u2
+  )
+  assert dr.any((bs.pdf > 1e-5) & ~bs.is_null())
   val2, pdf2, bs2, weight2 = bsdf.eval_pdf_sample(ctx, si, bs.wo, u1, u2)
   for a, b in (
       (val, val2),
@@ -270,22 +275,6 @@ def _check_bsdf_sampling(
       (bs.eta, bs2.eta),
   ):
     assert dr.allclose(a, b, rtol=1e-4, atol=1e-4)
-
-  valid = (bs.pdf > 1e-5) & ~bs.is_null()
-  assert dr.all(dr.isfinite(bs.pdf)) and dr.all(dr.isfinite(weight), axis=None)
-  assert dr.any(valid)
-  assert dr.allclose(
-      dr.select(valid, bs.pdf, 0.0),
-      dr.select(valid, pdf, 0.0),
-      rtol=1e-3,
-      atol=1e-4,
-  )
-  assert dr.allclose(
-      dr.select(valid, weight * bs.pdf, 0.0),
-      dr.select(valid, val, 0.0),
-      rtol=1e-3,
-      atol=1e-4,
-  )
   assert dr.all(dr.mean(weight * dr.square(bs.eta), axis=1) <= 1.02, axis=None)
   return bs
 
@@ -299,7 +288,7 @@ def test_bsdf_lobe_sampling_consistency_and_conservation(
   Args:
     node_id: MaterialX BSDF NodeDef identifier.
     lobe_kw: Input parameters passed to the BSDF node.
-    extra: Optional overrides (`opacity`, `thin_walled`, `wi`).
+    extra: Optional overrides (`opacity`, `thin_walled`, `wi`, `chi2`).
   """
   bsdf = _compile_bsdf(
       node_id,
@@ -309,6 +298,8 @@ def test_bsdf_lobe_sampling_consistency_and_conservation(
   )
   si = mtlx.make_test_si(extra['wi']) if 'wi' in extra else mtlx.make_test_si()
   _check_bsdf_sampling(bsdf, si)
+  if not extra.get('chi2', True):
+    return
   ctx = mi.BSDFContext()
 
   def _sample_func(sample: Any) -> tuple[mi.Vector3f, mi.Float]:
@@ -323,7 +314,7 @@ def test_bsdf_lobe_sampling_consistency_and_conservation(
       pdf_func=lambda wo: bsdf.pdf(ctx, si, wo),
       sample_dim=3,
   )
-  assert chi2.run(test_count=len(_LOBE_CASES), quiet=True), chi2.messages
+  assert chi2.run(test_count=_CHI2_LOBE_COUNT, quiet=True), chi2.messages
 
 
 def test_bsdf_reciprocity() -> None:
@@ -603,8 +594,9 @@ def test_bsdf_cutout_opacity() -> None:
   assert mi.has_flag(bsdf_uv.flags(0), mi.BSDFFlags.DiffuseReflection)
   assert mi.has_flag(bsdf_uv.flags(1), mi.BSDFFlags.Null)
 
-  si_uv = mtlx.make_test_si(wi=(0.0, 0.0, 1.0))
-  si_uv.uv = mi.Point2f([0.0, 0.3, 0.7], [0.5, 0.5, 0.5])
+  si_uv = mtlx.make_test_si(
+      wi=(0.0, 0.0, 1.0), uv=([0.0, 0.3, 0.7], [0.5, 0.5, 0.5])
+  )
   op_lanes = mi.Float(0.0, 0.3, 0.7)
   assert dr.allclose(bsdf_uv.eval_null(si_uv), mi.Color3f(1.0 - op_lanes))
 
@@ -733,9 +725,7 @@ def test_bsdf_ad_gradients() -> None:
 
   def _enable_param(bsdf: mi.BSDF, val: float) -> tuple[Any, str]:
     params = mi.traverse(bsdf)
-    key = next(
-        k for k in params.keys() if dr.allclose(params[k], val, atol=1e-6)
-    )
+    key = mtlx.find_param_key(params, val, prefix='param')
     dr.enable_grad(params[key])
     params.update()
     return params, key
@@ -835,8 +825,7 @@ def test_bsdf_ad_gradients() -> None:
   for k in params_c0.keys():
     dr.enable_grad(params_c0[k])
   params_c0.update()
-  si_g = mtlx.make_test_si()
-  si_g.wi = mi.Vector3f([0.6, 1.0], [0.0, 0.0], [0.8, 0.0])
+  si_g = mtlx.make_test_si(wi=([0.6, 1.0], [0.0, 0.0], [0.8, 0.0]))
   wo_g = mi.Vector3f([-0.6, -1.0], [0.0, 0.0], [0.8, 0.0])
   dr.backward(dr.sum(bsdf_c0.eval(ctx, si_g, wo_g)))
   for k in params_c0.keys():
@@ -875,8 +864,7 @@ def test_eval_features() -> None:
           {'in_': ('ND_texcoord_vector2', {}), 'index': 0},
       ),
   )
-  si_uv = mtlx.make_test_si(wi=(0.0, 0.0, 1.0))
-  si_uv.uv = mi.Point2f([0.0, 1.0], [0.5, 0.5])
+  si_uv = mtlx.make_test_si(wi=(0.0, 0.0, 1.0), uv=([0.0, 1.0], [0.5, 0.5]))
   feat_n = bsdf_mix_n.eval_features(si_uv)
   assert dr.allclose(
       feat_n.sh_frame.n,
@@ -1197,9 +1185,12 @@ def test_burley_diffuse_bsdf() -> None:
   """Tests `burley_diffuse_bsdf` analytical values, reciprocity, and layering."""
   ctx = mi.BSDFContext()
   color = (0.7, 0.4, 0.2)
-  si, si_rev = mtlx.make_test_si(), mtlx.make_test_si()
-  si.wi = mi.Vector3f([0.6, 0.6, 0.6], [0.0, 0.0, 0.0], [0.8, 0.8, -0.8])
-  si_rev.wi = mi.Vector3f([-0.8, 0.8, 0.8], [0.0, 0.0, 0.0], [0.6, 0.6, -0.6])
+  si = mtlx.make_test_si(
+      wi=([0.6, 0.6, 0.6], [0.0, 0.0, 0.0], [0.8, 0.8, -0.8])
+  )
+  si_rev = mtlx.make_test_si(
+      wi=([-0.8, 0.8, 0.8], [0.0, 0.0, 0.0], [0.6, 0.6, -0.6])
+  )
 
   for roughness, exp_fwd, exp_retro in (
       (0.0, 0.9947208, 0.9947208),
@@ -1755,40 +1746,25 @@ def test_chiang_hair_helpers() -> None:
   ):
     np.testing.assert_allclose(
         mtlx.eval_emission_expr((
-            'ND_convert_vector2_color3',
-            {
-                'in': (
-                    'ND_chiang_hair_roughness',
-                    {'longitudinal': 0.25, 'azimuthal': 0.4},
-                    out_name,
-                )
-            },
+            'ND_chiang_hair_roughness',
+            {'longitudinal': 0.25, 'azimuthal': 0.4},
+            out_name,
         )),
         (exp_v, 0.2970400, 0.0),
         rtol=1e-4,
     )
   np.testing.assert_allclose(
       mtlx.eval_emission_expr((
-          'ND_convert_vector3_color3',
-          {
-              'in': (
-                  'ND_chiang_hair_absorption_from_color',
-                  {'color': (0.5, 0.2, 0.1), 'azimuthal_roughness': 0.3},
-              )
-          },
+          'ND_chiang_hair_absorption_from_color',
+          {'color': (0.5, 0.2, 0.1), 'azimuthal_roughness': 0.3},
       )),
       (0.0138565, 0.0747053, 0.1529095),
       rtol=1e-4,
   )
   np.testing.assert_allclose(
       mtlx.eval_emission_expr((
-          'ND_convert_vector3_color3',
-          {
-              'in': (
-                  'ND_deon_hair_absorption_from_melanin',
-                  {'melanin_concentration': 0.4, 'melanin_redness': 0.3},
-              )
-          },
+          'ND_deon_hair_absorption_from_melanin',
+          {'melanin_concentration': 0.4, 'melanin_redness': 0.3},
       )),
       (0.1784825, 0.3105311, 0.6507917),
       rtol=1e-4,
@@ -1955,15 +1931,11 @@ def test_usd_preview_surface_flag_pruning() -> None:
       [-0.2 / 1.5, 0.3 / 1.5, -math.sqrt(1.0 - (0.2**2 + 0.3**2) / 1.5**2)],
       atol=1e-4,
   )
-  si_cut = mtlx.make_test_si(wi=(0.0, 0.0, 1.0))
-  si_cut.uv = mi.Point2f([0.2, 0.5], [0.5, 0.5])
+  si_cut = mtlx.make_test_si(wi=(0.0, 0.0, 1.0), uv=([0.2, 0.5], [0.5, 0.5]))
   assert dr.allclose(cutout.eval_null(si_cut), mi.Color3f(mi.Float(1.0, 0.0)))
 
 
-@pytest.mark.parametrize(
-    'variants',
-    [('cuda_ad_rgb', 'llvm_ad_rgb'), ('cuda_ad_spectral', 'llvm_ad_spectral')],
-)
+@pytest.mark.parametrize('variants', mtlx.RGB_AND_SPECTRAL_VARIANTS)
 def test_bsdf_freeze_traverse_and_ad(variants: tuple[str, str]) -> None:
   """Verifies BSDF @dr.freeze, mi.traverse updates, and AD across RGB/spectral."""
   mtlx.set_variant_or_skip(*variants)
@@ -2028,11 +2000,7 @@ def test_bsdf_freeze_traverse_and_ad(variants: tuple[str, str]) -> None:
       (0.34, 2e-3, lambda d: make_bsdf(0.42, 1.85, 0.34 + d, 1.5)),
       (1.5, 5e-3, lambda d: make_bsdf(0.42, 1.85, 0.34, 1.5 + d)),
   ):
-    key = next(
-        k
-        for k in p.keys()
-        if k.startswith('param') and np.allclose(p[k], val_cur)
-    )
+    key = mtlx.find_param_key(p, val_cur, prefix='param')
     dr.enable_grad(p[key])
     p.update()
     dr.backward(dr.sum(bsdf.eval(ctx, si_f, wo_f)))

@@ -49,6 +49,11 @@ _TUPLE_SDF_TYPES = {
     4: Sdf.ValueTypeNames.Color4f,
 }
 
+RGB_AND_SPECTRAL_VARIANTS = (
+    pytest.param(('cuda_ad_rgb', 'llvm_ad_rgb'), id='rgb'),
+    pytest.param(('cuda_ad_spectral', 'llvm_ad_spectral'), id='spectral'),
+)
+
 
 def define_quad(
     stage: Usd.Stage, path: str, half_size: float = 0.8
@@ -281,6 +286,27 @@ def compile_mtlx_material(
   return usd_mitsuba_material.convert_material(material.GetPrim())[:2]
 
 
+def compile_emission(
+    expr: Any, *, stage: Usd.Stage | None = None
+) -> mi.Emitter:
+  """Compiles a MaterialX expression via `ND_surface_unlit.emission_color`.
+
+  Args:
+    expr: Value, `UsdShade.Shader`/`Output`, or
+      `(node_id, input_dict[, output_name])` tuple to plug into
+      `ND_surface_unlit.emission_color`.
+    stage: Optional USD stage to reuse.
+
+  Returns:
+    The compiled `mi.Emitter`.
+  """
+  _, em = compile_mtlx_material(
+      'ND_surface_unlit', stage=stage, emission_color=expr
+  )
+  assert em is not None
+  return em
+
+
 def eval_emission_expr(
     emission_color: Any,
     *,
@@ -336,17 +362,29 @@ def eval_emission_expr(
 
 
 def make_test_si(
-    wi: tuple[float, float, float] = (0.3, -0.4, 0.8660254),
+    wi: Any = (0.3, -0.4, 0.8660254),
+    *,
+    size: int = 1,
+    p: Any = None,
+    uv: Any = None,
 ) -> mi.SurfaceInteraction3f:
   """Creates a SurfaceInteraction3f with a canonical Z-up shading frame.
 
   Args:
-    wi: Incident direction in the local shading frame (will be normalized).
+    wi: Incident direction in the local shading frame (3-tuple or `mi.Vector3f`,
+      will be normalized).
+    size: Number of lanes (`1` uses scalar-safe zero initialization).
+    p: Optional world-space hit position (3-tuple or `mi.Point3f`).
+    uv: Optional texture coordinates (2-tuple or `mi.Point2f`).
 
   Returns:
     A `mi.SurfaceInteraction3f` initialized with `wi` and a Z-up frame.
   """
-  si = dr.zeros(mi.SurfaceInteraction3f)
+  si = (
+      dr.zeros(mi.SurfaceInteraction3f)
+      if size == 1
+      else dr.zeros(mi.SurfaceInteraction3f, size)
+  )
   si.n = mi.Normal3f(0.0, 0.0, 1.0)
   si.sh_frame = mi.Frame3f(
       mi.Vector3f(1.0, 0.0, 0.0),
@@ -355,10 +393,127 @@ def make_test_si(
   )
   si.dp_du = mi.Vector3f(1.0, 0.0, 0.0)
   si.dp_dv = mi.Vector3f(0.0, 1.0, 0.0)
-  si.wi = dr.normalize(mi.Vector3f(*wi))
+  si.wi = dr.normalize(mi.Vector3f(*wi) if isinstance(wi, tuple) else wi)
+  if p is not None:
+    si.p = mi.Point3f(*p) if isinstance(p, tuple) else p
+  if uv is not None:
+    si.uv = mi.Point2f(*uv) if isinstance(uv, tuple) else uv
   if mi.is_spectral:
     si.wavelengths = mi.Spectrum(450.0, 530.0, 610.0, 680.0)
   return si
+
+
+def make_position_batch(
+    stage: Usd.Stage,
+    xs: Any,
+    ys: Any = 0.0,
+    zs: Any = 0.0,
+) -> tuple[
+    mi.SurfaceInteraction3f, UsdShade.Shader, UsdShade.Shader, UsdShade.Shader
+]:
+  """Creates a batched `SurfaceInteraction3f` and world-position extractors.
+
+  Args:
+    stage: The USD stage in which to define the position extractor shaders.
+    xs: Sequence or array of X coordinates (determines batch lane count).
+    ys: Y coordinate scalar, sequence, or array.
+    zs: Z coordinate scalar, sequence, or array.
+
+  Returns:
+    Tuple of `(si, px, py, pz)`.
+  """
+  si = make_test_si(wi=(0.0, 0.0, 1.0), size=len(xs), p=(xs, ys, zs))
+  pos = define_shader(stage, 'Pos', 'ND_position_vector3', space='world')
+  px = define_shader(stage, 'Px', 'ND_extract_vector3', in_=pos, index=0)
+  py = define_shader(stage, 'Py', 'ND_extract_vector3', in_=pos, index=1)
+  pz = define_shader(stage, 'Pz', 'ND_extract_vector3', in_=pos, index=2)
+  return si, px, py, pz
+
+
+def num_params(
+    obj: Any, prefix: str | tuple[str, ...] = 'radiance.param'
+) -> int:
+  """Counts `mi.traverse(obj)` keys matching `prefix`."""
+  return sum(k.startswith(prefix) for k in mi.traverse(obj).keys())
+
+
+def find_param_key(
+    params: Any,
+    val: float | None = None,
+    prefix: str = 'radiance.param',
+) -> str:
+  """Finds the first parameter key in `params` matching `prefix` (and `val`)."""
+  return next(
+      k
+      for k in params.keys()
+      if k.startswith(prefix) and (val is None or np.allclose(params[k], val))
+  )
+
+
+def check_freeze_update_and_ad(
+    expr: Any,
+    si: mi.SurfaceInteraction3f,
+    param_init: float,
+    param_new: float,
+    expected0: Any,
+    expected1: Any,
+    expected_grad: float,
+    *,
+    atol: float = 1e-5,
+    rtol: float = 1e-5,
+) -> mi.Emitter:
+  """Verifies `@dr.freeze`, `mi.traverse` updates, and AD on an emission expr."""
+  em = compile_emission(expr)
+  np.testing.assert_allclose(em.eval(si), expected0, atol=atol)
+
+  @dr.freeze
+  def eval_frozen(s: mi.SurfaceInteraction3f) -> mi.Spectrum:
+    return em.eval(s)
+
+  for _ in range(2):
+    np.testing.assert_allclose(eval_frozen(si), expected0, atol=atol)
+
+  params = mi.traverse(em)
+  key = find_param_key(params, param_init)
+  params[key] = mi.Float(param_new)
+  params.update()
+  np.testing.assert_allclose(eval_frozen(si), expected1, atol=atol)
+
+  dr.enable_grad(params[key])
+  params.update()
+  dr.backward(dr.sum(em.eval(si).x))
+  np.testing.assert_allclose(dr.grad(params[key]), expected_grad, rtol=rtol)
+  return em
+
+
+def assert_bsdf_sample_eval_consistent(
+    bsdf: mi.BSDF,
+    ctx: mi.BSDFContext,
+    si: mi.SurfaceInteraction3f,
+    u1: mi.Float,
+    u2: mi.Point2f,
+) -> tuple[mi.BSDFSample3f, mi.Spectrum, mi.Spectrum, mi.Float]:
+  """Samples `bsdf` and checks finiteness, non-negativity, and `eval_pdf`."""
+  bs, w = bsdf.sample(ctx, si, u1, u2)
+  val, pdf = bsdf.eval_pdf(ctx, si, bs.wo)
+  for arr in (w, val):
+    assert dr.all(dr.isfinite(arr), axis=None)
+    assert dr.all(arr >= -1e-6, axis=None)
+  assert dr.all(dr.isfinite(bs.pdf)) and dr.all(dr.isfinite(pdf))
+  valid = (bs.pdf > 1e-5) & ~bs.is_null()
+  assert dr.allclose(
+      dr.select(valid, bs.pdf, 0.0),
+      dr.select(valid, pdf, 0.0),
+      rtol=1e-3,
+      atol=1e-4,
+  )
+  assert dr.allclose(
+      dr.select(valid, w * bs.pdf, 0.0),
+      dr.select(valid, val, 0.0),
+      rtol=1e-3,
+      atol=1e-4,
+  )
+  return bs, w, val, pdf
 
 
 def set_variant_or_skip(*variants: str) -> None:
