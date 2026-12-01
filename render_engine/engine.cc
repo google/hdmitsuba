@@ -34,7 +34,6 @@
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/base/tf/pyLock.h>
 #include <pxr/base/tf/staticTokens.h>
-#include <pxr/base/tf/stringUtils.h>
 #include <pxr/base/tf/token.h>
 #include <pxr/base/vt/dictionary.h>
 #include <pxr/base/vt/value.h>
@@ -150,10 +149,10 @@ std::vector<RenderEngine::AovInfo> GetAovInfos(
     if (descriptor.format == HdFormat::HdFormatInvalid) {
       TF_WARN(
           "Render delegate does not support given AOV source. Ignoring aov %s",
-          var.sourceName.c_str());
+          source_name.c_str());
       continue;
     }
-    std::string name = TfGetBaseName(var.renderVarPath.GetString());
+    std::string name = var.renderVarPath.GetName();
     if (name.empty()) {
       throw std::invalid_argument("Invalid AOV:RenderVar Basename empty.");
     }
@@ -379,7 +378,6 @@ RenderEngine::RenderEngine(UsdStagePtr stage)
 RenderEngine::~RenderEngine() = default;
 
 void RenderEngine::CreateRenderBuffers() {
-  render_buffer_ids_.clear();
   for (auto& aov : aov_ids_) {
     SdfPath render_buffer_id =
         SdfPath("/task_controller").AppendChild(TfToken(aov.channel_name));
@@ -406,14 +404,9 @@ void RenderEngine::ClearRenderBuffers() {
 
 pxr::HdRenderPassAovBindingVector RenderEngine::CreateAovBindings() {
   HdRenderPassAovBindingVector aov_bindings;
-  if (render_buffer_ids_.size() != aov_ids_.size()) {
-    TF_FATAL_ERROR(
-        "Render buffer ids and aov ids must have the same size: %zu vs %zu",
-        render_buffer_ids_.size(), aov_ids_.size());
-  }
   for (size_t i = 0; i < render_buffer_ids_.size(); i++) {
     const auto& aov_info = aov_ids_[i];
-    auto& binding = (aov_bindings.emplace_back(), aov_bindings.back());
+    auto& binding = aov_bindings.emplace_back();
     binding.aovName = TfToken{aov_info.render_var.sourceName};
     binding.renderBufferId = render_buffer_ids_[i];
     binding.renderBuffer = GetRenderBuffer(i);
@@ -584,10 +577,8 @@ void RenderEngine::SetCamera(const SdfPath& camera) {
 void RenderEngine::UpdateAovsAndBuffers() {
   UsdRenderSettings render_settings =
       GetUsdRenderSettings(render_settings_prim_path_);
-  if (scene_globals_scene_index_) {
-    scene_globals_scene_index_->SetActiveRenderSettingsPrimPath(
-        render_settings ? render_settings.GetPath() : SdfPath::EmptyPath());
-  }
+  scene_globals_scene_index_->SetActiveRenderSettingsPrimPath(
+      render_settings ? render_settings.GetPath() : SdfPath::EmptyPath());
 
   const SdfPath resolved_camera = ResolveCameraPath(
       stage_, render_settings, configured_camera_path_, settings_map_);
@@ -605,38 +596,29 @@ void RenderEngine::UpdateAovsAndBuffers() {
   const bool aovs_changed = AovInfosChanged(aov_ids_, new_aov_ids);
 
   if (camera_changed) {
-    if (scene_globals_scene_index_) {
-      scene_globals_scene_index_->SetPrimaryCameraPrimPath(resolved_camera);
-    }
+    scene_globals_scene_index_->SetPrimaryCameraPrimPath(resolved_camera);
     stage_scene_index_->ApplyPendingUpdates();
     SetCamera(resolved_camera);
     camera_path_ = resolved_camera;
   }
 
-  if (resolution_changed || aovs_changed) {
-    ClearRenderBuffers();
-    resolution_ = resolved_resolution;
-    aov_ids_ = std::move(new_aov_ids);
-    CreateRenderBuffers();
-
+  if (resolution_changed || aovs_changed || ndc_changed) {
     auto params = params_delegate_->GetParameter<HdxRenderTaskParams>(
         render_task_id_, HdTokens->params);
-    params.aovBindings = CreateAovBindings();
-    params.viewport = GfVec4d(0, 0, resolution_[0], resolution_[1]);
+    if (resolution_changed || aovs_changed) {
+      ClearRenderBuffers();
+      resolution_ = resolved_resolution;
+      aov_ids_ = std::move(new_aov_ids);
+      CreateRenderBuffers();
+      params.aovBindings = CreateAovBindings();
+      params.viewport = GfVec4d(0, 0, resolution_[0], resolution_[1]);
+    }
     params.framing = ComputeFraming(resolved_ndc, resolution_);
     params_delegate_->SetParameter(render_task_id_, HdTokens->params, params);
     render_index_->GetChangeTracker().MarkTaskDirty(
         render_task_id_, HdChangeTracker::DirtyParams);
-  } else if (ndc_changed) {
-    auto params = params_delegate_->GetParameter<HdxRenderTaskParams>(
-        render_task_id_, HdTokens->params);
-    params.framing = ComputeFraming(resolved_ndc, resolution_);
-    params_delegate_->SetParameter(render_task_id_, HdTokens->params, params);
-    render_index_->GetChangeTracker().MarkTaskDirty(
-        render_task_id_, HdChangeTracker::DirtyParams);
+    data_window_ndc_ = resolved_ndc;
   }
-
-  data_window_ndc_ = resolved_ndc;
 }
 
 absl::flat_hash_map<pxr::TfToken, RenderEngine::OutputBuffer,
@@ -649,9 +631,7 @@ RenderEngine::Render(UsdTimeCode time_code) {
     enable_interactive = it->second.GetWithDefault<bool>(false);
   }
   UpdateAovsAndBuffers();
-  if (scene_globals_scene_index_) {
-    scene_globals_scene_index_->SetCurrentFrame(time_code.GetValue());
-  }
+  scene_globals_scene_index_->SetCurrentFrame(time_code.GetValue());
   stage_scene_index_->ApplyPendingUpdates();
   stage_scene_index_->SetTime(time_code);
   do {
@@ -659,18 +639,14 @@ RenderEngine::Render(UsdTimeCode time_code) {
     engine_->Execute(render_index_.get(), &tasks_);
   } while (!IsConverged() && !enable_interactive);
 
-  for (size_t i = 0; i < render_buffer_ids_.size(); i++) {
-    GetRenderBuffer(i)->Resolve();
-  }
-
   absl::flat_hash_map<pxr::TfToken, OutputBuffer, TfToken::HashFunctor> result;
   result.reserve(aov_ids_.size());
   for (size_t i = 0; i < aov_ids_.size(); ++i) {
     const auto& aov = aov_ids_[i];
     HdRenderBuffer* buffer = GetRenderBuffer(i);
+    buffer->Resolve();
     OutputBuffer output_buffer(buffer->GetWidth(), buffer->GetHeight(),
-                               buffer->GetFormat(),
-                               aov.render_var.dataType.GetString());
+                               buffer->GetFormat());
     memcpy(output_buffer.data.get(), buffer->Map(), output_buffer.size);
     buffer->Unmap();
     result.insert({TfToken(aov.channel_name), std::move(output_buffer)});
@@ -697,10 +673,6 @@ pxr::VtDictionary RenderEngine::GetRenderStats() const {
   return render_delegate_->GetRenderStats();
 }
 HdRenderBuffer* RenderEngine::GetRenderBuffer(size_t idx) const {
-  if (idx >= render_buffer_ids_.size()) {
-    TF_FATAL_ERROR("Render buffer index out of range: %zu vs %zu", idx,
-                   render_buffer_ids_.size());
-  }
   return static_cast<HdRenderBuffer*>(render_index_->GetBprim(
       HdPrimTypeTokens->renderBuffer, render_buffer_ids_[idx]));
 }

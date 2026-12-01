@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <utility>
 #include <vector>
 
 #include <pxr/base/gf/matrix4d.h>
@@ -54,9 +56,13 @@ PXR_NAMESPACE_OPEN_SCOPE
 
 namespace {
 
-float CalculateMeanWidth(const VtFloatArray& widths,
-                         float default_radius = 0.01f) {
-  if (widths.empty()) return default_radius;
+template <typename Handle>
+auto GetTypedValue(const Handle& ds) {
+  using Value = decltype(ds->GetTypedValue(0.0f));
+  return ds ? ds->GetTypedValue(0.0f) : Value();
+}
+
+float CalculateMeanWidth(const VtFloatArray& widths) {
   double sum = 0.0;
   for (float w : widths) {
     sum += w;
@@ -124,34 +130,14 @@ std::vector<float> ConvertCatmullRomToBSpline(
 HdMitsubaCurves::HdMitsubaCurves(const SdfPath& id) : HdBasisCurves(id) {}
 
 HdDirtyBits HdMitsubaCurves::GetInitialDirtyBitsMask() const {
-  return HdChangeTracker::Clean | HdChangeTracker::DirtyPrimvar |
-         HdChangeTracker::DirtyRepr | HdChangeTracker::DirtyTopology |
-         HdChangeTracker::DirtyTransform | HdChangeTracker::DirtyVisibility |
-         HdChangeTracker::DirtyMaterialId;
+  return HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyRepr |
+         HdChangeTracker::DirtyTopology | HdChangeTracker::DirtyTransform |
+         HdChangeTracker::DirtyVisibility | HdChangeTracker::DirtyMaterialId;
 }
 
 void HdMitsubaCurves::Sync(HdSceneDelegate* sceneDelegate,
                            HdRenderParam* renderParam, HdDirtyBits* dirtyBits,
                            const TfToken& /*reprToken*/) {
-  static const HdDataSourceLocator points_locator(
-      HdPrimvarsSchema::GetSchemaToken(), HdTokens->points,
-      HdPrimvarSchemaTokens->primvarValue);
-  static const HdDataSourceLocator widths_locator(
-      HdPrimvarsSchema::GetSchemaToken(), HdTokens->widths,
-      HdPrimvarSchemaTokens->primvarValue);
-  static const HdDataSourceLocator basis_locator(
-      TfToken("basisCurves"), TfToken("topology"),
-      HdBasisCurvesTopologySchemaTokens->basis);
-  static const HdDataSourceLocator type_locator(
-      TfToken("basisCurves"), TfToken("topology"),
-      HdBasisCurvesTopologySchemaTokens->type);
-  static const HdDataSourceLocator wrap_locator(
-      TfToken("basisCurves"), TfToken("topology"),
-      HdBasisCurvesTopologySchemaTokens->wrap);
-  static const HdDataSourceLocator vertex_counts_locator(
-      TfToken("basisCurves"), TfToken("topology"),
-      HdBasisCurvesTopologySchemaTokens->curveVertexCounts);
-
   if (*dirtyBits == HdChangeTracker::Clean) return;
 
   const SdfPath& id = GetId();
@@ -185,31 +171,41 @@ void HdMitsubaCurves::Sync(HdSceneDelegate* sceneDelegate,
             sceneDelegate->GetExtComputationPrimvarDescriptors(
                 id, HdInterpolationVertex),
             sceneDelegate);
+    const HdPrimvarsSchema primvars =
+        HdPrimvarsSchema::GetFromParent(data_source);
+    auto get_primvar = [&](const TfToken& name) {
+      const HdSampledDataSourceHandle value =
+          primvars.GetPrimvar(name).GetPrimvarValue();
+      return value ? value->GetValue(0.0f) : VtValue();
+    };
     auto it = computed.find(HdTokens->points);
-    points_ = it != computed.end()
-                  ? it->second.Get<VtVec3fArray>()
-                  : GetParam<VtVec3fArray>(data_source, points_locator);
+    points_ =
+        it != computed.end()
+            ? it->second.Get<VtVec3fArray>()
+            : get_primvar(HdTokens->points).GetWithDefault<VtVec3fArray>();
     if (points_.empty()) {
       TF_WARN("Curves %s: missing or invalid points primvar.", id.GetText());
     }
-    widths_ = GetParam<VtFloatArray>(data_source, widths_locator);
+    widths_ = get_primvar(HdTokens->widths).GetWithDefault<VtFloatArray>();
     if (widths_.empty()) {
       TF_WARN("Curves %s: missing or invalid widths primvar.", id.GetText());
     }
   }
 
   // 4. Topology
-  std::string plugin_name = "linearcurve";
-  TfToken basis = GetParam<TfToken>(data_source, basis_locator);
-  TfToken type = GetParam<TfToken>(data_source, type_locator);
+  const HdBasisCurvesTopologySchema topology =
+      HdBasisCurvesSchema::GetFromParent(data_source).GetTopology();
+  const TfToken basis = GetTypedValue(topology.GetBasis());
+  const TfToken type = GetTypedValue(topology.GetType());
   const bool is_catmull_rom =
       basis == HdTokens->catmullRom && type == HdTokens->cubic;
-  if ((basis == HdTokens->bspline && type == HdTokens->cubic) ||
-      is_catmull_rom) {
-    plugin_name = "bsplinecurve";
-  }
+  std::string plugin_name =
+      ((basis == HdTokens->bspline && type == HdTokens->cubic) ||
+       is_catmull_rom)
+          ? "bsplinecurve"
+          : "linearcurve";
   const VtIntArray vertex_counts =
-      GetParam<VtIntArray>(data_source, vertex_counts_locator);
+      GetTypedValue(topology.GetCurveVertexCounts());
 
   if (points_.empty() || widths_.empty()) {
     TF_DEBUG(HDMITSUBA_LIFECYCLE)
@@ -262,32 +258,34 @@ void HdMitsubaCurves::Sync(HdSceneDelegate* sceneDelegate,
   if (widths_.size() == points_.size()) {
     spec.control_points = PackControlPoints(
         points_, [&](size_t i) { return widths_.AsConst()[i] * 0.5f; });
-  } else if (widths_.size() == 1) {
-    float r = widths_.AsConst()[0] * 0.5f;
-    spec.control_points =
-        PackControlPoints(points_, [&](size_t /*i*/) { return r; });
   } else {
-    float uniform_radius = CalculateMeanWidth(widths_) * 0.5f;
+    const float uniform_radius = CalculateMeanWidth(widths_) * 0.5f;
     spec.control_points = PackControlPoints(
         points_, [&](size_t /*i*/) { return uniform_radius; });
   }
 
   if (is_catmull_rom) {
     spec.control_points = ConvertCatmullRomToBSpline(
-        GetParam<TfToken>(data_source, wrap_locator) == HdTokens->pinned,
-        vertex_counts, spec.control_points);
+        GetTypedValue(topology.GetWrap()) == HdTokens->pinned, vertex_counts,
+        spec.control_points);
   }
 
   // Generate segment indices
-  int degree = (spec.plugin_name == "bsplinecurve") ? 3 : 1;
-  int accumulated_vertices = 0;
-  for (int count : is_catmull_rom
-                       ? VtIntArray(spec.control_points.size() / 16, 4)
-                       : vertex_counts) {
-    for (int j = 0; j < count - degree; ++j) {
-      spec.segment_indices.push_back(accumulated_vertices + j);
+  if (is_catmull_rom) {
+    const size_t num_segments = spec.control_points.size() / 16;
+    spec.segment_indices.reserve(num_segments);
+    for (size_t i = 0; i < num_segments; ++i) {
+      spec.segment_indices.push_back(static_cast<uint32_t>(i * 4));
     }
-    accumulated_vertices += count;
+  } else {
+    int degree = (spec.plugin_name == "bsplinecurve") ? 3 : 1;
+    int accumulated_vertices = 0;
+    for (int count : vertex_counts) {
+      for (int j = 0; j < count - degree; ++j) {
+        spec.segment_indices.push_back(accumulated_vertices + j);
+      }
+      accumulated_vertices += count;
+    }
   }
   if (spec.segment_indices.empty()) {
     TF_WARN("Curves %s has no valid segments. Removing from scene.",
@@ -306,9 +304,8 @@ void HdMitsubaCurves::Finalize(HdRenderParam* renderParam) {
 }
 
 void HdMitsubaCurves::RemoveFromScene(SceneManager* scene) {
-  if (in_scene_) {
+  if (std::exchange(in_scene_, false)) {
     scene->RemoveShape(GetId());
-    in_scene_ = false;
   }
 }
 

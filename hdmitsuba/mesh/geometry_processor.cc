@@ -134,15 +134,18 @@ VtValue GatherVertices(const VtArray<T>& src,
   return VtValue(std::move(out));
 }
 
-std::vector<bool> HoleMask(int num_faces, absl::Span<const int> hole_indices) {
+}  // namespace
+
+std::vector<bool> GeometryProcessor::HoleMask(
+    size_t num_faces, absl::Span<const int> hole_indices) {
   std::vector<bool> is_hole(num_faces);
   for (const int face : hole_indices) {
-    if (face >= 0 && face < num_faces) is_hole[face] = true;
+    if (face >= 0 && static_cast<size_t>(face) < num_faces) {
+      is_hole[face] = true;
+    }
   }
   return is_hole;
 }
-
-}  // namespace
 
 std::pair<VtIntArray, VtIntArray> GeometryProcessor::TriangulateWithFaceMapping(
     const VtIntArray& face_vertex_counts, const VtIntArray& face_vertex_indices,
@@ -554,11 +557,8 @@ std::vector<SubMeshOutput> GeometryProcessor::SplitAndCompactMeshes(
     if (material_indices[i].empty()) continue;
     unique_old_vertices.clear();
 
-    size_t max_vertices =
-        std::min(material_indices[i].size(), total_source_vertices > 0
-                                                 ? total_source_vertices
-                                                 : material_indices[i].size());
-    unique_old_vertices.reserve(max_vertices);
+    unique_old_vertices.reserve(
+        std::min(material_indices[i].size(), total_source_vertices));
 
     const auto& src_indices = material_indices[i];
     VtIntArray submesh_triangles(src_indices.size());
@@ -639,7 +639,7 @@ std::string GeometryProcessor::MakeSubMeshId(const SdfPath& mesh_id,
                                              const SdfPath& material_id,
                                              size_t material_index) {
   std::string mat_name = material_id.IsEmpty()
-                             ? "mat_" + std::to_string(material_index)
+                             ? absl::StrCat("mat_", material_index)
                              : absl::StrReplaceAll(material_id.GetAsString(),
                                                    {{"/", "_"}, {":", "_"}});
   return absl::StrCat(mesh_id.GetAsString(), "#", mat_name);

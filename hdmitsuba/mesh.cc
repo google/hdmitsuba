@@ -62,17 +62,13 @@ PXR_NAMESPACE_OPEN_SCOPE
 
 namespace {
 
-bool ValidatePrimvarSize(const VtValue& value, HdInterpolation interpolation,
+bool ValidateNormalsSize(const VtValue& value, HdInterpolation interpolation,
                          size_t vertex_count, size_t face_count,
                          size_t corner_count) {
-  if (value.IsEmpty()) return false;
-
   size_t size = 0;
   if (value.IsHolding<VtVec3fArray>()) {
-    size = value.Get<VtVec3fArray>().size();
-  } else if (value.IsHolding<VtVec2fArray>()) {
-    size = value.Get<VtVec2fArray>().size();
-  } else if (value.IsHolding<GfVec3f>() || value.IsHolding<GfVec2f>()) {
+    size = value.UncheckedGet<VtVec3fArray>().size();
+  } else if (value.IsHolding<GfVec3f>()) {
     size = 1;
   } else {
     return true;
@@ -93,10 +89,8 @@ bool ValidatePrimvarSize(const VtValue& value, HdInterpolation interpolation,
   }
 }
 
-std::optional<LightSpec> GetMeshEmitterSpec(HdSceneDelegate* sceneDelegate,
-                                            const SdfPath& id) {
-  const HdContainerDataSourceHandle prim_source =
-      GetPrimDataSource(sceneDelegate, id);
+std::optional<LightSpec> GetMeshEmitterSpec(
+    const HdContainerDataSourceHandle& prim_source, const SdfPath& id) {
   const HdContainerDataSourceHandle light =
       HdLightSchema::GetFromParent(prim_source).GetContainer();
   if (!light ||
@@ -145,7 +139,7 @@ void HdMitsubaMesh::Sync(HdSceneDelegate* sceneDelegate,
   auto* scene = mitsuba_render_param->GetScene();
 
   // Visibility changes can make the mesh visible or invisible.
-  bool visible = sceneDelegate->GetVisible(GetId());
+  bool visible = GetPrimVisible(GetPrimDataSource(sceneDelegate, GetId()));
   if ((*dirtyBits & HdChangeTracker::DirtyVisibility) && visible) {
     *dirtyBits |= HdChangeTracker::AllDirty;
   }
@@ -195,7 +189,7 @@ void HdMitsubaMesh::Sync(HdSceneDelegate* sceneDelegate,
     // refined by a stale subdivision evaluator), the (possibly animated)
     // points in O(1).
     if (num_referenced_points_ && (topology_dirty || primvars_dirty)) {
-      SyncPrimvars(sceneDelegate, dirtyBits);
+      SyncPrimvars(sceneDelegate, *dirtyBits);
     }
     if (!num_referenced_points_ ||
         !GeometryProcessor::ValidatePointCount(GetId(), *num_referenced_points_,
@@ -205,16 +199,14 @@ void HdMitsubaMesh::Sync(HdSceneDelegate* sceneDelegate,
       *dirtyBits = HdChangeTracker::Clean;
       return;
     }
-    UpdateScene(sceneDelegate, renderParam, dirtyBits);
+    UpdateScene(sceneDelegate, renderParam, *dirtyBits);
   }
 
   *dirtyBits = HdChangeTracker::Clean;
 }
 
 void HdMitsubaMesh::Finalize(HdRenderParam* renderParam) {
-  auto* mitsuba_render_param = static_cast<HdMitsubaRenderParam*>(renderParam);
-  auto* scene = mitsuba_render_param->GetScene();
-  RemoveFromScene(scene);
+  RemoveFromScene(static_cast<HdMitsubaRenderParam*>(renderParam)->GetScene());
 }
 
 void HdMitsubaMesh::_InitRepr(const TfToken& reprToken,
@@ -261,9 +253,8 @@ void HdMitsubaMesh::SyncTopology(HdSceneDelegate* sceneDelegate,
   GeometryProcessor::AssignFaceMaterials(
       subsets, sceneDelegate->GetMaterialId(GetId()), geometry_);
 
-  const TfToken scheme = topology.GetScheme();
   SubdivisionEvaluator::FVarIndicesMap fvar_indices;
-  if (refineLevel > 0 && scheme != PxOsdOpenSubdivTokens->none) {
+  if (refineLevel > 0 && geometry_.is_smooth_surface) {
     fvar_indices = GetFVarIndices(sceneDelegate);
   }
 
@@ -276,7 +267,7 @@ void HdMitsubaMesh::SyncTopology(HdSceneDelegate* sceneDelegate,
 
 void HdMitsubaMesh::UpdateScene(HdSceneDelegate* sceneDelegate,
                                 HdRenderParam* renderParam,
-                                HdDirtyBits* dirtyBits) {
+                                HdDirtyBits dirtyBits) {
   TRACE_FUNCTION();
   auto* mitsuba_render_param = static_cast<HdMitsubaRenderParam*>(renderParam);
   auto* scene = mitsuba_render_param->GetScene();
@@ -291,9 +282,11 @@ void HdMitsubaMesh::UpdateScene(HdSceneDelegate* sceneDelegate,
     return;
   }
 
-  std::optional<LightSpec> emitter_spec = GetMeshEmitterSpec(sceneDelegate, id);
+  const HdContainerDataSourceHandle prim_source =
+      GetPrimDataSource(sceneDelegate, id);
+  std::optional<LightSpec> emitter_spec = GetMeshEmitterSpec(prim_source, id);
 
-  GfMatrix4d transform = sceneDelegate->GetTransform(id);
+  GfMatrix4d transform = GetPrimTransform(prim_source);
   std::vector<MotionTransform> instance_transforms;
   bool motion_wrapped = false;
   const SdfPath& instancer_id = GetInstancerId();
@@ -305,8 +298,8 @@ void HdMitsubaMesh::UpdateScene(HdSceneDelegate* sceneDelegate,
     }
   } else {
     MotionTransform motion_transform =
-        SampleTransform(GetPrimDataSource(sceneDelegate, id),
-                        GetMotionInterval(sceneDelegate), /*uniform=*/true)
+        SampleTransform(prim_source, GetMotionInterval(sceneDelegate),
+                        /*uniform=*/true)
             .Map([](const GfMatrix4d& m) { return UsdToMitsubaTransform(m); });
     if (motion_transform.IsAnimated()) {
       // Transform motion blur requires wrapping the mesh in a Mitsuba instance.
@@ -342,20 +335,18 @@ void HdMitsubaMesh::UpdateScene(HdSceneDelegate* sceneDelegate,
   spec.instance_transforms = std::move(instance_transforms);
   spec.motion_wrapped = motion_wrapped;
   spec.needs_rebuild =
-      (dirtyBits && (*dirtyBits & HdChangeTracker::DirtyTopology)) ||
-      layout != primvar_layout_;
+      (dirtyBits & HdChangeTracker::DirtyTopology) || layout != primvar_layout_;
   primvar_layout_ = layout;
-  spec.dirty_bits = dirtyBits ? *dirtyBits : HdChangeTracker::Clean;
+  spec.dirty_bits = dirtyBits;
   spec.double_sided = IsDoubleSided(sceneDelegate);
-  spec.visibility = GetShapeVisibility(GetPrimDataSource(sceneDelegate, id));
+  spec.visibility = GetShapeVisibility(prim_source);
   scene->SyncMesh(std::move(spec));
   in_scene_ = true;
 }
 
 void HdMitsubaMesh::RemoveFromScene(SceneManager* scene) {
-  if (in_scene_) {
+  if (std::exchange(in_scene_, false)) {
     scene->RemoveShape(GetId());
-    in_scene_ = false;
   }
 }
 
@@ -393,13 +384,13 @@ SubdivisionEvaluator::FVarIndicesMap HdMitsubaMesh::GetFVarIndices(
 }
 
 void HdMitsubaMesh::SyncPrimvars(HdSceneDelegate* sceneDelegate,
-                                 HdDirtyBits* dirtyBits) {
+                                 HdDirtyBits dirtyBits) {
   TRACE_FUNCTION();
   TF_DEBUG(HDMITSUBA_SYNC)
       .Msg("SyncPrimvars for %s dirtyBits: %d subdivided: %d\n",
-           GetId().GetText(), *dirtyBits, subdiv_evaluator_.IsSubdivided());
+           GetId().GetText(), dirtyBits, subdiv_evaluator_.IsSubdivided());
   const bool need_descriptors =
-      (*dirtyBits &
+      (dirtyBits &
        (HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyNormals)) != 0;
   absl::flat_hash_map<TfToken, HdPrimvarDescriptor, TfToken::HashFunctor>
       primvar_descriptors;
@@ -409,7 +400,7 @@ void HdMitsubaMesh::SyncPrimvars(HdSceneDelegate* sceneDelegate,
 
   // Remove primvars that no longer exist from the primvar map.
   // Protect built-in geometric attributes (points, normals) from removal.
-  if (*dirtyBits & HdChangeTracker::DirtyPrimvar) {
+  if (dirtyBits & HdChangeTracker::DirtyPrimvar) {
     for (auto it = geometry_.primvars.begin();
          it != geometry_.primvars.end();) {
       if (it->first != HdTokens->points && it->first != HdTokens->normals &&
@@ -432,7 +423,7 @@ void HdMitsubaMesh::SyncPrimvars(HdSceneDelegate* sceneDelegate,
     HdInterpolation interp = static_cast<HdInterpolation>(i);
     auto descs = sceneDelegate->GetExtComputationPrimvarDescriptors(id, interp);
     for (const auto& desc : descs) {
-      if (HdChangeTracker::IsPrimvarDirty(*dirtyBits, id, desc.name)) {
+      if (HdChangeTracker::IsPrimvarDirty(dirtyBits, id, desc.name)) {
         computed_primvar_descs.push_back(desc);
       }
     }
@@ -458,17 +449,16 @@ void HdMitsubaMesh::SyncPrimvars(HdSceneDelegate* sceneDelegate,
     return GetPrimvar(sceneDelegate, name);
   };
 
-  // Helper to sync and optionally refine a primvar
-  auto sync_primvar = [&](const TfToken& name, HdInterpolation interpolation,
-                          bool refine = true) {
+  // Helper to sync and refine a primvar
+  auto sync_primvar = [&](const TfToken& name, HdInterpolation interpolation) {
     // FaceVarying primvars are refined on their unflattened values, matching
     // the topology of their OpenSubdiv channel.
-    VtValue value = resolve_primvar_value(
-        name, refine && subdiv_evaluator_.HasFVarChannel(name));
+    VtValue value =
+        resolve_primvar_value(name, subdiv_evaluator_.HasFVarChannel(name));
     // The number of (coarse) points is validated against the topology.
     if (name == HdTokens->points) num_points_ = value.GetArraySize();
     if (value.IsEmpty()) return;
-    if (refine && subdiv_evaluator_.IsSubdivided()) {
+    if (subdiv_evaluator_.IsSubdivided()) {
       value = subdiv_evaluator_.RefinePrimvar(value, interpolation, name);
       if (value.IsEmpty()) {
         geometry_.primvars.erase(name);
@@ -479,14 +469,14 @@ void HdMitsubaMesh::SyncPrimvars(HdSceneDelegate* sceneDelegate,
   };
 
   // 1. Explicitly sync points (built-in geometric attribute)
-  if (*dirtyBits & HdChangeTracker::DirtyPoints) {
+  if (dirtyBits & HdChangeTracker::DirtyPoints) {
     sync_primvar(HdTokens->points, HdInterpolationVertex);
   }
 
   // 2. Explicitly sync normals (only if no subdivision is used).
   if (!subdiv_evaluator_.IsSubdivided() &&
-      ((*dirtyBits & HdChangeTracker::DirtyNormals) ||
-       HdChangeTracker::IsPrimvarDirty(*dirtyBits, id, HdTokens->normals))) {
+      ((dirtyBits & HdChangeTracker::DirtyNormals) ||
+       HdChangeTracker::IsPrimvarDirty(dirtyBits, id, HdTokens->normals))) {
     VtValue value = resolve_primvar_value(HdTokens->normals);
     if (value.IsEmpty()) {
       geometry_.primvars.erase(HdTokens->normals);
@@ -495,16 +485,9 @@ void HdMitsubaMesh::SyncPrimvars(HdSceneDelegate* sceneDelegate,
           primvar_descriptors.contains(HdTokens->normals)
               ? primvar_descriptors.at(HdTokens->normals).interpolation
               : HdInterpolationVertex;
-      size_t vertex_count = 0;
-      auto points_it = geometry_.primvars.find(HdTokens->points);
-      if (points_it != geometry_.primvars.end() &&
-          points_it->second.value.IsHolding<VtVec3fArray>()) {
-        vertex_count =
-            points_it->second.value.UncheckedGet<VtVec3fArray>().size();
-      }
-      size_t face_count = geometry_.face_vertex_counts.size();
-      size_t corner_count = geometry_.face_vertex_indices.size();
-      if (ValidatePrimvarSize(value, interpolation, vertex_count, face_count,
+      const size_t face_count = geometry_.face_vertex_counts.size();
+      const size_t corner_count = geometry_.face_vertex_indices.size();
+      if (ValidateNormalsSize(value, interpolation, num_points_, face_count,
                               corner_count)) {
         geometry_.primvars[HdTokens->normals] = {std::move(value),
                                                  interpolation};
@@ -521,15 +504,15 @@ void HdMitsubaMesh::SyncPrimvars(HdSceneDelegate* sceneDelegate,
               "Interpolation: %d, Actual size: %zu, Expected (Vertex: %zu, "
               "Face: "
               "%zu, Corner: %zu)",
-              id.GetText(), (int)interpolation, actual_size, vertex_count,
-              face_count, corner_count);
+              id.GetText(), static_cast<int>(interpolation), actual_size,
+              num_points_, face_count, corner_count);
         }
       }
     }
   }
 
   // 3. Sync user primvars
-  if (*dirtyBits & HdChangeTracker::DirtyPrimvar) {
+  if (dirtyBits & HdChangeTracker::DirtyPrimvar) {
     for (auto const& [token, descriptor] : primvar_descriptors) {
       // Skip explicitly handled attributes
       if (token == HdTokens->points || token == HdTokens->normals ||
@@ -539,7 +522,7 @@ void HdMitsubaMesh::SyncPrimvars(HdSceneDelegate* sceneDelegate,
         continue;
       }
       TF_DEBUG(HDMITSUBA_SYNC).Msg("SyncPrimvar: %s\n", token.GetText());
-      if (HdChangeTracker::IsPrimvarDirty(*dirtyBits, id, token)) {
+      if (HdChangeTracker::IsPrimvarDirty(dirtyBits, id, token)) {
         sync_primvar(token, descriptor.interpolation);
       }
     }

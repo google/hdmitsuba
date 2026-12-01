@@ -80,7 +80,7 @@ Array CreateArray(hdmitsuba::RenderEngine::OutputBuffer& buffer) {
   const size_t component_size = pxr::HdDataSizeOfFormat(component_format);
   nb::dlpack::dtype dtype = GetDtype(component_format);
   nb::capsule owner(data, [](void* p) noexcept { delete[] (uint8_t*)p; });
-  const int y_stride = buffer.width * channels;
+  const int64_t y_stride = static_cast<int64_t>(buffer.width * channels);
   return Array(data + (buffer.height - 1) * y_stride * component_size,
                {buffer.height, buffer.width, channels}, owner,
                {-y_stride, static_cast<int64_t>(channels), 1}, dtype);
@@ -96,10 +96,6 @@ std::vector<std::string> GetRegisteredRenderers() {
   }
   return renderers;
 }
-
-}  // namespace
-
-namespace {
 
 // Explicitly register the hdMitsuba hydra plugin. While this can also
 // be done via the PXR_PLUGINPATH_NAME env. variable, this logic simplifies

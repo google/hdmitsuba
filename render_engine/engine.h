@@ -61,20 +61,19 @@ class RenderEngine {
     size_t width = 0;
     size_t height = 0;
     pxr::HdFormat format = pxr::HdFormatInvalid;
-    std::string type;
     std::unique_ptr<uint8_t[]> data;
     size_t size = 0;
 
     OutputBuffer() = default;
     OutputBuffer(const OutputBuffer&) = delete;
     OutputBuffer& operator=(const OutputBuffer&) = delete;
-    OutputBuffer(OutputBuffer&& other) = default;
+    OutputBuffer(OutputBuffer&&) = default;
+    OutputBuffer& operator=(OutputBuffer&&) = default;
 
-    OutputBuffer(size_t width, size_t height, pxr::HdFormat format,
-                 std::string type)
-        : width(width), height(height), format(format), type(type) {
+    OutputBuffer(size_t width, size_t height, pxr::HdFormat format)
+        : width(width), height(height), format(format) {
       size = width * height * pxr::HdDataSizeOfFormat(format);
-      data.reset(new uint8_t[size]);
+      data = std::make_unique<uint8_t[]>(size);
     }
   };
   struct AovInfo {
@@ -138,7 +137,7 @@ class RenderEngine {
   pxr::HdTaskSharedPtrVector tasks_;
   pxr::SdfPath render_task_id_;
 
-  std::string hydra_delegate_id_;
+  pxr::TfToken hydra_delegate_id_;
   std::optional<pxr::SdfPath> render_settings_prim_path_;
   std::optional<int> configured_width_;
   std::optional<pxr::SdfPath> configured_camera_path_;
