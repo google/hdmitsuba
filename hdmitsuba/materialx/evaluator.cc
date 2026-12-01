@@ -46,28 +46,27 @@ namespace {
 
 template <int Dim, typename Out, typename Float>
 Vector<Float, 4> EvalNoiseOp(const Node& node, const Vector<Float, 4>* a) {
+  Vector<Float, Dim> p(dr::head<Dim>(a[0]));
   Out res;
   if (node.op == Op::CellNoise) {
-    res = detail::MxCellNoise<Dim, Out, Float>(dr::head<Dim>(a[0]));
+    res = detail::MxCellNoise<Dim, Out, Float>(p);
   } else if (node.op == Op::Noise) {
-    res = detail::MxPerlinNoise<Dim, Out, Float>(dr::head<Dim>(a[0]));
+    res = detail::MxPerlinNoise<Dim, Out, Float>(p);
   } else if (node.op == Op::Worley) {
     if (WorleyDistanceOnly(node.imm)) {
-      res = detail::MxWorleyNoise<Dim, Out, true, Float>(
-          dr::head<Dim>(a[0]), a[1].x(), dr::mask_t<Float>(false));
+      res = detail::MxWorleyNoise<Dim, Out, true, Float>(p, a[1].x());
     } else {
       res = detail::MxWorleyNoise<Dim, Out, false, Float>(
-          dr::head<Dim>(a[0]), a[1].x(), dr::round(a[2].x()) == 1.0f);
+          p, a[1].x(), dr::round(a[2].x()) == 1.0f);
     }
   } else {
     uint16_t oct = FractalOctaves(node.imm);
     if (oct == kFractalDynamicOctaves) {
       res = detail::MxFractalNoise<Dim, Out, Float>(
-          dr::head<Dim>(a[0]), a[3].x(), a[1].x(), a[2].x(),
-          kMaxFractalOctaves);
+          p, a[3].x(), a[1].x(), a[2].x(), kMaxFractalOctaves);
     } else {
-      res = detail::MxFractalNoise<Dim, Out, Float>(
-          dr::head<Dim>(a[0]), int(oct), a[1].x(), a[2].x());
+      res = detail::MxFractalNoise<Dim, Out, Float>(p, int(oct), a[1].x(),
+                                                    a[2].x());
     }
   }
   if constexpr (std::is_same_v<Out, Float>) {
@@ -219,6 +218,15 @@ void TraverseProgramState(const Program& prog, void* payload,
   DR_TRAVERSE_STATE(prog.opacity_root)
 }
 
+template <typename Float>
+void MakeOpaqueVec([[maybe_unused]] std::vector<Float>& values) {
+  if constexpr (dr::is_jit_v<Float>) {
+    bool scheduled = false;
+    for (Float& v : values) scheduled |= dr::detail::schedule_force(v);
+    if (scheduled) dr::eval();
+  }
+}
+
 }  // namespace
 
 template <typename Float, typename Spectrum>
@@ -246,6 +254,24 @@ void Evaluator<Float, Spectrum>::Init(const Properties& props) {
     if (needs_srgb) srgb_.Load();
   }
 
+  region_uses_hoisted_uniform_.assign(prog_.regions.size(), 0);
+  for (size_t r_idx = 0; r_idx < prog_.regions.size(); ++r_idx) {
+    const Region& r = prog_.regions[r_idx];
+    bool uses_hoisted = false;
+    auto check_uniform = [&](NodeId id) {
+      if (id != kInvalidNode && id < prog_.uniform_end &&
+          prog_.uniform_offsets[id] != kNoUniformScalar) {
+        uses_hoisted = true;
+      }
+    };
+    for (const Node& n : r.nodes) {
+      ForEachValidArg(n, r.extra_args, check_uniform);
+    }
+    check_uniform(r.height_root);
+    check_uniform(r.tc_root);
+    region_uses_hoisted_uniform_[r_idx] = uses_hoisted ? 1 : 0;
+  }
+
   UpdateUniformState();
 }
 
@@ -261,29 +287,15 @@ bool Evaluator<Float, Spectrum>::HasParamGrad() const {
 
 template <typename Float, typename Spectrum>
 void Evaluator<Float, Spectrum>::UpdateUniformState() {
-  // Precompute finite-difference UV steps and hoisted-uniform flags per
-  // `HeightToNormal` region.
+  // Precompute finite-difference UV steps per `HeightToNormal` region.
   region_eps_.resize(prog_.regions.size());
-  region_uses_hoisted_uniform_.assign(prog_.regions.size(), 0);
   for (size_t r_idx = 0; r_idx < prog_.regions.size(); ++r_idx) {
-    const Region& r = prog_.regions[r_idx];
     ScalarVector2i max_res(1);
-    bool uses_hoisted = false;
-    auto check_uniform = [&](NodeId id) {
-      if (id != kInvalidNode && id < prog_.uniform_end &&
-          prog_.uniform_offsets[id] != kNoUniformScalar) {
-        uses_hoisted = true;
-      }
-    };
-    for (const Node& n : r.nodes) {
+    for (const Node& n : prog_.regions[r_idx].nodes) {
       if (n.op == Op::SampleInput || n.op == Op::SampleInputUV) {
         max_res = dr::maximum(max_res, inputs_[n.imm]->resolution());
       }
-      ForEachValidArg(n, r.extra_args, check_uniform);
     }
-    check_uniform(r.height_root);
-    check_uniform(r.tc_root);
-    region_uses_hoisted_uniform_[r_idx] = uses_hoisted ? 1 : 0;
     // Use an exact multiple of 1/256 texel (`0.125 / res`) when sampling
     // bitmaps so CUDA's 8-bit fixed-point `tex2D` sub-texel interpolation
     // introduces zero quantization error in central differences.
@@ -307,13 +319,7 @@ void Evaluator<Float, Spectrum>::UpdateUniformState() {
       uniform_scalars_.push_back(dr::detach(uvals[u][c]));
     }
   }
-  if constexpr (dr::is_jit_v<Float>) {
-    bool scheduled = false;
-    for (Float& s : uniform_scalars_) {
-      scheduled |= dr::detail::schedule_force(s);
-    }
-    if (scheduled) dr::eval();
-  }
+  MakeOpaqueVec(uniform_scalars_);
 }
 
 template <typename Float, typename Spectrum>
@@ -391,15 +397,13 @@ void Evaluator<Float, Spectrum>::Traverse(TraversalCallback* cb) {
 template <typename Float, typename Spectrum>
 void Evaluator<Float, Spectrum>::ParametersChanged() {
   if constexpr (dr::is_jit_v<Float>) {
-    bool scheduled = false;
-    for (Float& p : params_) {
+    for (const Float& p : params_) {
       if (unlikely(p.size() != 1)) {
         Throw("Evaluator: parameter must have size 1 (got %zu)!", p.size());
       }
-      scheduled |= dr::detail::schedule_force(p);
     }
-    if (scheduled) dr::eval();
   }
+  MakeOpaqueVec(params_);
   UpdateUniformState();
 }
 
@@ -693,7 +697,7 @@ typename Evaluator<Float, Spectrum>::Color3f Evaluator<Float, Spectrum>::Eval3(
     const SurfaceInteraction3f& si, Mask active) const {
   MI_MASKED_FUNCTION(ProfilerPhase::TextureEvaluate, active);
   EvalState state;
-  EvalUntil(prog_.surface_end, si, active, state);
+  EvalSurface(si, active, state);
   NodeId root = prog_.result_root;
   if (prog_.nodes[root].op == Op::ToSpectrum) root = prog_.nodes[root].args[0];
   return Color3f(dr::head<3>(ReadVal(root, state)));
@@ -715,7 +719,10 @@ Evaluator<Float, Spectrum>::EvalSpectrum(NodeId id,
   } else {
     if (n.channels == 1) return UnpolarizedSpectrum(v.x());
     if (n.op != Op::ToSpectrum) {
-      return srgb_.Upsample(Color3f(dr::head<3>(v)), wavelengths, true);
+      auto [coeff, scale] =
+          srgb_.FetchCoeffs(Color3f(dr::head<3>(v)), /*unbounded=*/true);
+      return detail::SrgbUpsampler<Float, Spectrum>::EvalCoeffs(
+          coeff, scale, wavelengths, /*unbounded=*/true);
     }
     return detail::SrgbUpsampler<Float, Spectrum>::EvalCoeffs(
         dr::head<3>(v), v.w(), wavelengths, n.imm != 0);

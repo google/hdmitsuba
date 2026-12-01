@@ -168,17 +168,17 @@ Vector<Float, 3> MxNormalMapFrame(const Vector<Float, 3>& val,
 template <typename Float>
 Vector<Float, 3> MxNormalMap(const Vector<Float, 3>& val,
                              const Vector<Float, 2>& scale,
-                             const Vector<Float, 3>& n,
+                             const Vector<Float, 3>& normal,
                              const Vector<Float, 3>& tangent,
                              const Vector<Float, 3>& bitangent,
                              const Vector<Float, 3>& fallback_n) {
   using Vector3f = Vector<Float, 3>;
-  Vector3f N = SafeNormalize(n, fallback_n);
-  Vector3f T = OrthogonalizeTangent(N, tangent, coordinate_system(N).first,
+  Vector3f n = SafeNormalize(normal, fallback_n);
+  Vector3f t = OrthogonalizeTangent(n, tangent, coordinate_system(n).first,
                                     dr::scalar_t<Float>(0.0f));
-  Vector3f B = dr::cross(N, T);
-  B = dr::select(dr::dot(bitangent, B) < 0.0f, -B, B);
-  return MxNormalMapFrame(val, scale, Frame<Float>(T, B, Normal<Float, 3>(N)));
+  Vector3f b = dr::cross(n, t);
+  b = dr::select(dr::dot(bitangent, b) < 0.0f, -b, b);
+  return MxNormalMapFrame(val, scale, Frame<Float>(t, b, Normal<Float, 3>(n)));
 }
 
 // Port of MaterialX `mx_blackbody.glsl` (Apache-2.0, Contributors to the

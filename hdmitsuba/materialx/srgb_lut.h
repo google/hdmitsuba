@@ -118,22 +118,6 @@ class SrgbUpsampler {
             z};
   }
 
-  UnpolarizedSpectrum Upsample(const Color3f& c, const Wavelength& wavelengths,
-                               bool unbounded) const {
-    if constexpr (!is_spectral_v<Spectrum>) {
-      (void)wavelengths;
-      (void)unbounded;
-      if constexpr (is_monochromatic_v<Spectrum>) {
-        return luminance(c);
-      } else {
-        return c;
-      }
-    } else {
-      auto [coeff, scale] = FetchCoeffs(c, unbounded);
-      return EvalCoeffs(coeff, scale, wavelengths, unbounded);
-    }
-  }
-
   void TraverseCb([[maybe_unused]] void* payload,
                   [[maybe_unused]] const drjit::TraverseVisitor& cb) {
     if constexpr (is_spectral_v<Spectrum> && dr::is_jit_v<Float>) {

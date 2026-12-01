@@ -28,9 +28,7 @@
 #include <mitsuba/core/warp.h>
 #include <mitsuba/render/bsdf.h>
 #include <mitsuba/render/fresnel.h>
-#include <mitsuba/render/interaction.h>
 #include <mitsuba/render/microfacet.h>
-#include <mitsuba/render/shape.h>
 
 #include "hdmitsuba/materialx/math.h"
 
@@ -50,75 +48,6 @@ auto SelectionWeight(const UnpolSpec& c) {
   }
 }
 
-// Curve tangent along the fiber axis (`dp_dv` / `sh_frame.t` on Mitsuba
-// `BSplineCurve` / `LinearCurve`, where `u` is circumferential), falling back
-// to `GeomTangentWorld` (`dp_du`) on meshes and other shapes.
-template <typename SurfaceInteraction>
-auto GeomCurveTangentWorld(const SurfaceInteraction& si) {
-  using Vec3 = std::decay_t<decltype(si.sh_frame.s)>;
-  if constexpr (!dr::is_jit_v<Vec3>) {
-    if (!si.shape) return GeomTangentWorld(si);
-  }
-  auto is_curve = (si.shape->shape_type() &
-                   (+ShapeType::BSplineCurve | +ShapeType::LinearCurve)) != 0u;
-  Vec3 raw = dr::select(is_curve, si.dp_dv, si.dp_du);
-  Vec3 fallback = dr::select(is_curve, si.sh_frame.t, si.sh_frame.s);
-  return OrthogonalizeTangent(Vec3(si.sh_frame.n), raw, fallback);
-}
-
-template <typename Float>
-Float OrenNayarDiffuse(const Float& n_dot_v, const Float& n_dot_l,
-                       const Float& l_dot_v, const Float& roughness) {
-  Float s = dr::fnmadd(n_dot_l, n_dot_v, l_dot_v);
-  Float stinv = dr::select(
-      s > 0.0f,
-      s / dr::maximum(dr::maximum(n_dot_l, n_dot_v), dr::Epsilon<Float>), 0.0f);
-  Float sigma2 = dr::square(roughness);
-  return dr::fmadd(0.45f * sigma2 / (sigma2 + 0.09f), stinv,
-                   1.0f - 0.5f * sigma2 / (sigma2 + 0.33f));
-}
-
-template <typename Float>
-Float FujiiDirAlbedo(const Float& cos_theta, const Float& roughness,
-                     const Float& a) {
-  Float ct = dr::clip(cos_theta, 0.0f, 1.0f);
-  Float sin_theta_2 = dr::fnmadd(ct, ct, 1.0f);
-  Float sin_theta = dr::safe_sqrt(sin_theta_2);
-  // Factored form of `(sin / cos) * (1 - sin^3) = sin * cos * (1 + sin^2 / (1 +
-  // sin))` to avoid the 0/0 singularity at grazing angles.
-  Float g =
-      sin_theta *
-      (dr::safe_acos(ct) - sin_theta * ct +
-       (2.0f / 3.0f) * (ct * (1.0f + sin_theta_2 / (1.0f + sin_theta)) - 1.0f));
-  return dr::clip(a * dr::fmadd(roughness * dr::InvPi<Float>, g, 1.0f), 0.0f,
-                  1.0f);
-}
-
-template <typename Float, typename Spectrum>
-Spectrum OrenNayarCompensated(const Float& n_dot_v, const Float& n_dot_l,
-                              const Float& l_dot_v, const Float& roughness,
-                              const Spectrum& color) {
-  using Scalar = dr::scalar_t<Float>;
-  constexpr Scalar kFujii1 = 0.5 - (2.0 / 3.0) * dr::InvPi<Scalar>;
-  constexpr Scalar kFujii2 = (2.0 / 3.0) - (28.0 / 15.0) * dr::InvPi<Scalar>;
-  Float s = dr::fnmadd(n_dot_l, n_dot_v, l_dot_v);
-  Float stinv = dr::select(
-      s > 0.0f,
-      s / dr::maximum(dr::maximum(n_dot_l, n_dot_v), dr::Epsilon<Float>), s);
-  Float a = dr::rcp(dr::fmadd(kFujii1, roughness, 1.0f));
-  Float avg_a = a * dr::fmadd(kFujii2, roughness, 1.0f);
-  Float one_minus_avg_a = dr::maximum(1.0f - avg_a, 0.0f);
-  Spectrum col_ms =
-      dr::square(color) * avg_a /
-      dr::maximum(1.0f - color * one_minus_avg_a, dr::Epsilon<Float>);
-  Float ms_weight = (1.0f - FujiiDirAlbedo(n_dot_v, roughness, a)) *
-                    (1.0f - FujiiDirAlbedo(n_dot_l, roughness, a)) /
-                    dr::maximum(one_minus_avg_a, dr::Epsilon<Float>);
-  return dr::maximum(
-      color * (a * dr::fmadd(roughness, stinv, 1.0f)) + col_ms * ms_weight,
-      0.0f);
-}
-
 // Stretched-hemisphere cosine `cos_h = mu / sqrt(mu^2 + alpha^2 * (1 - mu^2))`.
 template <typename Float>
 Float GgxStretchedCos(const Float& mu, const Float& alpha) {
@@ -130,9 +59,7 @@ Float GgxStretchedCos(const Float& mu, const Float& alpha) {
 // `K = (1 - Ess) / Ess` in `(cos_h, alpha)`. Vanishes identically at
 // `alpha = 0` (`Ess = 1`), keeping worst-case furnace error <= 1.2% on [0,1]^2.
 template <typename Float>
-Float GgxEnergyCompFactor(const Float& n_dot_v, const Float& alpha) {
-  Float m = dr::clip(n_dot_v, 0.0f, 1.0f), a = dr::clip(alpha, 0.0f, 1.0f);
-  Float ch = GgxStretchedCos(m, a), om = 1.0f - ch;
+Float GgxEnergyCompFactor(const Float& a, const Float& ch, const Float& om) {
   Float t0 = om * dr::horner(om, 1.551740f, 7.074814f, -3.671078f) /
              dr::horner(om, 1.0f, 11.156741f, 16.364502f);
   Float num1 =
@@ -142,41 +69,41 @@ Float GgxEnergyCompFactor(const Float& n_dot_v, const Float& alpha) {
   return dr::maximum(ch * (t0 + t1), 0.0f);
 }
 
-// Height-correlated Smith GGX directional albedo split `(A, B)` such that
-// `Ess(F0, F90) = F0 * A + F90 * B` and `A + B = 1 / (1 + k)`. Matches
-// `(1 - (1 - mu)^5, (1 - mu)^5)` identically at `alpha = 0`.
 template <typename Float>
-std::pair<Float, Float> GgxDirAlbedoAb(const Float& n_dot_v, const Float& alpha,
-                                       const Float& k) {
+Float GgxEnergyCompFactor(const Float& n_dot_v, const Float& alpha) {
   Float m = dr::clip(n_dot_v, 0.0f, 1.0f), a = dr::clip(alpha, 0.0f, 1.0f);
-  Float ch = GgxStretchedCos(m, a), om = 1.0f - ch, f5 = Pow5(1.0f - m);
-  Float d = dr::maximum(
-      a * (4.638592f + 8.074068f * a + 20.465916f * om - 11.350670f * m) +
-          om * dr::fmadd(-0.147684f, om, 0.440158f),
-      0.0f);
-  Float corr = (a * (0.333570f + 0.594580f * a - 1.328653f * om -
-                     0.882842f * m + 0.119223f * f5) +
-                0.436355f * om) /
-               (1.0f + 5.555219f * a + 1.749208f * m + 1.018869f * om);
-  Float ess = dr::rcp(1.0f + k);
-  Float b = ess * dr::clip(f5 / (1.0f + d) + corr, 0.0f, 1.0f);
-  return {ess - b, b};
+  Float ch = GgxStretchedCos(m, a), om = 1.0f - ch;
+  return GgxEnergyCompFactor(a, ch, om);
 }
 
 // Energy-compensated GGX directional albedo from `(F0, F(n_dot_v), F90)`.
+// Splits single-scattering albedo as `Ess(F0, F90) = F0 * A + F90 * B` with
+// `A + B = 1 / (1 + k)`, matching `(1 - (1 - mu)^5, (1 - mu)^5)` at
+// `alpha = 0`.
 template <typename Float, typename Spectrum>
 Spectrum GgxReflAlbedo(const Float& n_dot_v, const Float& alpha,
                        const Spectrum& f0, const Spectrum& f_nv,
                        const Spectrum& f90) {
-  Float k = GgxEnergyCompFactor(n_dot_v, alpha);
-  auto [a, b] = GgxDirAlbedoAb(n_dot_v, alpha, k);
   Float m = dr::clip(n_dot_v, 0.0f, 1.0f), al = dr::clip(alpha, 0.0f, 1.0f);
+  Float ch = GgxStretchedCos(m, al), om = 1.0f - ch, f5 = Pow5(1.0f - m);
+  Float k = GgxEnergyCompFactor(al, ch, om);
+  Float d = dr::maximum(
+      al * (4.638592f + 8.074068f * al + 20.465916f * om - 11.350670f * m) +
+          om * dr::fmadd(-0.147684f, om, 0.440158f),
+      0.0f);
+  Float corr = (al * (0.333570f + 0.594580f * al - 1.328653f * om -
+                      0.882842f * m + 0.119223f * f5) +
+                0.436355f * om) /
+               (1.0f + 5.555219f * al + 1.749208f * m + 1.018869f * om);
+  Float ess = dr::rcp(1.0f + k);
+  Float b = ess * dr::clip(f5 / (1.0f + d) + corr, 0.0f, 1.0f);
+  Float a = ess - b;
   // Decay the Schlick-vs-exact Fresnel residual smoothly with roughness so
   // smooth coats (`alpha -> 0`) match exact Fresnel `f_nv` identically.
-  Spectrum f_schlick = dr::lerp(f0, f90, Pow5(1.0f - m));
+  Spectrum f_schlick = dr::lerp(f0, f90, f5);
   Spectrum e_ss = dr::clip(
       dr::fmadd(f0, a, f90 * b) + (f_nv - f_schlick) * dr::square(1.0f - al),
-      0.0f, a + b);
+      0.0f, ess);
   return dr::minimum(dr::fmadd(f_nv, k, 1.0f) * e_ss, 1.0f);
 }
 
@@ -335,18 +262,17 @@ dr::Complex<Spectrum> SafeConductorEta(const Spectrum& ior,
 }
 
 // Reflects `nl` into the geometric hemisphere and keeps it on the geometric
-// side of `si.wi` (Schuessler et al. 2017; reduces to `(-nl.x, -nl.y, nl.z)`
+// side of `wi` (Schuessler et al. 2017; reduces to `(-nl.x, -nl.y, nl.z)`
 // when `n_geom == (0, 0, 1)`).
-template <typename Float, typename Spectrum>
-Vector<Float, 3> ClampShadingNormal(
-    const SurfaceInteraction<Float, Spectrum>& si,
-    const Vector<Float, 3>& n_geom, Vector<Float, 3> nl) {
+template <typename Float>
+Vector<Float, 3> ClampShadingNormal(const Vector<Float, 3>& wi,
+                                    const Vector<Float, 3>& n_geom,
+                                    Vector<Float, 3> nl) {
   Float n_dot_g = dr::dot(n_geom, nl);
   nl = dr::select(n_dot_g < 0.0f, nl - 2.0f * n_dot_g * n_geom, nl);
   n_dot_g = dr::abs(n_dot_g);
   return dr::select(
-      dr::mulsign(Float(1.0f), dr::dot(n_geom, si.wi)) * dr::dot(si.wi, nl) <=
-          0.0f,
+      dr::mulsign(dr::dot(wi, nl), dr::dot(n_geom, wi)) <= 0.0f,
       dr::select(n_dot_g > 0.0f, 2.0f * n_dot_g * n_geom - nl, n_geom), nl);
 }
 
@@ -388,7 +314,6 @@ struct MicrofacetParams {
   bool retroreflective = false;
   bool trans_only = false;
   bool refl_only = false;
-  Vector<Float, 2> alpha = Vector<Float, 2>(1e-3f);
   Float ior = Float(1.0f);
   MicrofacetDistribution<Float, Color<Float, 3>> distr;
 
@@ -413,20 +338,19 @@ struct MicrofacetParams {
   wavelength_t<Spectrum> wavelengths = dr::zeros<wavelength_t<Spectrum>>();
 };
 
-template <typename Float, typename Spectrum>
-bool MicrofacetNeedIorFresnel(const MicrofacetParams<Float, Spectrum>& m) {
-  return (m.kind == MicrofacetKind::Dielectric &&
-          (!m.thin_walled || !m.trans_only)) ||
-         (m.kind == MicrofacetKind::GeneralizedSchlick && !m.two_sided);
-}
-
 // Wraps `mitsuba::fresnel`, handling two-sided dielectrics (`thin_walled` or
 // reflection-only), multi-bounce slab reflectance `2F / (1 + F)` for
 // thin-walled transmissive `Dielectric(RT)`, and clamping `F` to exact `1`
 // under TIR (`cos_theta_t == 0`), where `dr::rcp` can round `F` just below `1`.
+// Returns `{0, 0, 1, 1}` when exact IOR Fresnel is not needed.
 template <typename Float, typename Spectrum>
 std::tuple<Float, Float, Float, Float> ExactFresnel(
     const MicrofacetParams<Float, Spectrum>& m, const Float& cos_theta_i) {
+  bool need_ior =
+      (m.kind == MicrofacetKind::Dielectric &&
+       (!m.thin_walled || !m.trans_only)) ||
+      (m.kind == MicrofacetKind::GeneralizedSchlick && !m.two_sided);
+  if (!need_ior) return {Float(0.0f), Float(0.0f), Float(1.0f), Float(1.0f)};
   auto [f, cos_theta_t, eta_it, eta_ti] =
       fresnel(m.two_sided ? dr::abs(cos_theta_i) : cos_theta_i, m.ior);
   f = dr::select((cos_theta_t == 0.0f) && (eta_it < 1.0f), Float(1.0f), f);
@@ -445,11 +369,11 @@ template <typename Float, typename Spectrum>
 std::pair<Float, Float> MicrofacetIsoParams(
     const MicrofacetParams<Float, Spectrum>& m, const Vector<Float, 3>& wi_l) {
   Float ndv = dr::abs(Frame<Float>::cos_theta(wi_l));
-  if (m.distr.is_isotropic()) return {ndv, m.alpha.x()};
-  Float a_rms2 = 0.5f * dr::squared_norm(m.alpha);
+  if (m.distr.is_isotropic()) return {ndv, m.distr.alpha()};
+  Float au = m.distr.alpha_u(), av = m.distr.alpha_v();
+  Float a_rms2 = 0.5f * (dr::square(au) + dr::square(av));
   Float a_rms = dr::sqrt(a_rms2);
-  Float xy_a2 =
-      dr::square(m.alpha.x() * wi_l.x()) + dr::square(m.alpha.y() * wi_l.y());
+  Float xy_a2 = dr::square(au * wi_l.x()) + dr::square(av * wi_l.y());
   Float ndv_eff =
       a_rms * ndv * dr::safe_rsqrt(dr::fmadd(a_rms2, dr::square(ndv), xy_a2));
   return {ndv_eff, a_rms};
@@ -588,10 +512,7 @@ LobeSample<Float> MicrofacetSample(const MicrofacetParams<Float, Spectrum>& m,
   Float out_eta(1.0f);
   if (m.trans_on) {
     Float cos_ih = dr::dot(wi_l, h);
-    Float fres(0.0f), cos_theta_t(0.0f), eta_it(1.0f), eta_ti(1.0f);
-    if (MicrofacetNeedIorFresnel(m)) {
-      std::tie(fres, cos_theta_t, eta_it, eta_ti) = ExactFresnel(m, cos_ih);
-    }
+    auto [fres, cos_theta_t, eta_it, eta_ti] = ExactFresnel(m, cos_ih);
     trans_ok = m.thin_walled ? Mask(true) : (fres < 1.0f);
     if (m.refl_on) {
       do_reflect =
@@ -651,11 +572,7 @@ std::pair<unpolarized_spectrum_t<Spectrum>, Float> MicrofacetEvalPdf(
   Mask valid =
       (cos_ih * cos_i > 0.0f) && (cos_oh * Frame3f::cos_theta(wo_m) > 0.0f);
 
-  Float f_d(0.0f), cos_theta_t(0.0f);
-  if (MicrofacetNeedIorFresnel(m)) {
-    std::tie(f_d, cos_theta_t, std::ignore, std::ignore) =
-        ExactFresnel(m, cos_ih);
-  }
+  auto [f_d, cos_theta_t, _e1, _e2] = ExactFresnel(m, cos_ih);
   UnpolSpec f_c = m.trans_only ? UnpolSpec(0.0f)
                                : MicrofacetFresnel(m, cos_ih, f_d, cos_theta_t);
   Mask trans_ok = m.thin_walled ? Mask(true) : (f_d < 1.0f);
@@ -716,7 +633,9 @@ MicrofacetEvalFeatures(const MicrofacetParams<Float, Spectrum>& m,
                        const unpolarized_spectrum_t<Spectrum>& contrib) {
   using UnpolSpec = unpolarized_spectrum_t<Spectrum>;
   MicrofacetFeatures<Float, UnpolSpec> out;
-  out.roughness = m.distr.is_isotropic() ? m.alpha.x() : dr::max(m.alpha);
+  out.roughness = m.distr.is_isotropic()
+                      ? m.distr.alpha()
+                      : dr::maximum(m.distr.alpha_u(), m.distr.alpha_v());
   if (m.refl_only) {
     out.refl = contrib;
     out.spec_w = SelectionWeight<Spectrum>(contrib);
@@ -724,10 +643,7 @@ MicrofacetEvalFeatures(const MicrofacetParams<Float, Spectrum>& m,
   }
   out.has_trans = true;
   Float cos_i = Frame<Float>::cos_theta(wi_l);
-  Float f_d(0.0f), cos_t(0.0f), eta_ti(1.0f);
-  if (MicrofacetNeedIorFresnel(m)) {
-    std::tie(f_d, cos_t, std::ignore, eta_ti) = ExactFresnel(m, cos_i);
-  }
+  auto [f_d, cos_t, _e1, eta_ti] = ExactFresnel(m, cos_i);
   if (!m.trans_only) {
     UnpolSpec f_c = MicrofacetFresnel(m, cos_i, f_d, cos_t);
     out.refl = (m.has_trans_tint ? contrib * m.spec0 : contrib) * f_c;
@@ -762,12 +678,27 @@ HemisphereAngles<Float> ComputeHemisphereAngles(const Vector<Float, 3>& wi_l,
 
 template <typename Float>
 std::pair<Vector<Float, 3>, dr::mask_t<Float>> CosineHemisphereSample(
-    const Vector<Float, 3>& wi_l, const Point<Float, 2>& u2,
-    bool same_side = true) {
+    const Vector<Float, 3>& wi_l, bool same_side, const Point<Float, 2>& u2) {
   Float cos_i = Frame<Float>::cos_theta(wi_l);
   Vector<Float, 3> wo_l = warp::square_to_cosine_hemisphere(u2);
   wo_l.z() = dr::mulsign(wo_l.z(), same_side ? cos_i : -cos_i);
   return {wo_l, cos_i != 0.0f};
+}
+
+template <typename Float>
+Float FujiiDirAlbedo(const Float& cos_theta, const Float& roughness,
+                     const Float& a) {
+  Float ct = dr::clip(cos_theta, 0.0f, 1.0f);
+  Float sin_theta_2 = dr::fnmadd(ct, ct, 1.0f);
+  Float sin_theta = dr::safe_sqrt(sin_theta_2);
+  // Factored form of `(sin / cos) * (1 - sin^3) = sin * cos * (1 + sin^2 / (1 +
+  // sin))` to avoid the 0/0 singularity at grazing angles.
+  Float g =
+      sin_theta *
+      (dr::safe_acos(ct) - sin_theta * ct +
+       (2.0f / 3.0f) * (ct * (1.0f + sin_theta_2 / (1.0f + sin_theta)) - 1.0f));
+  return dr::clip(a * dr::fmadd(roughness * dr::InvPi<Float>, g, 1.0f), 0.0f,
+                  1.0f);
 }
 
 template <typename Float, typename Spectrum>
@@ -777,13 +708,34 @@ std::pair<Spectrum, Float> OrenNayarEvalPdf(const Vector<Float, 3>& wi_l,
                                             const Float& roughness,
                                             bool energy_comp) {
   auto h = ComputeHemisphereAngles(wi_l, wo_l);
-  Float l_dot_v = dr::dot(wi_l, wo_l);
-  Spectrum val = energy_comp
-                     ? OrenNayarCompensated(h.n_dot_v, h.n_dot_l, l_dot_v,
-                                            roughness, color) *
-                           h.pdf
-                     : color * (h.pdf * OrenNayarDiffuse(h.n_dot_v, h.n_dot_l,
-                                                         l_dot_v, roughness));
+  Float s = dr::fnmadd(h.n_dot_l, h.n_dot_v, dr::dot(wi_l, wo_l));
+  Float s_div =
+      s / dr::maximum(dr::maximum(h.n_dot_l, h.n_dot_v), dr::Epsilon<Float>);
+  Float stinv = dr::select(s > 0.0f, s_div, energy_comp ? s : Float(0.0f));
+  Spectrum val;
+  if (energy_comp) {
+    using Scalar = dr::scalar_t<Float>;
+    constexpr Scalar kFujii1 = 0.5 - (2.0 / 3.0) * dr::InvPi<Scalar>;
+    constexpr Scalar kFujii2 = (2.0 / 3.0) - (28.0 / 15.0) * dr::InvPi<Scalar>;
+    Float a = dr::rcp(dr::fmadd(kFujii1, roughness, 1.0f));
+    Float avg_a = a * dr::fmadd(kFujii2, roughness, 1.0f);
+    Float one_minus_avg_a = dr::maximum(1.0f - avg_a, 0.0f);
+    Spectrum col_ms =
+        dr::square(color) * avg_a /
+        dr::maximum(1.0f - color * one_minus_avg_a, dr::Epsilon<Float>);
+    Float ms_weight = (1.0f - FujiiDirAlbedo(h.n_dot_v, roughness, a)) *
+                      (1.0f - FujiiDirAlbedo(h.n_dot_l, roughness, a)) /
+                      dr::maximum(one_minus_avg_a, dr::Epsilon<Float>);
+    val = dr::maximum(color * (a * dr::fmadd(roughness, stinv, 1.0f)) +
+                          col_ms * ms_weight,
+                      0.0f) *
+          h.pdf;
+  } else {
+    Float sigma2 = dr::square(roughness);
+    Float f = dr::fmadd(0.45f * sigma2 / (sigma2 + 0.09f), stinv,
+                        1.0f - 0.5f * sigma2 / (sigma2 + 0.33f));
+    val = color * (h.pdf * f);
+  }
   return {dr::select(h.valid, val, 0.0f), dr::select(h.valid, h.pdf, 0.0f)};
 }
 
@@ -853,7 +805,7 @@ template <typename Float>
 std::pair<Vector<Float, 3>, dr::mask_t<Float>> SheenSample(
     const Vector<Float, 3>& wi_l, const Float& roughness, bool zeltner,
     const Point<Float, 2>& u2) {
-  if (!zeltner) return CosineHemisphereSample(wi_l, u2);
+  if (!zeltner) return CosineHemisphereSample(wi_l, /*same_side=*/true, u2);
   using Vector3f = Vector<Float, 3>;
   Float cos_i = Frame<Float>::cos_theta(wi_l), n_dot_v = dr::abs(cos_i);
   auto [a_inv, b_inv, tx, ty] =
@@ -956,9 +908,11 @@ Float HairTrimmedLogisticSample(const Float& u, const Float& s) {
                   -dr::Pi<Float>, dr::Pi<Float>);
 }
 
-template <typename Float, typename UnpolSpec>
+template <typename Float, typename Spectrum>
 struct ChiangHairParams {
-  UnpolSpec ap[4];
+  bool refl_on = false;
+  bool trans_on = false;
+  unpolarized_spectrum_t<Spectrum> ap[4];
   Float ap_pdf[4], sin_vp[4], cos_vp[4], v[4], s_az[3];
   Float gamma_t, phi_i;
 };
@@ -968,20 +922,24 @@ Vector<Float, 3> ToHairLocal(const Vector<Float, 3>& v, const Float& cos_i) {
   return Vector<Float, 3>(v.x(), v.y(), dr::mulsign(v.z(), cos_i));
 }
 
-template <typename Float, typename UnpolSpec>
-Float HairPhi(const Float& p, const ChiangHairParams<Float, UnpolSpec>& hp) {
+template <typename Float, typename Spectrum>
+Float HairPhi(const Float& p, const ChiangHairParams<Float, Spectrum>& hp) {
   return p * (2.0f * hp.gamma_t + dr::Pi<Float>)-2.0f * hp.phi_i +
          dr::Pi<Float>;
 }
 
-template <typename Float, typename Spectrum, typename UnpolSpec>
-ChiangHairParams<Float, UnpolSpec> BuildChiangHairParams(
-    const Vector<Float, 3>& wi_l, const UnpolSpec& tint_r,
-    const UnpolSpec& tint_tt, const UnpolSpec& tint_trt,
+template <typename Float, typename Spectrum>
+ChiangHairParams<Float, Spectrum> ChiangHairBuildParams(
+    const Vector<Float, 3>& wi_l,
+    const unpolarized_spectrum_t<Spectrum>& tint_r,
+    const unpolarized_spectrum_t<Spectrum>& tint_tt,
+    const unpolarized_spectrum_t<Spectrum>& tint_trt,
     const Vector<Float, 2>& r_r, const Vector<Float, 2>& r_tt,
     const Vector<Float, 2>& r_trt, const Float& ior_raw,
-    const UnpolSpec& sigma_a, const Float& cuticle_angle) {
+    const unpolarized_spectrum_t<Spectrum>& sigma_a, const Float& cuticle_angle,
+    bool refl_on, bool trans_on) {
   using Scalar = dr::scalar_t<Float>;
+  using UnpolSpec = unpolarized_spectrum_t<Spectrum>;
   Vector<Float, 3> wi_h = ToHairLocal(wi_l, Frame<Float>::cos_theta(wi_l));
   Float ior = dr::maximum(ior_raw, 1.0001f);
 
@@ -997,7 +955,9 @@ ChiangHairParams<Float, UnpolSpec> BuildChiangHairParams(
   UnpolSpec a1 = dr::square(1.0f - f) * tr;
   UnpolSpec tr_f = tr * f;
 
-  ChiangHairParams<Float, UnpolSpec> hp;
+  ChiangHairParams<Float, Spectrum> hp;
+  hp.refl_on = refl_on;
+  hp.trans_on = trans_on;
   hp.ap[0] = tint_r * f;
   hp.ap[1] = tint_tt * a1;
   hp.ap[2] = tint_trt * (a1 * tr_f);
@@ -1037,15 +997,14 @@ ChiangHairParams<Float, UnpolSpec> BuildChiangHairParams(
   return hp;
 }
 
-template <typename Float, typename UnpolSpec>
-LobeSample<Float> ChiangHairSample(const ChiangHairParams<Float, UnpolSpec>& hp,
-                                   const Vector<Float, 3>& wi_l, bool refl_on,
-                                   bool trans_on, const Float& sample1,
-                                   const Point<Float, 2>& sample2) {
+template <typename Float, typename Spectrum>
+LobeSample<Float> ChiangHairSample(const ChiangHairParams<Float, Spectrum>& hp,
+                                   const Vector<Float, 3>& wi_l,
+                                   const Float& u1, const Point<Float, 2>& u2) {
   using Mask = dr::mask_t<Float>;
   using UInt32 = dr::uint32_array_t<Float>;
   using Vector3f = Vector<Float, 3>;
-  Float u0 = dr::clip(sample1, 0.0f, dr::OneMinusEpsilon<Float>);
+  Float u0 = dr::clip(u1, 0.0f, dr::OneMinusEpsilon<Float>);
   Float u_rem = u0, p_pdf = hp.ap_pdf[0];
   Mask rem[3] = {(hp.ap_pdf[1] + hp.ap_pdf[2] + hp.ap_pdf[3]) > 0.0f,
                  (hp.ap_pdf[2] + hp.ap_pdf[3]) > 0.0f, hp.ap_pdf[3] > 0.0f};
@@ -1066,7 +1025,7 @@ LobeSample<Float> ChiangHairSample(const ChiangHairParams<Float, UnpolSpec>& hp,
   Float u_az = dr::clip(u_rem / dr::select(p_pdf > 0.0f, p_pdf, 1.0f), 1e-6f,
                         1.0f - 1e-6f);
 
-  Vector3f vmf = warp::square_to_von_mises_fisher(sample2, dr::rcp(v_p));
+  Vector3f vmf = warp::square_to_von_mises_fisher(u2, dr::rcp(v_p));
   Float sin_theta_o =
       dr::clip(vmf.x() * cos_vp - vmf.z() * sin_vp, -1.0f, 1.0f);
   Float cos_theta_o = warp::circ(sin_theta_o);
@@ -1081,18 +1040,20 @@ LobeSample<Float> ChiangHairSample(const ChiangHairParams<Float, UnpolSpec>& hp,
   UInt32 sampled_type =
       dr::select(is_refl, UInt32(+BSDFFlags::GlossyReflection),
                  UInt32(+BSDFFlags::GlossyTransmission));
-  Mask dir_ok = dr::select(is_refl, Mask(refl_on), Mask(trans_on));
+  Mask dir_ok = dr::select(is_refl, Mask(hp.refl_on), Mask(hp.trans_on));
   return {wo_l, sampled_type, Float(1.0f),
           dir_ok && (wi_l.z() != 0.0f) && (wo_h.z() != 0.0f)};
 }
 
-template <typename Float, typename UnpolSpec>
-std::pair<UnpolSpec, Float> ChiangHairEvalPdf(
-    const ChiangHairParams<Float, UnpolSpec>& hp, const Vector<Float, 3>& wi_l,
-    const Vector<Float, 3>& wo_l, bool refl_on, bool trans_on) {
+template <typename Float, typename Spectrum>
+std::pair<unpolarized_spectrum_t<Spectrum>, Float> ChiangHairEvalPdf(
+    const ChiangHairParams<Float, Spectrum>& hp, const Vector<Float, 3>& wi_l,
+    const Vector<Float, 3>& wo_l) {
   using Mask = dr::mask_t<Float>;
+  using UnpolSpec = unpolarized_spectrum_t<Spectrum>;
   Vector<Float, 3> wo_h = ToHairLocal(wo_l, Frame<Float>::cos_theta(wi_l));
-  Mask dir_ok = dr::select(wo_h.z() > 0.0f, Mask(refl_on), Mask(trans_on));
+  Mask dir_ok =
+      dr::select(wo_h.z() > 0.0f, Mask(hp.refl_on), Mask(hp.trans_on));
   Mask valid = (wi_l.z() != 0.0f) && (wo_h.z() != 0.0f) && dir_ok;
 
   Float sin_theta_o = dr::clip(wo_h.x(), -1.0f, 1.0f);

@@ -18,6 +18,7 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -29,6 +30,7 @@
 #include <mitsuba/core/spectrum.h>
 #include <mitsuba/render/bsdf.h>
 #include <mitsuba/render/interaction.h>
+#include <mitsuba/render/shape.h>
 
 #include "hdmitsuba/materialx/bsdf_detail.h"
 #include "hdmitsuba/materialx/evaluator.h"
@@ -36,6 +38,22 @@
 
 namespace mitsuba::mtlx {
 namespace {
+
+// Curve tangent along the fiber axis (`dp_dv` / `sh_frame.t` on Mitsuba
+// `BSplineCurve` / `LinearCurve`, where `u` is circumferential), falling back
+// to `GeomTangentWorld` (`dp_du`) on meshes and other shapes.
+template <typename SurfaceInteraction>
+auto GeomCurveTangentWorld(const SurfaceInteraction& si) {
+  using Vec3 = std::decay_t<decltype(si.sh_frame.s)>;
+  if constexpr (!dr::is_jit_v<Vec3>) {
+    if (!si.shape) return detail::GeomTangentWorld(si);
+  }
+  auto is_curve = (si.shape->shape_type() &
+                   (+ShapeType::BSplineCurve | +ShapeType::LinearCurve)) != 0u;
+  Vec3 raw = dr::select(is_curve, si.dp_dv, si.dp_du);
+  Vec3 fallback = dr::select(is_curve, si.sh_frame.t, si.sh_frame.s);
+  return detail::OrthogonalizeTangent(Vec3(si.sh_frame.n), raw, fallback);
+}
 
 /**!
 
@@ -154,7 +172,6 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
       return {dr::zeros<BSDFSample3f>(), 0.0f};
     }
     State s = EvaluateState(ctx, si, active);
-    if (s.has_surface) ComputeLeafProbs(ctx, s);
     return SampleImpl(ctx, si, s, sample1, sample2, active);
   }
 
@@ -177,7 +194,6 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
       return {0.0f, 0.0f};
     }
     State s = EvaluateState(ctx, si, active);
-    if (s.has_surface) ComputeLeafProbs(ctx, s);
     return EvalPdfImpl(ctx, s, wo);
   }
 
@@ -191,7 +207,6 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
       return {0.0f, 0.0f, dr::zeros<BSDFSample3f>(), 0.0f};
     }
     State s = EvaluateState(ctx, si, active);
-    if (s.has_surface) ComputeLeafProbs(ctx, s);
     return std::tuple_cat(EvalPdfImpl(ctx, s, wo),
                           SampleImpl(ctx, si, s, sample1, sample2, active));
   }
@@ -211,7 +226,7 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
     if (unlikely(dr::none_or<false>(active))) {
       return dr::zeros<BSDFFeatures3f>();
     }
-    State s = EvaluateState(BSDFContext(), si, active);
+    State s = EvaluateState(BSDFContext(), si, active, /*compute_probs=*/false);
     Float transparency = 1.0f - s.opacity;
     Mask has_trans = active && (transparency > 0.0f);
     UnpolarizedSpectrum diffuse_albedo(0.0f), specular_reflectance(0.0f),
@@ -356,8 +371,7 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
     SpecVec layer_albedo;
     absl::InlinedVector<detail::MicrofacetParams<Float, Spectrum>, 2>
         microfacet;
-    absl::InlinedVector<detail::ChiangHairParams<Float, UnpolarizedSpectrum>, 1>
-        hair;
+    absl::InlinedVector<detail::ChiangHairParams<Float, Spectrum>, 1> hair;
     absl::InlinedVector<Float, 8> leaf_prob;
     Vector3f n_geom;
     Wavelength wavelengths;
@@ -414,7 +428,7 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
                (sm != kScatterR ? +BSDFFlags::GlossyTransmission : 0u);
       }
       case Op::ClosureChiangHair:
-        return +BSDFFlags::GlossyReflection | +BSDFFlags::GlossyTransmission;
+        return +BSDFFlags::Glossy;
       default:
         return +BSDFFlags::DiffuseReflection;
     }
@@ -443,10 +457,10 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
     m.trans_only = sm == kScatterT;
     m.refl_only = sm == kScatterR;
     NodeId rough_id = args[MicrofacetArg::kRoughness];
-    m.alpha = dr::head<2>(ReadVal(rough_id, s));
+    Val rough = ReadVal(rough_id, s);
     m.distr = Prog().IsScalar(rough_id)
-                  ? Distr(MicrofacetType::GGX, m.alpha.x())
-                  : Distr(MicrofacetType::GGX, m.alpha.x(), m.alpha.y());
+                  ? Distr(MicrofacetType::GGX, rough.x())
+                  : Distr(MicrofacetType::GGX, rough.x(), rough.y());
     if (n.op == Op::ClosureDielectric) {
       m.ior = ReadVal(args[DielectricArg::kIor], s).x();
       NodeId refl_tint = args[DielectricArg::kReflTint];
@@ -485,6 +499,13 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
         n.imm == kSheenZeltner);
   }
 
+  UnpolarizedSpectrum CachedSheenDirAlbedo(size_t k, const State& s) const {
+    const Leaf& leaf = leaves_[k];
+    const Node& n = Prog().nodes[leaf.node];
+    if ((n.flags & kNodeClosureNeedsTp) != 0) return s.layer_albedo[k];
+    return UnpolarizedSpectrum(SheenDirAlbedo(n, s.wi_local[leaf.frame], s));
+  }
+
   UnpolarizedSpectrum LeafAlbedo(size_t k, const State& s) const {
     const Leaf& leaf = leaves_[k];
     const Node& n = Prog().nodes[leaf.node];
@@ -509,9 +530,7 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
       }
       case Op::ClosureSheen:
         return ReadSpec(args[DiffuseArg::kColor], s) *
-               (cached_tp ? s.layer_albedo[k]
-                          : UnpolarizedSpectrum(
-                                SheenDirAlbedo(n, s.wi_local[leaf.frame], s)));
+               CachedSheenDirAlbedo(k, s);
       case Op::ClosureChiangHair: {
         const auto& hp = s.hair[leaf.hair_idx];
         return hp.ap[0] + hp.ap[1] + hp.ap[2] + hp.ap[3];
@@ -561,15 +580,18 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
             tp[ci] = 0.0f;
           }
         } else if (n.op == Op::ClosureLayer) {
-          tp[ci] = tp[cid(args[0])] * tp[cid(args[1])];
+          tp[ci] =
+              tp[cid(args[CombArg::kFirst])] * tp[cid(args[CombArg::kSecond])];
         } else if (n.op == Op::ClosureMix) {
-          tp[ci] = dr::lerp(tp[cid(args[1])], tp[cid(args[0])],
+          tp[ci] = dr::lerp(tp[cid(args[CombArg::kSecond])],
+                            tp[cid(args[CombArg::kFirst])],
                             ReadSpec(args[CombArg::kWeight], s));
         } else if (n.op == Op::ClosureAdd) {
           tp[ci] =
-              dr::maximum(0.0f, tp[cid(args[0])] + tp[cid(args[1])] - 1.0f);
+              dr::maximum(0.0f, tp[cid(args[CombArg::kFirst])] +
+                                    tp[cid(args[CombArg::kSecond])] - 1.0f);
         } else {  // ClosureMultiply
-          tp[ci] = tp[cid(args[0])];
+          tp[ci] = tp[cid(args[CombArg::kFirst])];
         }
       }
     }
@@ -580,18 +602,18 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
       const Node& n = p.nodes[p.surface_end + ci];
       if (!IsCombinatorClosure(n.op)) continue;
       auto args = p.Args(n);
-      uint32_t c0 = cid(args[0]);
+      uint32_t c0 = cid(args[CombArg::kFirst]);
       if (n.op == Op::ClosureLayer) {
-        uint32_t c1 = cid(args[1]);
+        uint32_t c1 = cid(args[CombArg::kSecond]);
         w[c0] += w[ci];
         w[c1] = dr::fmadd(w[ci], tp[c0], w[c1]);
       } else if (n.op == Op::ClosureMix) {
-        uint32_t c1 = cid(args[1]);
+        uint32_t c1 = cid(args[CombArg::kSecond]);
         UnpolarizedSpectrum m = ReadSpec(args[CombArg::kWeight], s);
         w[c0] = dr::fmadd(w[ci], m, w[c0]);
         w[c1] = dr::fmadd(w[ci], 1.0f - m, w[c1]);
       } else if (n.op == Op::ClosureAdd) {
-        uint32_t c1 = cid(args[1]);
+        uint32_t c1 = cid(args[CombArg::kSecond]);
         w[c0] += w[ci];
         w[c1] += w[ci];
       } else {  // ClosureMultiply
@@ -611,7 +633,7 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
   }
 
   State EvaluateState(const BSDFContext& ctx, const SurfaceInteraction3f& si,
-                      Mask active) const {
+                      Mask active, bool compute_probs = true) const {
     State s;
     if (null_component_ < 0) {
       s.opacity = Float(1.0f);
@@ -658,7 +680,7 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
           nw = detail::SafeNormalize(nw, Vector3f(si.sh_frame.n),
                                      detail::kMinLen2<ScalarFloat>);
         }
-        nl = detail::ClampShadingNormal(si, s.n_geom, si.to_local(nw));
+        nl = detail::ClampShadingNormal(si.wi, s.n_geom, si.to_local(nw));
       }
       if (!key.need_tangent) {
         s.frames[f] = Frame3f(nl);
@@ -671,7 +693,7 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
                                             detail::kMinLen2<ScalarFloat>);
           }
         } else {
-          t_world = key.is_curve ? detail::GeomCurveTangentWorld(si)
+          t_world = key.is_curve ? GeomCurveTangentWorld(si)
                                  : detail::GeomTangentWorld(si);
         }
         Vector3f s_loc = detail::OrthogonalizeTangent(
@@ -693,14 +715,14 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
         s.microfacet[leaf.mf_idx] = BuildMicrofacetParams(ctx, n, s);
       }
     }
-    if (num_hair_ > 0 &&
-        (ctx.type_mask & (+BSDFFlags::GlossyReflection |
-                          +BSDFFlags::GlossyTransmission)) != 0u) {
+    if (num_hair_ > 0 && (ctx.type_mask & +BSDFFlags::Glossy) != 0u) {
+      bool refl_on = ctx.is_enabled(BSDFFlags::GlossyReflection);
+      bool trans_on = ctx.is_enabled(BSDFFlags::GlossyTransmission);
       s.hair.resize(num_hair_);
       for (const Leaf& leaf : leaves_) {
         if (leaf.hair_idx < 0) continue;
         auto args = Prog().Args(leaf.node);
-        s.hair[leaf.hair_idx] = detail::BuildChiangHairParams<Float, Spectrum>(
+        s.hair[leaf.hair_idx] = detail::ChiangHairBuildParams<Float, Spectrum>(
             s.wi_local[leaf.frame], ReadSpec(args[HairArg::kTintR], s),
             ReadSpec(args[HairArg::kTintTt], s),
             ReadSpec(args[HairArg::kTintTrt], s),
@@ -709,10 +731,11 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
             dr::head<2>(ReadVal(args[HairArg::kRoughTrt], s)),
             ReadVal(args[HairArg::kIor], s).x(),
             ReadSpec(args[HairArg::kAbsorption], s),
-            ReadVal(args[HairArg::kCuticleAngle], s).x());
+            ReadVal(args[HairArg::kCuticleAngle], s).x(), refl_on, trans_on);
       }
     }
     FlattenClosures(s);
+    if (compute_probs) ComputeLeafProbs(ctx, s);
     return s;
   }
 
@@ -729,25 +752,17 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
       if (!LeafEnabled(ctx, n)) {
         s.leaf_prob[k] = 0.0f;
       } else {
-        UnpolarizedSpectrum alb;
-        if (n.op == Op::ClosureSheen && n.imm != kSheenZeltner) {
-          UnpolarizedSpectrum dir_alb =
-              (n.flags & kNodeClosureNeedsTp) != 0
-                  ? s.layer_albedo[k]
-                  : UnpolarizedSpectrum(
-                        SheenDirAlbedo(n, s.wi_local[leaves_[k].frame], s));
-          alb = ReadSpec(Prog().Args(n)[DiffuseArg::kColor], s) *
-                dr::maximum(dir_alb, 1e-3f);
-        } else {
-          alb = LeafAlbedo(k, s);
-        }
+        UnpolarizedSpectrum alb =
+            (n.op == Op::ClosureSheen && n.imm != kSheenZeltner)
+                ? ReadSpec(Prog().Args(n)[DiffuseArg::kColor], s) *
+                      dr::maximum(CachedSheenDirAlbedo(k, s), 1e-3f)
+                : LeafAlbedo(k, s);
         Float sw = SelectionWeight(s.leaf_weight[k] * alb);
         s.leaf_prob[k] = sw;
         w_sum += sw;
       }
     }
-    Mask ok = w_sum > 0.0f;
-    Float inv_sum = dr::select(ok, dr::rcp(dr::select(ok, w_sum, 1.0f)), 0.0f);
+    Float inv_sum = detail::MxSafeDiv(Float(1.0f), w_sum);
     for (Float& p : s.leaf_prob) p = dr::detach(p * inv_sum);
   }
 
@@ -780,11 +795,18 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
                                               const Point2f& sample2,
                                               Mask active) const {
     detail::LobeSample<Float> out;
-    if (!s.has_surface) return out;
+    if (!s.has_surface || dr::none_or<false>(active)) return out;
+    Float u1 = dr::clip(sample1, 0.0f, dr::OneMinusEpsilon<Float>);
+    if (leaves_.size() == 1) {
+      out = SampleLeaf(0, u1, sample2, s);
+      out.valid = out.valid && active;
+      out.eta = dr::select(out.valid, out.eta, 1.0f);
+      return out;
+    }
     Mask remaining = active;
     Float total_p(0.0f);
     for (const Float& p : s.leaf_prob) total_p += p;
-    Float xi = dr::clip(sample1, 0.0f, dr::OneMinusEpsilon<Float>) * total_p;
+    Float xi = u1 * total_p;
     Float cdf(0.0f);
     for (size_t k = 0; k < leaves_.size(); ++k) {
       if (!LeafEnabled(ctx, Prog().nodes[leaves_[k].node])) continue;
@@ -793,11 +815,8 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
       Mask pick = remaining && (xi < cdf);
       remaining = remaining && !pick;
       if (dr::none_or<false>(pick)) continue;
-      Float leaf_u1 =
-          leaves_.size() > 1
-              ? (xi - cdf_prev) / dr::select(pick, s.leaf_prob[k], 1.0f)
-              : xi;
-      detail::LobeSample<Float> ls = SampleLeaf(ctx, k, leaf_u1, sample2, s);
+      Float leaf_u1 = (xi - cdf_prev) / dr::select(pick, s.leaf_prob[k], 1.0f);
+      detail::LobeSample<Float> ls = SampleLeaf(k, leaf_u1, sample2, s);
       Mask hit = pick && ls.valid;
       out.wo = dr::select(hit, ls.wo, out.wo);
       out.sampled_type = dr::select(hit, ls.sampled_type, out.sampled_type);
@@ -819,9 +838,7 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
                : Mask(false);
     Mask surf_mask = s.surf_active && !pass_through;
     if (cutout && s.has_surface) {
-      Float ps = dr::detach(prob_surface);
-      Mask ok = surf_mask && (ps > 0.0f);
-      sample1 = dr::select(ok, sample1 / dr::select(ok, ps, 1.0f), 0.0f);
+      sample1 = detail::MxSafeDiv(sample1, dr::detach(prob_surface));
     }
 
     detail::LobeSample<Float> lobe =
@@ -865,8 +882,7 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
   }
 
   // Samples a direction from leaf `k` (with `wo` in `si.sh_frame` coordinates).
-  detail::LobeSample<Float> SampleLeaf(const BSDFContext& ctx, size_t k,
-                                       const Float& sample1,
+  detail::LobeSample<Float> SampleLeaf(size_t k, const Float& sample1,
                                        const Point2f& sample2,
                                        const State& s) const {
     const Leaf& leaf = leaves_[k];
@@ -881,10 +897,8 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
                                       sample2);
         break;
       case Op::ClosureChiangHair:
-        ls = detail::ChiangHairSample(
-            s.hair[leaf.hair_idx], wi_l,
-            ctx.is_enabled(BSDFFlags::GlossyReflection),
-            ctx.is_enabled(BSDFFlags::GlossyTransmission), sample1, sample2);
+        ls = detail::ChiangHairSample(s.hair[leaf.hair_idx], wi_l, sample1,
+                                      sample2);
         break;
       case Op::ClosureSheen:
         ls.sampled_type = UInt32(LeafType(n));
@@ -895,7 +909,7 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
       default:
         ls.sampled_type = UInt32(LeafType(n));
         std::tie(ls.wo, ls.valid) = detail::CosineHemisphereSample(
-            wi_l, sample2, /*same_side=*/n.op != Op::ClosureTranslucent);
+            wi_l, /*same_side=*/n.op != Op::ClosureTranslucent, sample2);
         break;
     }
     const FrameKey& fkey = unique_frames_[leaf.frame];
@@ -935,10 +949,8 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
                                                      wi_l, wo_l, ctx.mode);
         break;
       case Op::ClosureChiangHair:
-        std::tie(f, pdf) = detail::ChiangHairEvalPdf(
-            s.hair[leaf.hair_idx], wi_l, wo_l,
-            ctx.is_enabled(BSDFFlags::GlossyReflection),
-            ctx.is_enabled(BSDFFlags::GlossyTransmission));
+        std::tie(f, pdf) =
+            detail::ChiangHairEvalPdf(s.hair[leaf.hair_idx], wi_l, wo_l);
         break;
       case Op::ClosureTranslucent:
         std::tie(f, pdf) = detail::TranslucentEvalPdf(

@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 
 #include <mitsuba/core/math.h>
 #include <mitsuba/core/vector.h>
@@ -99,11 +100,11 @@ dr::uint32_array_t<Int32> MxHashInt(const Int32& x, const Int32& y,
                    (seed + ... + UInt32(z)));
 }
 
-template <typename Float, typename Int32 = dr::int32_array_t<Float>>
-Float MxFloorFrac(const Float& x, Int32& i) {
-  Float fl = dr::floor(x);
-  i = Int32(fl);
-  return x - fl;
+template <typename Float, size_t Dim>
+std::pair<Vector<dr::int32_array_t<Float>, Dim>, Vector<Float, Dim>>
+MxFloorFrac(const Vector<Float, Dim>& p) {
+  Vector<Float, Dim> fl = dr::floor(p);
+  return {Vector<dr::int32_array_t<Float>, Dim>(fl), p - fl};
 }
 
 template <int Dim, typename Float, typename UInt32>
@@ -123,39 +124,37 @@ Float MxGradientFloat(const UInt32& hash, const Float& x, const Float& y,
          dr::select((hash & 2u) != 0u, -v, v);
 }
 
-template <int Dim, typename Out, typename Float,
-          typename Int32 = dr::int32_array_t<Float>>
-Out MxCellNoise(const Int32& ix, const Int32& iy, const Int32& iz) {
+template <int Dim, typename Out, typename Float>
+Out MxCellNoise(const Vector<dr::int32_array_t<Float>, Dim>& c) {
+  using Int32 = dr::int32_array_t<Float>;
   if constexpr (std::is_same_v<Out, Float>) {
     if constexpr (Dim == 3) {
-      return MxBitsTo01<Float>(MxHashInt(ix, iy, iz));
+      return MxBitsTo01<Float>(MxHashInt(c.x(), c.y(), c.z()));
     } else {
-      return MxBitsTo01<Float>(MxHashInt(ix, iy));
+      return MxBitsTo01<Float>(MxHashInt(c.x(), c.y()));
     }
   } else if constexpr (Dim == 2) {
     Out r;
     for (int i = 0; i < int(dr::size_v<Out>); ++i) {
-      r[i] = MxBitsTo01<Float>(MxHashInt(ix, iy, Int32(i)));
+      r[i] = MxBitsTo01<Float>(MxHashInt(c.x(), c.y(), Int32(i)));
     }
     return r;
   } else {
     using UInt32 = dr::uint32_array_t<Float>;
-    UInt32 a(MxHashSeed(4u));
-    UInt32 b = a + UInt32(iy), c = a + UInt32(iz);
-    a += UInt32(ix);
-    MxBjmix(a, b, c);
-    return Out(MxBitsTo01<Float>(MxBjfinal(a, b, c)),
-               MxBitsTo01<Float>(MxBjfinal(a + 1u, b, c)),
-               MxBitsTo01<Float>(MxBjfinal(a + 2u, b, c)));
+    UInt32 ha(MxHashSeed(4u));
+    UInt32 hb = ha + UInt32(c.y()), hc = ha + UInt32(c.z());
+    ha += UInt32(c.x());
+    MxBjmix(ha, hb, hc);
+    return Out(MxBitsTo01<Float>(MxBjfinal(ha, hb, hc)),
+               MxBitsTo01<Float>(MxBjfinal(ha + 1u, hb, hc)),
+               MxBitsTo01<Float>(MxBjfinal(ha + 2u, hb, hc)));
   }
 }
 
 template <int Dim, typename Out, typename Float>
 Out MxCellNoise(const Vector<Float, Dim>& p) {
-  using Int32 = dr::int32_array_t<Float>;
-  Int32 ix(dr::floor(p.x())), iy(dr::floor(p.y())), iz(0);
-  if constexpr (Dim == 3) iz = Int32(dr::floor(p.z()));
-  return MxCellNoise<Dim, Out, Float>(ix, iy, iz);
+  return MxCellNoise<Dim, Out, Float>(
+      Vector<dr::int32_array_t<Float>, Dim>(dr::floor(p)));
 }
 
 template <int Dim, typename Out, typename Float>
@@ -163,9 +162,7 @@ Out MxPerlinNoise(const Vector<Float, Dim>& p) {
   using Int32 = dr::int32_array_t<Float>;
   using UInt32 = dr::uint32_array_t<Float>;
   using VecD = Vector<Float, Dim>;
-  Vector<Int32, Dim> cell;
-  VecD frac;
-  for (int i = 0; i < Dim; ++i) frac[i] = MxFloorFrac(p[i], cell[i]);
+  auto [cell, frac] = MxFloorFrac(p);
   VecD fade = MxFade(frac);
   constexpr uint32_t kSeed = MxHashSeed(uint32_t(Dim));
   Vector<UInt32, Dim> hbase = Vector<UInt32, Dim>(cell) + kSeed;
@@ -255,14 +252,13 @@ Out MxFractalNoise(const Vector<Float, Dim>& p, int octaves,
 // `mx_worley_noise_*()` in `mx_noise.glsl`. When `DistanceOnly` is true, skips
 // `min_delta` tracking and the cell-color lookup.
 template <int Dim, typename Out, bool DistanceOnly, typename Float>
-Out MxWorleyNoise(const Vector<Float, Dim>& p, const Float& jitter,
-                  const dr::mask_t<Float>& cell) {
+Out MxWorleyNoise(
+    const Vector<Float, Dim>& p, const Float& jitter,
+    [[maybe_unused]] const dr::mask_t<Float>& cell = dr::mask_t<Float>(false)) {
   using Int32 = dr::int32_array_t<Float>;
   using Mask = dr::mask_t<Float>;
   using VecD = Vector<Float, Dim>;
-  Vector<Int32, Dim> base;
-  VecD local_pos;
-  for (int i = 0; i < Dim; ++i) local_pos[i] = MxFloorFrac(p[i], base[i]);
+  auto [base, local_pos] = MxFloorFrac(p);
 
   size_t w = dr::width(p, jitter);
   Float jit = jitter;
@@ -274,12 +270,10 @@ Out MxWorleyNoise(const Vector<Float, Dim>& p, const Float& jitter,
   auto cond = [](const Vector<Int32, Dim>& d, const auto&...) {
     return d.x() <= 1;
   };
-  auto step = [base](Vector<Int32, Dim>& d, Out& f_acc, VecD* min_delta_acc,
-                     const VecD& b, const Float& j) {
-    Int32 dz(0);
-    if constexpr (Dim == 3) dz = base.z() + d.z();
-    VecD rnd =
-        MxCellNoise<Dim, VecD, Float>(base.x() + d.x(), base.y() + d.y(), dz);
+  auto step = [base = base](Vector<Int32, Dim>& d, Out& f_acc,
+                            VecD* min_delta_acc, const VecD& b,
+                            const Float& j) {
+    VecD rnd = MxCellNoise<Dim, VecD, Float>(base + d);
     VecD delta = dr::fmadd(rnd, j, VecD(d) + b);
     Float d2 = dr::squared_norm(delta);
     if constexpr (std::is_same_v<Out, Float>) {
@@ -312,7 +306,6 @@ Out MxWorleyNoise(const Vector<Float, Dim>& p, const Float& jitter,
   };
   constexpr long long kIters = (Dim == 3) ? 27 : 9;
   if constexpr (DistanceOnly) {
-    (void)cell;
     auto [_, f] = WhileLoopWithInvariants(
         std::make_tuple(d0, Out(dr::full<Float>(1e6f, w))),
         std::make_tuple(bias, jit), cond,
@@ -328,12 +321,9 @@ Out MxWorleyNoise(const Vector<Float, Dim>& p, const Float& jitter,
                const VecD& b,
                const Float& j) { step(d, f_acc, &min_delta_acc, b, j); },
         "MaterialX Worley noise", kIters);
-    VecD min_off = min_delta + dr::detach(local_pos);
-    Int32 cx = base.x() + Int32(dr::floor(min_off.x()));
-    Int32 cy = base.y() + Int32(dr::floor(min_off.y()));
-    Int32 cz(0);
-    if constexpr (Dim == 3) cz = base.z() + Int32(dr::floor(min_off.z()));
-    return dr::select(cell, MxCellNoise<Dim, Out, Float>(cx, cy, cz),
+    Vector<Int32, Dim> min_cell =
+        base + Vector<Int32, Dim>(dr::floor(min_delta + dr::detach(local_pos)));
+    return dr::select(cell, MxCellNoise<Dim, Out, Float>(min_cell),
                       dr::safe_sqrt(f));
   }
 }
