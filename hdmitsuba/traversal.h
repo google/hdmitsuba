@@ -24,7 +24,6 @@
 
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
-#include <absl/strings/str_cat.h>
 #include <mitsuba/core/object.h>
 #include <mitsuba/core/transform.h>
 #include <pxr/base/tf/diagnostic.h>
@@ -34,17 +33,12 @@ PXR_NAMESPACE_OPEN_SCOPE
 
 class TraversalCallback : public mitsuba::TraversalCallback {
  public:
-  explicit TraversalCallback(std::string_view prefix = "",
-                             mitsuba::Object* parent = nullptr,
-                             bool recurse_objects = true);
-  TraversalCallback(std::string_view prefix, mitsuba::Object* parent,
-                    const absl::flat_hash_set<void*>& parent_hierarchy,
-                    bool recurse_objects = true);
+  explicit TraversalCallback(bool recurse_objects = true)
+      : recurse_objects_(recurse_objects) {}
 
   template <typename T>
   T* get(std::string_view name) {
-    auto it = prefix_.empty() ? data.find(name)
-                              : data.find(absl::StrCat(prefix_, name));
+    auto it = data.find(name);
     if (!TF_VERIFY(it != data.end(), "No value found for %.*s",
                    static_cast<int>(name.size()), name.data())) {
       return nullptr;

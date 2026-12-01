@@ -64,14 +64,6 @@ class PrimTranslator {
   static void SetTransformParameter(TraversalCallback& cb,
                                     const MotionTransform& transform);
 
-  // Updates a child spectrum plugin's "<name>.value" parameter (e.g.
-  // "radiance", "intensity", or "irradiance") and notifies that child spectrum
-  // object via `parameters_changed()` so its internal state stays opaque for
-  // Dr.Jit kernel freezing and spectral upsampling coefficients are refreshed.
-  // The caller remains responsible for notifying the parent emitter.
-  static void SetSpectrumParameter(TraversalCallback& cb, std::string_view name,
-                                   const GfVec3f& rgb);
-
   static TranslatedMaterial BuildMaterial(
       const MaterialSpec& spec,
       const TextureCache<Float, Spectrum>& texture_cache,
@@ -100,7 +92,7 @@ class PrimTranslator {
       const CameraSpec& spec, bool is_interactive = false,
       const PluginSpecNode& sampler_spec = {});
 
-  static void UpdateSensorInPlace(mitsuba::Object* sensor_obj,
+  static void UpdateSensorInPlace(mitsuba::Sensor<Float, Spectrum>* sensor,
                                   const CameraSpec& spec);
 
   // Builds a mesh from expanded per-vertex `primvars`. The primvars listed in
@@ -134,7 +126,7 @@ class PrimTranslator {
   static mitsuba::ref<mitsuba::Shape<Float, Spectrum>> BuildParticleField(
       const ParticleFieldSpec& spec);
 
-  static void UpdateParticleFieldInPlace(mitsuba::Object* shape_obj,
+  static void UpdateParticleFieldInPlace(mitsuba::Shape<Float, Spectrum>* shape,
                                          const ParticleFieldSpec& spec);
 
   // Builds an `ellipsoids` shape holding a sphere per point of `points`, whose
@@ -148,10 +140,17 @@ class PrimTranslator {
       const std::string& visibility);
 
  private:
+  // Updates a child spectrum plugin's "<name>.value" parameter (e.g.
+  // "radiance", "intensity", or "irradiance") and notifies that child spectrum
+  // object via `parameters_changed()` so its internal state stays opaque for
+  // Dr.Jit kernel freezing and spectral upsampling coefficients are refreshed.
+  // The caller remains responsible for notifying the parent emitter.
+  static void SetSpectrumParameter(TraversalCallback& cb, std::string_view name,
+                                   const GfVec3f& rgb);
+
   static mitsuba::Properties BuildLightProperties(const LightSpec& spec);
 
-  static mitsuba::ref<mitsuba::BSDF<Float, Spectrum>> DefaultBsdf(
-      std::string_view id_str, std::string_view plugin_name = "diffuse");
+  static mitsuba::ref<mitsuba::Object> NullBsdf(std::string_view id_str = "");
 
   static TranslatedMaterial ParsePreviewSurface(
       const HdMaterialNetwork2& network2,

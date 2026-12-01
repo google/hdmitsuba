@@ -376,17 +376,18 @@ void HdMitsubaLight::Sync(HdSceneDelegate* sceneDelegate,
                                             : world_transform.First();
   spec.emission = ComputeLightEmission(type_id_, emission_transform, params);
 
-  const RebuildKey rebuild_key{params.treat_as_point,
-                               params.angle > 0.0f,
-                               params.shaping_cone_angle != 0.0f,
-                               params.texture_file_path,
-                               spec.shaping,
-                               spec.transform.IsAnimated(),
-                               spec.visibility,
-                               spec.light_link_everything,
-                               spec.TexturedDomeTint()};
+  RebuildKey rebuild_key;
+  rebuild_key.treat_as_point = params.treat_as_point;
+  rebuild_key.has_angle = params.angle > 0.0f;
+  rebuild_key.has_shaping_cone = params.shaping_cone_angle != 0.0f;
+  rebuild_key.texture_file_path = params.texture_file_path;
+  rebuild_key.shaping = spec.shaping;
+  rebuild_key.is_animated = spec.transform.IsAnimated();
+  rebuild_key.visibility = spec.visibility;
+  rebuild_key.light_link_everything = spec.light_link_everything;
+  rebuild_key.textured_dome_tint = spec.TexturedDomeTint();
   spec.needs_rebuild = rebuild_key_ != rebuild_key;
-  rebuild_key_ = rebuild_key;
+  rebuild_key_ = std::move(rebuild_key);
 
   scene->SyncLight(std::move(spec));
   *dirtyBits = HdChangeTracker::Clean;

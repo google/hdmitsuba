@@ -453,14 +453,11 @@ mitsuba::ref<mitsuba::Object> ParseNodeRecursive(
   }
 
   // Handle other nodes (native mitsuba plugins, etc.)
-  std::string mitsuba_plugin_name;
   std::string_view id_str = node.nodeTypeId.GetString();
-  if (id_str.compare(0, 8, "mitsuba_") == 0) {
-    id_str.remove_prefix(8);
-    mitsuba_plugin_name = std::string(id_str);
-  } else {
+  if (!absl::ConsumePrefix(&id_str, "mitsuba_")) {
     return nullptr;
   }
+  std::string mitsuba_plugin_name(id_str);
 
   mitsuba::Properties props(mitsuba_plugin_name);
   for (const auto& [param_token, param_value] : node.parameters) {
@@ -503,14 +500,13 @@ mitsuba::ref<mitsuba::Object> ParseNodeRecursive(
 
 }  // namespace
 
-MI_VARIANT
-mitsuba::ref<mitsuba::BSDF<Float, Spectrum>>
-PrimTranslator<Float, Spectrum>::DefaultBsdf(std::string_view id_str,
-                                             std::string_view plugin_name) {
-  mitsuba::Properties props(plugin_name);
-  auto bsdf = mitsuba::PluginManager::instance()
-                  ->create_object<mitsuba::BSDF<Float, Spectrum>>(props);
-  bsdf->set_id(id_str);
+MI_VARIANT mitsuba::ref<mitsuba::Object>
+PrimTranslator<Float, Spectrum>::NullBsdf(std::string_view id_str) {
+  mitsuba::Properties props("null");
+  auto bsdf = mitsuba::PluginManager::instance()->create_object(
+      props, mitsuba::BSDF<Float, Spectrum>::Variant,
+      mitsuba::BSDF<Float, Spectrum>::Type);
+  if (!id_str.empty()) bsdf->set_id(id_str);
   return bsdf;
 }
 
@@ -775,7 +771,7 @@ MI_VARIANT TranslatedMaterial PrimTranslator<Float, Spectrum>::BuildMaterial(
     }
   }
   if (!res.bsdf && res.interior_medium) {
-    res.bsdf = DefaultBsdf(id_str, "null");
+    res.bsdf = NullBsdf(id_str);
   }
   return res;
 }
@@ -811,8 +807,10 @@ MI_VARIANT void PrimTranslator<Float, Spectrum>::SetTransformParameter(
   }
   // AnimatedTransform::parameters_changed() copies the updated device tensors
   // back into m_keyframes on the host and refreshes m_keyframe_count.
-  if (mitsuba::Object* to_world = cb.objects["to_world"]) {
-    to_world->parameters_changed();
+  auto it = cb.objects.find("to_world");
+  if (TF_VERIFY(it != cb.objects.end(),
+                "No animated transform object found for to_world")) {
+    it->second->parameters_changed();
   }
 }
 
@@ -844,7 +842,7 @@ PrimTranslator<Float, Spectrum>::BuildLight(const LightSpec& spec) {
       if ((spec.prim_type == HdPrimTypeTokens->rectLight ||
            spec.prim_type == HdPrimTypeTokens->diskLight) &&
           !spec.transform.IsAnimated()) {
-        TraversalCallback cb("", nullptr, /*recurse_objects=*/false);
+        TraversalCallback cb(/*recurse_objects=*/false);
         res.shape->traverse(&cb);
         SetTransformParameter(cb, spec.transform);
         res.shape->parameters_changed({"to_world"});
@@ -1014,7 +1012,7 @@ PrimTranslator<Float, Spectrum>::BuildLightProperties(const LightSpec& spec) {
     SetTransformProperty(props, AreaShapeTransform(spec));
     props.set("visibility", spec.visibility);
     props.set("emitter", CreateAreaEmitter(spec));
-    props.set("bsdf", mitsuba::ref<mitsuba::Object>(DefaultBsdf("", "null")));
+    props.set("bsdf", NullBsdf());
     return props;
   };
 
@@ -1082,7 +1080,7 @@ MI_VARIANT void PrimTranslator<Float, Spectrum>::UpdateLightInPlace(
   if (auto* shape = dynamic_cast<mitsuba::Shape<Float, Spectrum>*>(light_obj)) {
     if (spec.transform_dirty) {
       TraversalCallback cb_shape(
-          "", nullptr, /*recurse_objects=*/spec.transform.IsAnimated());
+          /*recurse_objects=*/spec.transform.IsAnimated());
       shape->traverse(&cb_shape);
       SetTransformParameter(cb_shape, AreaShapeTransform(spec));
       shape->parameters_changed({"to_world"});
@@ -1155,26 +1153,21 @@ MI_VARIANT mitsuba::ref<mitsuba::Sensor<Float, Spectrum>> PrimTranslator<
 
   std::string filter_type = is_interactive ? "box" : spec.pixel_filter_type;
   if (!filter_type.empty()) {
+    using Filter = mitsuba::ReconstructionFilter<Float, Spectrum>;
+    using Film = mitsuba::Film<Float, Spectrum>;
     mitsuba::Properties film_props("hdrfilm");
     film_props.set(
         "pixel_filter",
-        static_cast<mitsuba::Object*>(
-            mitsuba::PluginManager::instance()
-                ->create_object<mitsuba::ReconstructionFilter<Float, Spectrum>>(
-                    mitsuba::Properties(filter_type))
-                .get()));
-    props.set(
-        "film",
-        static_cast<mitsuba::Object*>(
-            mitsuba::PluginManager::instance()
-                ->create_object<mitsuba::Film<Float, Spectrum>>(film_props)
-                .get()));
+        mitsuba::PluginManager::instance()->create_object(
+            mitsuba::Properties(filter_type), Filter::Variant, Filter::Type));
+    props.set("film", mitsuba::PluginManager::instance()->create_object(
+                          film_props, Film::Variant, Film::Type));
   }
   if (!sampler_spec.Empty()) {
-    if (mitsuba::ref<mitsuba::Sampler<Float, Spectrum>> sampler =
-            BuildPluginObject<mitsuba::Sampler<Float, Spectrum>>(
-                sampler_spec)) {
-      props.set("sampler", static_cast<mitsuba::Object*>(sampler.get()));
+    using Sampler = mitsuba::Sampler<Float, Spectrum>;
+    if (mitsuba::ref<mitsuba::Object> sampler =
+            BuildPluginObject(sampler_spec, Sampler::Variant, Sampler::Type)) {
+      props.set("sampler", sampler);
     }
   }
   mitsuba::ref<mitsuba::Sensor<Float, Spectrum>> sensor =
@@ -1185,10 +1178,8 @@ MI_VARIANT mitsuba::ref<mitsuba::Sensor<Float, Spectrum>> PrimTranslator<
 }
 
 MI_VARIANT void PrimTranslator<Float, Spectrum>::UpdateSensorInPlace(
-    mitsuba::Object* sensor_obj, const CameraSpec& spec) {
+    mitsuba::Sensor<Float, Spectrum>* sensor, const CameraSpec& spec) {
   using ScalarFloat = float;
-  auto* sensor = dynamic_cast<mitsuba::Sensor<Float, Spectrum>*>(sensor_obj);
-  if (!sensor) return;
 
   if (spec.transform_dirty && !spec.transform.IsAnimated()) {
     // Update the camera transform directly from the host scalar matrix,
@@ -1204,8 +1195,7 @@ MI_VARIANT void PrimTranslator<Float, Spectrum>::UpdateSensorInPlace(
     return;
   }
 
-  TraversalCallback cb("", nullptr,
-                       /*recurse_objects=*/animated_transform_dirty);
+  TraversalCallback cb(/*recurse_objects=*/animated_transform_dirty);
   sensor->traverse(&cb);
 
   std::vector<std::string> changed_keys;
@@ -1258,34 +1248,32 @@ typename Mesh::TensorXu32 LoadFaceTensor(const void* data, size_t rows) {
                                    {rows, size_t(3)});
 }
 
-// Populates `dst` (sized `vertex_count * channels`) from `value`. Returns false
-// if `value` does not hold a supported array type of size `vertex_count`.
-// If the source array layout already matches `channels`, sets `*direct_ptr` to
-// the contiguous source float buffer instead of copying into `dst`.
-bool ExtractAttributeBuffer(const std::string& name, size_t channels,
-                            size_t vertex_count, const VtValue& value,
-                            std::vector<float>* dst, const float** direct_ptr) {
-  *direct_ptr = nullptr;
+// Returns a contiguous `vertex_count * channels` float buffer for `value`,
+// pointing directly into `value` when its layout already matches `channels` or
+// into `dst` otherwise, or `nullptr` if `value` does not hold a supported array
+// type of size `vertex_count`.
+const float* ExtractAttributeBuffer(const std::string& name, size_t channels,
+                                    size_t vertex_count, const VtValue& value,
+                                    std::vector<float>* dst) {
   if (value.GetArraySize() != vertex_count) {
     TF_WARN("Primvar '%s' has %zu values, but the mesh has %zu vertices.",
             name.c_str(), value.GetArraySize(), vertex_count);
-    return false;
+    return nullptr;
   }
   // Broadcasts scalar values to all channels.
-  auto fill_scalar = [&](const auto* src) {
+  auto fill_scalar = [&](const auto* src) -> const float* {
     dst->assign(vertex_count * channels, 0.f);
     float* out = dst->data();
     for (size_t i = 0; i < vertex_count; ++i) {
       std::fill_n(out + i * channels, channels, static_cast<float>(src[i]));
     }
-    return true;
+    return out;
   };
   // Copies vector values, truncating or zero-padding them to `channels`.
-  auto copy_vec = [&](const auto* src) {
+  auto copy_vec = [&](const auto* src) -> const float* {
     constexpr size_t dim = std::decay_t<decltype(*src)>::dimension;
     if (channels == dim) {
-      *direct_ptr = src[0].data();
-      return true;
+      return src[0].data();
     }
     dst->assign(vertex_count * channels, 0.f);
     float* out = dst->data();
@@ -1293,15 +1281,11 @@ bool ExtractAttributeBuffer(const std::string& name, size_t channels,
     for (size_t i = 0; i < vertex_count; ++i) {
       std::copy_n(src[i].data(), copy_ch, out + i * channels);
     }
-    return true;
+    return out;
   };
   if (value.IsHolding<VtFloatArray>()) {
     const float* src = value.UncheckedGet<VtFloatArray>().cdata();
-    if (channels == 1) {
-      *direct_ptr = src;
-      return true;
-    }
-    return fill_scalar(src);
+    return channels == 1 ? src : fill_scalar(src);
   }
   if (value.IsHolding<VtBoolArray>()) {
     return fill_scalar(value.UncheckedGet<VtBoolArray>().cdata());
@@ -1318,7 +1302,23 @@ bool ExtractAttributeBuffer(const std::string& name, size_t channels,
   if (value.IsHolding<VtVec4fArray>()) {
     return copy_vec(value.UncheckedGet<VtVec4fArray>().cdata());
   }
-  return false;
+  return nullptr;
+}
+
+template <typename EmitFn>
+void ForEachMeshAttribute(size_t vertex_count, const VertexPrimvarMap& primvars,
+                          const MeshAttributeRequests& mesh_attributes,
+                          EmitFn&& emit_fn) {
+  if (mesh_attributes.empty()) return;
+  std::vector<float> scratch;
+  for (const auto& [name, channels] : mesh_attributes) {
+    auto it = primvars.find(TfToken(name));
+    if (it == primvars.end()) continue;
+    const float* src = ExtractAttributeBuffer(name, channels, vertex_count,
+                                              it->second, &scratch);
+    if (!src) continue;
+    emit_fn(MeshAttributeName(name, channels), channels, src);
+  }
 }
 
 // Adds the primvars in `mesh_attributes` that exist in `primvars` to `packed`
@@ -1326,21 +1326,12 @@ bool ExtractAttributeBuffer(const std::string& name, size_t channels,
 void AddPackedMeshAttributes(mitsuba::PackedMesh& packed, size_t vertex_count,
                              const VertexPrimvarMap& primvars,
                              const MeshAttributeRequests& mesh_attributes) {
-  if (mesh_attributes.empty()) return;
-  std::vector<float> scratch;
-  for (const auto& [name, channels] : mesh_attributes) {
-    auto it = primvars.find(TfToken(name));
-    if (it == primvars.end()) continue;
-    const float* direct_ptr = nullptr;
-    if (!ExtractAttributeBuffer(name, channels, vertex_count, it->second,
-                                &scratch, &direct_ptr)) {
-      continue;
-    }
-    float* dst =
-        packed.add_attribute(MeshAttributeName(name, channels), channels);
-    const float* src = direct_ptr ? direct_ptr : scratch.data();
-    std::memcpy(dst, src, vertex_count * channels * sizeof(float));
-  }
+  ForEachMeshAttribute(
+      vertex_count, primvars, mesh_attributes,
+      [&](const std::string& attr_name, int channels, const float* src) {
+        float* dst = packed.add_attribute(attr_name, channels);
+        std::memcpy(dst, src, vertex_count * channels * sizeof(float));
+      });
 }
 
 // Adds the primvars in `mesh_attributes` that exist in `primvars` to `mesh` as
@@ -1351,19 +1342,22 @@ void AddMeshAttributes(Mesh* mesh, const VertexPrimvarMap& primvars,
                        const MeshAttributeRequests& mesh_attributes) {
   if (mesh_attributes.empty()) return;
   const size_t vertex_count = mesh->vertex_count();
-  std::vector<float> data;
-  for (const auto& [name, channels] : mesh_attributes) {
-    auto it = primvars.find(TfToken(name));
-    if (it == primvars.end()) continue;
-    const float* direct_ptr = nullptr;
-    if (!ExtractAttributeBuffer(name, channels, vertex_count, it->second, &data,
-                                &direct_ptr)) {
-      continue;
-    }
-    const float* src = direct_ptr ? direct_ptr : data.data();
-    mesh->add_attribute(MeshAttributeName(name, channels),
-                        LoadFloatTensor<Mesh>(src, vertex_count, channels));
-  }
+  ForEachMeshAttribute(
+      vertex_count, primvars, mesh_attributes,
+      [&](const std::string& attr_name, int channels, const float* src) {
+        mesh->add_attribute(attr_name,
+                            LoadFloatTensor<Mesh>(src, vertex_count, channels));
+      });
+}
+
+template <typename ArrayT>
+const typename ArrayT::value_type* FindVertexPrimvar(
+    const VertexPrimvarMap& primvars, const TfToken& name,
+    size_t vertex_count) {
+  auto it = primvars.find(name);
+  if (it == primvars.end() || !it->second.IsHolding<ArrayT>()) return nullptr;
+  const auto& arr = it->second.UncheckedGet<ArrayT>();
+  return arr.size() == vertex_count ? arr.cdata() : nullptr;
 }
 
 }  // namespace
@@ -1390,28 +1384,13 @@ PrimTranslator<Float, Spectrum>::BuildMesh(
   size_t face_count = face_indices.size() / 3;
   if (face_count == 0) return nullptr;
 
-  auto normals_it = primvars.find(HdTokens->normals);
-  const GfVec3f* normals_ptr = nullptr;
-  if (normals_it != primvars.end() &&
-      normals_it->second.IsHolding<VtVec3fArray>()) {
-    const auto& normals_array = normals_it->second.UncheckedGet<VtVec3fArray>();
-    if (normals_array.size() == vertex_count) {
-      normals_ptr = normals_array.cdata();
-    }
-  }
+  const GfVec3f* normals_ptr = FindVertexPrimvar<VtVec3fArray>(
+      primvars, HdTokens->normals, vertex_count);
   const bool has_normals = normals_ptr != nullptr;
 
   static const TfToken kStToken("st");
-  const GfVec2f* texcoords_ptr = nullptr;
-  auto texcoords_it = primvars.find(kStToken);
-  if (texcoords_it != primvars.end() &&
-      texcoords_it->second.IsHolding<VtVec2fArray>()) {
-    const auto& texcoords_array =
-        texcoords_it->second.UncheckedGet<VtVec2fArray>();
-    if (texcoords_array.size() == vertex_count) {
-      texcoords_ptr = texcoords_array.cdata();
-    }
-  }
+  const GfVec2f* texcoords_ptr =
+      FindVertexPrimvar<VtVec2fArray>(primvars, kStToken, vertex_count);
 
   mitsuba::Properties props;
   props.set_id(id);
@@ -1499,7 +1478,7 @@ MI_VARIANT void PrimTranslator<Float, Spectrum>::UpdateMeshInPlace(
   size_t face_count = face_indices.size() / 3;
   if (vertex_count == 0 || face_count == 0) return;
 
-  TraversalCallback cb("", nullptr, /*recurse_objects=*/false);
+  TraversalCallback cb(/*recurse_objects=*/false);
   mesh->traverse(&cb);
 
   const bool update_topology_and_uvs =
@@ -1600,7 +1579,7 @@ PrimTranslator<Float, Spectrum>::BuildCurves(const CurveSpec& spec,
           ->template create_object<mitsuba::Shape<Float, Spectrum>>(props);
   shape->set_id(id_str);
 
-  TraversalCallback cb("", nullptr, /*recurse_objects=*/false);
+  TraversalCallback cb(/*recurse_objects=*/false);
   shape->traverse(&cb);
 
   using FloatStorage = mitsuba::DynamicBuffer<dr::float32_array_t<Float>>;
@@ -1670,24 +1649,18 @@ bool ParticleFieldSizesValid(const ParticleFieldSpec& spec,
 // Splits the prim transform into the uniform scale and rigid rotation that can
 // be folded into per-particle scales and orientations. Centres are transformed
 // by the full matrix, so only the scale/rotation part needs decomposing.
-void DecomposeParticleFieldTransform(const GfMatrix4d& transform,
-                                     const std::string& id_str,
-                                     GfQuatf* rotation, float* scale_factor) {
+std::pair<GfQuatf, float> DecomposeParticleFieldTransform(
+    const GfMatrix4d& transform, const std::string& id_str) {
   GfMatrix4d r_mat, u_mat, p_mat;
   GfVec3d scale_vec, trans_vec;
-  *rotation = GfQuatf(1.0f);
-  *scale_factor = 1.0f;
-
   if (!transform.Factor(&r_mat, &scale_vec, &u_mat, &trans_vec, &p_mat)) {
     TF_WARN(
         "Singular transform matrix for particle field %s, ignoring transform "
         "scale/rotation",
         id_str.c_str());
-    return;
+    return {GfQuatf(1.0f), 1.0f};
   }
 
-  *rotation = GfQuatf(u_mat.ExtractRotation().GetQuat());
-  *scale_factor = scale_vec[0];
   const double scale_eps = 1e-3 * std::abs(scale_vec[0]);
   if (std::abs(scale_vec[1] - scale_vec[0]) > scale_eps ||
       std::abs(scale_vec[2] - scale_vec[0]) > scale_eps) {
@@ -1696,6 +1669,8 @@ void DecomposeParticleFieldTransform(const GfMatrix4d& transform,
         "supported; applying x-axis scale uniformly.",
         scale_vec[0], scale_vec[1], scale_vec[2], id_str.c_str());
   }
+  return {GfQuatf(u_mat.ExtractRotation().GetQuat()),
+          static_cast<float>(scale_vec[0])};
 }
 
 // Bakes the prim transform into the interleaved per-particle records. The
@@ -1704,10 +1679,8 @@ void DecomposeParticleFieldTransform(const GfMatrix4d& transform,
 template <typename Storage>
 Storage PackParticleField(const ParticleFieldSpec& spec,
                           const std::string& id_str) {
-  GfQuatf rotation;
-  float scale_factor = 1.0f;
-  DecomposeParticleFieldTransform(spec.transform, id_str, &rotation,
-                                  &scale_factor);
+  const auto [rotation, scale_factor] =
+      DecomposeParticleFieldTransform(spec.transform, id_str);
 
   const size_t count = spec.points.size();
   std::vector<float> packed(count * kEllipsoidStride);
@@ -1808,14 +1781,10 @@ MI_VARIANT mitsuba::ref<mitsuba::Shape<Float, Spectrum>> PrimTranslator<
 // Pure SH edits stay cheap without rebuilding the proxy mesh, while opacity
 // edits trigger a proxy mesh recomputation when adaptive clamping is active.
 MI_VARIANT void PrimTranslator<Float, Spectrum>::UpdateParticleFieldInPlace(
-    mitsuba::Object* shape_obj, const ParticleFieldSpec& spec) {
+    mitsuba::Shape<Float, Spectrum>* shape, const ParticleFieldSpec& spec) {
   using FloatStorage = mitsuba::DynamicBuffer<dr::float32_array_t<Float>>;
 
-  auto* shape = dynamic_cast<mitsuba::Shape<Float, Spectrum>*>(shape_obj);
   const std::string id_str = spec.id.GetAsString();
-  if (!TF_VERIFY(shape != nullptr, "Not a shape: %s", id_str.c_str())) {
-    return;
-  }
   if (spec.points.empty() || !ParticleFieldSizesValid(spec, id_str)) {
     return;
   }

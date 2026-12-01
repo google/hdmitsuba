@@ -16,6 +16,7 @@
 
 #include <utility>
 
+#include <absl/base/no_destructor.h>
 #include <pxr/base/tf/token.h>
 #include <pxr/base/vt/value.h>
 #include <pxr/imaging/hd/changeTracker.h>
@@ -26,7 +27,6 @@
 #include <pxr/imaging/hd/materialNodeSchema.h>
 #include <pxr/imaging/hd/materialSchema.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
-#include <pxr/imaging/hd/sceneIndex.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/imaging/hd/types.h>
 #include <pxr/pxr.h>
@@ -40,6 +40,18 @@
 PXR_NAMESPACE_OPEN_SCOPE
 
 namespace {
+
+HdMaterialConnection2 ReadConnection(
+    const HdMaterialConnectionSchema& conn_schema) {
+  HdMaterialConnection2 conn;
+  if (auto path_ds = conn_schema.GetUpstreamNodePath()) {
+    conn.upstreamNode = SdfPath(path_ds->GetTypedValue(0.0f));
+  }
+  if (auto out_ds = conn_schema.GetUpstreamNodeOutputName()) {
+    conn.upstreamOutputName = out_ds->GetTypedValue(0.0f);
+  }
+  return conn;
+}
 
 // Temporarily convert from material network schema to material network2.
 // In a later step, we will modify the prim_translator to directly work
@@ -64,8 +76,9 @@ void ConvertMaterialNetwork(const HdMaterialNetworkSchema& network_schema,
     HdMaterialNodeSchema node_schema = nodes_schema.Get(node_name);
     if (!node_schema.IsDefined()) continue;
     HdMaterialNode2 node;
-    node.nodeTypeId = GetParam<TfToken>(
-        node_schema.GetContainer(), HdMaterialNodeSchemaTokens->nodeIdentifier);
+    if (auto id_ds = node_schema.GetNodeIdentifier()) {
+      node.nodeTypeId = id_ds->GetTypedValue(0.0f);
+    }
 
     // Parameters
     if (auto params_schema = node_schema.GetParameters()) {
@@ -101,14 +114,7 @@ void ConvertMaterialNetwork(const HdMaterialNetworkSchema& network_schema,
             HdMaterialConnectionSchema conn_schema =
                 vector_schema.GetElement(i);
             if (conn_schema.IsDefined()) {
-              HdMaterialConnection2 conn;
-              conn.upstreamNode = SdfPath(GetParam<TfToken>(
-                  conn_schema.GetContainer(),
-                  HdMaterialConnectionSchemaTokens->upstreamNodePath));
-              conn.upstreamOutputName = GetParam<TfToken>(
-                  conn_schema.GetContainer(),
-                  HdMaterialConnectionSchemaTokens->upstreamNodeOutputName);
-              connections.push_back(std::move(conn));
+              connections.push_back(ReadConnection(conn_schema));
             }
           }
           node.inputConnections[input_name] = std::move(connections);
@@ -125,25 +131,23 @@ void ConvertMaterialNetwork(const HdMaterialNetworkSchema& network_schema,
 
   for (const TfToken& terminal_name : terminals_schema.GetNames()) {
     if (auto conn_schema = terminals_schema.Get(terminal_name)) {
-      HdMaterialConnection2 conn;
-      conn.upstreamNode = SdfPath(GetParam<TfToken>(
-          conn_schema.GetContainer(),
-          HdMaterialConnectionSchemaTokens->upstreamNodePath));
-      conn.upstreamOutputName = GetParam<TfToken>(
-          conn_schema.GetContainer(),
-          HdMaterialConnectionSchemaTokens->upstreamNodeOutputName);
       network
           .terminals[TfToken(SdfPath::JoinIdentifier(context, terminal_name))] =
-          std::move(conn);
+          ReadConnection(conn_schema);
     }
   }
 }
 
 }  // namespace
 
-TfTokenVector GetMaterialRenderContexts() {
-  return {TfToken("mitsuba"), TfToken("mtlx"),
-          HdMaterialSchemaTokens->universalRenderContext, TfToken("glslfx")};
+const TfTokenVector& GetMaterialRenderContexts() {
+  static const absl::NoDestructor<TfTokenVector> kContexts({
+      TfToken("mitsuba"),
+      TfToken("mtlx"),
+      HdMaterialSchemaTokens->universalRenderContext,
+      TfToken("glslfx"),
+  });
+  return *kContexts;
 }
 
 HdMaterialNetwork2 ConvertMaterialSchema(const HdMaterialSchema& schema) {
@@ -151,7 +155,7 @@ HdMaterialNetwork2 ConvertMaterialSchema(const HdMaterialSchema& schema) {
   if (schema.IsDefined()) {
     // Merge the universal network with renderer-specific contexts in reverse
     // priority order so partial context overrides retain base terminals.
-    const TfTokenVector contexts = GetMaterialRenderContexts();
+    const TfTokenVector& contexts = GetMaterialRenderContexts();
     for (auto it = contexts.rbegin(); it != contexts.rend(); ++it) {
       ConvertMaterialNetwork(schema.GetMaterialNetwork(*it), *it, network2);
     }
@@ -161,7 +165,7 @@ HdMaterialNetwork2 ConvertMaterialSchema(const HdMaterialSchema& schema) {
 
 std::pair<const HdMaterialConnection2*, int> FindTerminalConnection(
     const HdMaterialNetwork2& network, const TfToken& terminal) {
-  const TfTokenVector contexts = GetMaterialRenderContexts();
+  const TfTokenVector& contexts = GetMaterialRenderContexts();
   for (size_t i = 0; i < contexts.size(); ++i) {
     TfToken key = contexts[i].IsEmpty()
                       ? terminal
@@ -203,16 +207,11 @@ void HdMitsubaMaterial::Sync(HdSceneDelegate* scene_delegate,
     return;
   }
 
-  HdSceneIndexBaseRefPtr scene_index =
-      scene_delegate->GetRenderIndex().GetTerminalSceneIndex();
-  if (!TF_VERIFY(scene_index)) {
-    return;
-  }
   ScopedResolverCache resolver_cache(
       static_cast<HdMitsubaRenderParam*>(render_param)->ResolverCacheData());
 
   HdMaterialNetwork2 network2 = ConvertMaterialSchema(
-      HdMaterialSchema::GetFromParent(scene_index->GetPrim(id).dataSource));
+      HdMaterialSchema::GetFromParent(GetPrimDataSource(scene_delegate, id)));
 
   SceneManager* scene_manager =
       static_cast<HdMitsubaRenderParam*>(render_param)->GetScene();

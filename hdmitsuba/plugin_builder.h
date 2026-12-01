@@ -14,12 +14,12 @@
 
 #pragma once
 
+#include <map>
 #include <string>
 #include <string_view>
 #include <utility>
 
 #include <absl/container/flat_hash_map.h>
-#include <absl/container/node_hash_map.h>
 #include <mitsuba/core/fwd.h>
 #include <mitsuba/core/object.h>
 #include <pxr/base/tf/diagnostic.h>
@@ -36,15 +36,11 @@ struct PluginSpecNode {
   std::string plugin_type;
   std::string id;
   absl::flat_hash_map<std::string, VtValue> params;
-  absl::node_hash_map<std::string, PluginSpecNode> children;
+  std::map<std::string, PluginSpecNode> children;
 
   bool Empty() const {
     return plugin_type.empty() && id.empty() && params.empty() &&
            children.empty();
-  }
-
-  bool HasProperty(std::string_view key) const {
-    return params.contains(key) || children.contains(key);
   }
 
   PluginSpecNode() = default;
