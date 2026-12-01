@@ -199,10 +199,14 @@ def test_change_light_type():
   light_prim = stage.GetPrimAtPath(light_path)
   light_prim.SetTypeName('DomeLight')
 
-  image_modified = engine.render()['color']
-
-  test_helpers.write_image(
-      image_modified, 'test_change_light_type_modified.png'
+  image_modified, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_change_light_type_modified',
+      atol=0.1,
+      engine=engine,
+  )
+  assert (
+      np.mean(np.abs(image_modified[..., :3] - image_original[..., :3])) > 0.1
   )
 
 

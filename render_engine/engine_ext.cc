@@ -57,7 +57,8 @@ nb::dlpack::dtype GetDtype(pxr::HdFormat format) {
     case pxr::HdFormat::HdFormatSNorm8:
       return nb::dtype<int8_t>();
     case pxr::HdFormat::HdFormatFloat16:
-      return nb::dtype<float>();
+      return nb::dlpack::dtype{
+          static_cast<uint8_t>(nb::dlpack::dtype_code::Float), 16, 1};
     case pxr::HdFormat::HdFormatFloat32:
       return nb::dtype<float>();
     case pxr::HdFormat::HdFormatInt32:

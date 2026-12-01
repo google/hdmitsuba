@@ -48,7 +48,6 @@ PXR_NAMESPACE_OPEN_SCOPE
 class HdEngine;
 class HdRenderDelegate;
 class HdRenderIndex;
-class HdRendererPlugin;
 
 PXR_NAMESPACE_CLOSE_SCOPE
 
@@ -129,7 +128,6 @@ class RenderEngine {
   pxr::HdsiSceneGlobalsSceneIndexRefPtr scene_globals_scene_index_;
   pxr::HdsiLegacyDisplayStyleOverrideSceneIndexRefPtr
       display_style_scene_index_;
-  pxr::HdRendererPlugin* renderer_plugin_ = nullptr;
   pxr::HdPluginRenderDelegateUniqueHandle render_delegate_ = nullptr;
   std::unique_ptr<pxr::HdRenderIndex> render_index_;
   std::unique_ptr<EngineSceneDelegate> params_delegate_;

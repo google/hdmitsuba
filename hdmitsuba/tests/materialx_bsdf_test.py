@@ -1865,6 +1865,7 @@ def test_uber_surface_shaders(
     exp_spec: Expected normal-incidence specular reflectance feature.
     capfd: Pytest file-descriptor capture fixture for checking compiler logs.
   """
+  capfd.readouterr()
   bsdf, _ = mtlx.compile_mtlx_material(shader_id, **kwargs)
   assert bsdf is not None
   assert 'Unsupported MaterialX' not in capfd.readouterr().err

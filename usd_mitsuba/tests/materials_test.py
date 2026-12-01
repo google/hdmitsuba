@@ -92,8 +92,6 @@ def _assert_pytree_equals(a, b, atol: float = 1e-6, rtol: float = 1e-6):
   if isinstance(a, dict):
     assert set(a.keys()) == set(b.keys())
     for k in a:
-      if k not in b:
-        raise AssertionError(f'Key {k} not found in b: {b.keys()}')
       _assert_pytree_equals(a[k], b[k], atol, rtol)
     return
   elif isinstance(a, (list, tuple)):
@@ -103,11 +101,16 @@ def _assert_pytree_equals(a, b, atol: float = 1e-6, rtol: float = 1e-6):
       )
     for i in range(len(a)):
       _assert_pytree_equals(a[i], b[i], atol, rtol)
-      return
+    return
+  elif isinstance(a, mi.scalar_rgb.ScalarAffineTransform4f):
+    np.testing.assert_allclose(
+        np.array(a.matrix), np.array(b.matrix), atol=atol, rtol=rtol
+    )
+    return
   elif isinstance(a, (float, np.ndarray, dr.ArrayBase)):
     np.testing.assert_allclose(np.array(a), np.array(b), atol=atol, rtol=rtol)
     return
-  elif isinstance(a, (int, bool, str)):
+  else:
     assert a == b
 
 

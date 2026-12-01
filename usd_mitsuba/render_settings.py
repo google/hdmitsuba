@@ -69,7 +69,7 @@ def _parse_aov_var(
 
 def parse_aovs(
     stage: Usd.Stage,
-    render_settings: UsdRender.RenderSettings,
+    render_settings: UsdRender.Settings,
     render_product_path: str | None = None,
 ) -> tuple[bool, list[str]]:
   """Parses the AOV buffers from the USD stage.
