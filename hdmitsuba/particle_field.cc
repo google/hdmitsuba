@@ -44,8 +44,8 @@ HdMitsubaParticleField::HdMitsubaParticleField(const SdfPath& id)
     : HdRprim(id) {}
 
 HdDirtyBits HdMitsubaParticleField::GetInitialDirtyBitsMask() const {
-  return HdChangeTracker::Clean | HdChangeTracker::DirtyPrimvar |
-         HdChangeTracker::DirtyTransform | HdChangeTracker::DirtyVisibility;
+  return HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyTransform |
+         HdChangeTracker::DirtyVisibility;
 }
 
 TfTokenVector const& HdMitsubaParticleField::GetBuiltinPrimvarNames() const {
@@ -127,21 +127,8 @@ void HdMitsubaParticleField::Sync(HdSceneDelegate* sceneDelegate,
     fetch_primvar(UsdVolTokens->opacities, opacities_, opacities_dirty);
     fetch_primvar(UsdVolTokens->radianceSphericalHarmonicsCoefficients,
                   sh_coeffs_, sh_dirty);
-
-    if (refetch_all ||
-        HdChangeTracker::IsPrimvarDirty(
-            *dirtyBits, id, UsdVolTokens->radianceSphericalHarmonicsDegree)) {
-      if (auto pv = primvars_schema.GetPrimvar(
-              UsdVolTokens->radianceSphericalHarmonicsDegree)) {
-        if (pv.GetPrimvarValue()) {
-          const int degree = pv.GetPrimvarValue()->GetValue(0.0f).Get<int>();
-          if (refetch_all || degree != sh_degree_) {
-            sh_degree_ = degree;
-            sh_dirty = true;
-          }
-        }
-      }
-    }
+    fetch_primvar(UsdVolTokens->radianceSphericalHarmonicsDegree, sh_degree_,
+                  sh_dirty);
   }
 
   if (in_scene_ && !geometry_dirty && !opacities_dirty && !sh_dirty) {
@@ -179,15 +166,12 @@ void HdMitsubaParticleField::Sync(HdSceneDelegate* sceneDelegate,
 }
 
 void HdMitsubaParticleField::Finalize(HdRenderParam* renderParam) {
-  auto* mitsuba_render_param = static_cast<HdMitsubaRenderParam*>(renderParam);
-  auto* scene = mitsuba_render_param->GetScene();
-  RemoveFromScene(scene);
+  RemoveFromScene(static_cast<HdMitsubaRenderParam*>(renderParam)->GetScene());
 }
 
 void HdMitsubaParticleField::RemoveFromScene(SceneManager* scene) {
-  if (in_scene_) {
+  if (std::exchange(in_scene_, false)) {
     scene->RemoveShape(GetId());
-    in_scene_ = false;
   }
 }
 

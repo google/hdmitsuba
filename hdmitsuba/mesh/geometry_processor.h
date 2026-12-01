@@ -107,6 +107,11 @@ class GeometryProcessor {
                                       size_t num_points, size_t num_faces,
                                       size_t num_corners);
 
+  // Returns a boolean mask of length `num_faces` with entries in
+  // `hole_indices` (ignoring out-of-range indices) set to true.
+  static std::vector<bool> HoleMask(size_t num_faces,
+                                    absl::Span<const int> hole_indices);
+
   // Triangulates a mesh topology and returns the triangle indices and primitive
   // parameters mapping each triangle to its parent polygon index. Triangles are
   // always wound counter-clockwise (right-handed), so the winding of

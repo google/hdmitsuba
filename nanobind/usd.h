@@ -24,10 +24,10 @@
 #include <pxr/usd/usd/prim.h>
 #include <pxr/usd/usd/timeCode.h>
 
-namespace bp = PXR_BOOST_PYTHON_NAMESPACE;
-
 namespace nanobind {
 namespace detail {
+
+namespace bp = PXR_BOOST_PYTHON_NAMESPACE;
 
 template <typename T>
 struct boost_caster_traits {
@@ -35,26 +35,13 @@ struct boost_caster_traits {
   static constexpr auto Name = nanobind::detail::const_name("");
 };
 
-}  // namespace detail
-}  // namespace nanobind
-
-#define NANOBIND_BOOST_CASTER(Type, NameStr)                            \
-  template <>                                                           \
-  struct nanobind::detail::boost_caster_traits<Type> {                  \
-    static constexpr bool value = true;                                 \
-    static constexpr auto Name = nanobind::detail::const_name(NameStr); \
-  }
-
-namespace nanobind {
-namespace detail {
-
 template <typename T>
 struct type_caster<T, enable_if_t<boost_caster_traits<T>::value>> {
   NB_TYPE_CASTER(T, boost_caster_traits<T>::Name)
 
   bool from_python(handle src, uint8_t /*flags*/,
                    cleanup_list* /*cleanup*/) noexcept {
-    bp::extract<Value> extractor(reinterpret_cast<PyObject*>(src.ptr()));
+    bp::extract<Value> extractor(src.ptr());
     if (PyErr_Occurred()) {
       PyErr_Clear();
       return false;
@@ -79,7 +66,8 @@ struct type_caster<T, enable_if_t<boost_caster_traits<T>::value>> {
   }
 
   template <typename T_>
-  static handle from_cpp(T_* src, rv_policy policy, cleanup_list* cleanup) {
+  static handle from_cpp(T_* src, rv_policy policy,
+                         cleanup_list* cleanup) noexcept {
     if (!src) return none().release();
     return from_cpp(*src, policy, cleanup);
   }
@@ -87,6 +75,13 @@ struct type_caster<T, enable_if_t<boost_caster_traits<T>::value>> {
 
 }  // namespace detail
 }  // namespace nanobind
+
+#define NANOBIND_BOOST_CASTER(Type, NameStr)                            \
+  template <>                                                           \
+  struct nanobind::detail::boost_caster_traits<Type> {                  \
+    static constexpr bool value = true;                                 \
+    static constexpr auto Name = nanobind::detail::const_name(NameStr); \
+  }
 
 NANOBIND_BOOST_CASTER(pxr::SdfPath, "Sdf.Path");
 NANOBIND_BOOST_CASTER(pxr::VtValue, "Vt.VtValue");

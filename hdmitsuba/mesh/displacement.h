@@ -238,7 +238,7 @@ void ApplyDisplacement(const SdfPath& mesh_id, const MeshGeometry& mesh,
       mesh_normals[i] = normals[p].GetNormalized();
       mesh_uvs[i] = st[mesh_vertices[i]];
     }
-    mitsuba::ref<Mesh> mesh = new Mesh(
+    mitsuba::ref<Mesh> tangent_mesh = new Mesh(
         mesh_id.GetString(),
         TensorXu32(dr::load<IndexBuffer>(triangles.data(), triangles.size()),
                    {triangles.size() / 3, 3}),
@@ -249,7 +249,7 @@ void ApplyDisplacement(const SdfPath& mesh_id, const MeshGeometry& mesh,
         TensorXf32(dr::load<FloatBuffer>(mesh_uvs.data(), n_mesh * 2),
                    {n_mesh, 2}));
     const FloatBuffer& host_tan =
-        dr::migrate(mesh->tangents().array(), JitBackend::None);
+        dr::migrate(tangent_mesh->tangents().array(), JitBackend::None);
     if constexpr (dr::is_jit_v<Float>) dr::sync_thread();
 
     // Average the tangents and UV handedness of the vertices of each point and
@@ -449,12 +449,8 @@ std::vector<SubMeshOutput> RunGeometryPipeline(
   };
   add_intrinsic(kPObject, VtValue(points), HdInterpolationVertex);
 
-  std::vector<bool> is_hole(counts.size());
-  for (const int face : mesh.hole_indices) {
-    if (face >= 0 && static_cast<size_t>(face) < is_hole.size()) {
-      is_hole[face] = true;
-    }
-  }
+  const std::vector<bool> is_hole =
+      GeometryProcessor::HoleMask(counts.size(), mesh.hole_indices);
   bool has_displacement = false;
   for (size_t face = 0; face < counts.size(); ++face) {
     if (!is_hole[face] &&

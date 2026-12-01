@@ -55,8 +55,9 @@ class HdMitsubaMesh final : public HdMesh {
 
   void Finalize(HdRenderParam* renderParam) override;
 
- protected:
   HdDirtyBits GetInitialDirtyBitsMask() const override;
+
+ protected:
   HdDirtyBits _PropagateDirtyBits(HdDirtyBits bits) const override;
   void _InitRepr(const TfToken& reprToken, HdDirtyBits* dirtyBits) override;
 
@@ -71,9 +72,9 @@ class HdMitsubaMesh final : public HdMesh {
   int ResolveRefineLevel(HdSceneDelegate* sceneDelegate) const;
 
   void SyncTopology(HdSceneDelegate* sceneDelegate, int refineLevel);
-  void SyncPrimvars(HdSceneDelegate* sceneDelegate, HdDirtyBits* dirtyBits);
+  void SyncPrimvars(HdSceneDelegate* sceneDelegate, HdDirtyBits dirtyBits);
   void UpdateScene(HdSceneDelegate* sceneDelegate, HdRenderParam* renderParam,
-                   HdDirtyBits* dirtyBits);
+                   HdDirtyBits dirtyBits);
 
   void RemoveFromScene(SceneManager* scene);
 

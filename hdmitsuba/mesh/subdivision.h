@@ -22,6 +22,7 @@
 #include <opensubdiv/far/stencilTable.h>
 #include <opensubdiv/far/topologyRefiner.h>
 #include <pxr/base/tf/token.h>
+#include <pxr/base/vt/array.h>
 #include <pxr/base/vt/types.h>
 #include <pxr/base/vt/value.h>
 #include <pxr/imaging/hd/enums.h>
@@ -86,7 +87,7 @@ class SubdivisionEvaluator {
 
  private:
   template <typename T>
-  VtValue RefinePrimvarImpl(const VtValue& value,
+  VtValue RefinePrimvarImpl(const VtArray<T>& initial_values,
                             const OpenSubdiv::Far::StencilTable* stencil,
                             int fvar_channel) const;
 

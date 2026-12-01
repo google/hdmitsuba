@@ -89,14 +89,14 @@ void HdMitsubaImplicitSurface::Sync(HdSceneDelegate* sceneDelegate,
 
   SceneManager* scene =
       static_cast<HdMitsubaRenderParam*>(renderParam)->GetScene();
-  if (!sceneDelegate->GetVisible(id)) {
+  const HdContainerDataSourceHandle prim_source =
+      GetPrimDataSource(sceneDelegate, id);
+  if (!GetPrimVisible(prim_source)) {
     RemoveFromScene(scene);
     *dirtyBits = HdChangeTracker::Clean;
     return;
   }
 
-  const HdContainerDataSourceHandle prim_source =
-      GetPrimDataSource(sceneDelegate, id);
   ImplicitSurface surface;
   surface.type = type_;
   if (type_ == HdPrimTypeTokens->sphere) {
@@ -171,7 +171,7 @@ void HdMitsubaImplicitSurface::Sync(HdSceneDelegate* sceneDelegate,
     auto* instancer = static_cast<HdMitsubaInstancer*>(
         sceneDelegate->GetRenderIndex().GetInstancer(instancer_id));
     const ScalarAffineTransform4f prototype_transform =
-        UsdToMitsubaTransform(sceneDelegate->GetTransform(id));
+        UsdToMitsubaTransform(GetPrimTransform(prim_source));
     for (const MotionTransform& transform :
          instancer->ComputeInstanceTransforms(id)) {
       spec.instance_transforms.push_back(
@@ -189,7 +189,7 @@ void HdMitsubaImplicitSurface::Sync(HdSceneDelegate* sceneDelegate,
         SampleTransform(prim_source, GetMotionInterval(sceneDelegate),
                         /*uniform=*/true)
             .Map([](const GfMatrix4d& m) { return UsdToMitsubaTransform(m); });
-    spec.transform = sceneDelegate->GetTransform(id);
+    spec.transform = GetPrimTransform(prim_source);
     // Animated transforms, as well as transforms that the native shape does
     // not support, require wrapping the shape in a Mitsuba instance.
     if (transform.IsAnimated() ||

@@ -32,7 +32,6 @@
 #include <pxr/base/gf/vec2f.h>
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/base/gf/vec4f.h>
-#include <pxr/base/tf/diagnostic.h>
 #include <pxr/base/tf/token.h>
 #include <pxr/base/vt/array.h>
 #include <pxr/base/vt/types.h>
@@ -48,14 +47,38 @@ PXR_NAMESPACE_OPEN_SCOPE
 
 namespace {
 
+// Invokes `fn(array)` with the typed `VtArray` held by `value` if it is one of
+// the refinable primvar array types, returning its result (or a
+// default-constructed value otherwise).
+template <typename Fn>
+auto VisitRefinableArray(const VtValue& value, Fn&& fn)
+    -> decltype(fn(std::declval<const VtFloatArray&>())) {
+  if (value.IsHolding<VtVec4fArray>()) {
+    return fn(value.UncheckedGet<VtVec4fArray>());
+  }
+  if (value.IsHolding<VtVec3fArray>()) {
+    return fn(value.UncheckedGet<VtVec3fArray>());
+  }
+  if (value.IsHolding<VtVec2fArray>()) {
+    return fn(value.UncheckedGet<VtVec2fArray>());
+  }
+  if (value.IsHolding<VtFloatArray>()) {
+    return fn(value.UncheckedGet<VtFloatArray>());
+  }
+  if (value.IsHolding<VtIntArray>()) {
+    return fn(value.UncheckedGet<VtIntArray>());
+  }
+  if (value.IsHolding<VtBoolArray>()) {
+    return fn(value.UncheckedGet<VtBoolArray>());
+  }
+  return {};
+}
+
 // Evaluates subdivision stencils for a primvar array.
 template <typename T>
 VtArray<T> EvalSubdivisionStencil(const VtArray<T>& coarsePrimvar,
                                   const OpenSubdiv::Far::StencilTable* stencil,
                                   bool include_coarse = true) {
-  if (!TF_VERIFY(stencil, "OSD stencil must not be null")) {
-    return {};
-  }
   const int num_coarse = include_coarse ? stencil->GetNumControlVertices() : 0;
   const int num_refined = stencil->GetNumStencils();
   VtArray<T> refined_primvar(num_coarse + num_refined);
@@ -68,9 +91,6 @@ VtArray<T> EvalSubdivisionStencil(const VtArray<T>& coarsePrimvar,
         std::min(static_cast<size_t>(num_coarse), src_size);
     for (size_t i = 0; i < num_src_to_copy; ++i) {
       dst_ptr[i] = coarsePrimvar[i];
-    }
-    for (size_t i = num_src_to_copy; i < static_cast<size_t>(num_coarse); ++i) {
-      dst_ptr[i] = T(0);
     }
   }
 
@@ -102,11 +122,10 @@ VtArray<T> EvalSubdivisionStencil(const VtArray<T>& coarsePrimvar,
 
 }  // namespace
 
-void SubdivisionEvaluator::Initialize(
-    const PxOsdMeshTopology& topology, int refine_level,
-    const absl::flat_hash_map<TfToken, VtIntArray, TfToken::HashFunctor>&
-        fvar_indices,
-    const TfToken& mesh_name) {
+void SubdivisionEvaluator::Initialize(const PxOsdMeshTopology& topology,
+                                      int refine_level,
+                                      const FVarIndicesMap& fvar_indices,
+                                      const TfToken& mesh_name) {
   Clear();
 
   const TfToken scheme = topology.GetScheme();
@@ -162,7 +181,6 @@ void SubdivisionEvaluator::Initialize(
   const int max_level = refiner_->GetMaxLevel();
   const OpenSubdiv::Far::TopologyLevel& last_level =
       refiner_->GetLevel(max_level);
-  refined_to_coarse_map_.clear();
   refined_to_coarse_map_.reserve(last_level.GetNumFaces());
   for (int face = 0; face < last_level.GetNumFaces(); ++face) {
     if (last_level.IsFaceHole(face)) continue;
@@ -235,33 +253,29 @@ void SubdivisionEvaluator::RefineTopology(MeshGeometry& mesh) const {
 
 template <typename T>
 VtValue SubdivisionEvaluator::RefinePrimvarImpl(
-    const VtValue& value, const OpenSubdiv::Far::StencilTable* stencil,
-    int fvar_channel) const {
-  if (!value.IsHolding<T>()) {
-    return value;
-  }
-  const T& initial_values = value.UncheckedGet<T>();
+    const VtArray<T>& initial_values,
+    const OpenSubdiv::Far::StencilTable* stencil, int fvar_channel) const {
   // Truncated primvars are returned unrefined, to be removed by
   // `GeometryProcessor::RemoveTruncatedPrimvars`.
   if (initial_values.size() <
       static_cast<size_t>(stencil->GetNumControlVertices())) {
-    return value;
+    return VtValue(initial_values);
   }
 
   if (fvar_channel < 0) {
-    T refined_values = EvalSubdivisionStencil(initial_values, stencil,
-                                              /*include_coarse=*/true);
+    VtArray<T> refined_values = EvalSubdivisionStencil(initial_values, stencil,
+                                                       /*include_coarse=*/true);
     return VtValue(std::move(refined_values));
   }
 
   // If the primvar is face-varying, we only need the refined values and flatten
   // them via the patch table's face-varying value indices.
-  const T refined_values = EvalSubdivisionStencil(initial_values, stencil,
-                                                  /*include_coarse=*/false);
+  const VtArray<T> refined_values =
+      EvalSubdivisionStencil(initial_values, stencil, /*include_coarse=*/false);
   const auto& fvar_indices = patch_table_->GetFVarValues(fvar_channel);
   const size_t num_fvar = fvar_indices.size();
-  T flattened_values(num_fvar);
-  auto* dst_ptr = flattened_values.data();
+  VtArray<T> flattened_values(num_fvar);
+  T* dst_ptr = flattened_values.data();
   for (size_t i = 0; i < num_fvar; ++i) {
     dst_ptr[i] = refined_values[fvar_indices[i]];
   }
@@ -269,9 +283,7 @@ VtValue SubdivisionEvaluator::RefinePrimvarImpl(
 }
 
 bool SubdivisionEvaluator::CanRefine(const VtValue& value) {
-  return value.IsHolding<VtVec4fArray>() || value.IsHolding<VtVec3fArray>() ||
-         value.IsHolding<VtVec2fArray>() || value.IsHolding<VtFloatArray>() ||
-         value.IsHolding<VtIntArray>() || value.IsHolding<VtBoolArray>();
+  return VisitRefinableArray(value, [](const auto&) { return true; });
 }
 
 VtValue SubdivisionEvaluator::RefinePrimvar(const VtValue& value,
@@ -288,7 +300,7 @@ VtValue SubdivisionEvaluator::RefinePrimvar(const VtValue& value,
   // their parent coarse face. Truncated primvars are returned unrefined, to be
   // removed by `GeometryProcessor::RemoveTruncatedPrimvars`.
   if (interpolation == HdInterpolationUniform) {
-    auto map_to_refined = [&](const auto& src) -> VtValue {
+    return VisitRefinableArray(value, [&](const auto& src) -> VtValue {
       if (src.size() < static_cast<size_t>(refiner_->GetLevel(0).GetNumFaces()))
         return value;
       std::decay_t<decltype(src)> dst(refined_to_coarse_map_.size());
@@ -297,26 +309,7 @@ VtValue SubdivisionEvaluator::RefinePrimvar(const VtValue& value,
         dst_ptr[i] = src[refined_to_coarse_map_[i]];
       }
       return VtValue(std::move(dst));
-    };
-    if (value.IsHolding<VtVec4fArray>()) {
-      return map_to_refined(value.UncheckedGet<VtVec4fArray>());
-    }
-    if (value.IsHolding<VtVec3fArray>()) {
-      return map_to_refined(value.UncheckedGet<VtVec3fArray>());
-    }
-    if (value.IsHolding<VtVec2fArray>()) {
-      return map_to_refined(value.UncheckedGet<VtVec2fArray>());
-    }
-    if (value.IsHolding<VtFloatArray>()) {
-      return map_to_refined(value.UncheckedGet<VtFloatArray>());
-    }
-    if (value.IsHolding<VtIntArray>()) {
-      return map_to_refined(value.UncheckedGet<VtIntArray>());
-    }
-    if (value.IsHolding<VtBoolArray>()) {
-      return map_to_refined(value.UncheckedGet<VtBoolArray>());
-    }
-    return {};
+    });
   }
 
   int fvar_channel = -1;
@@ -340,31 +333,17 @@ VtValue SubdivisionEvaluator::RefinePrimvar(const VtValue& value,
     return {};
   }
 
-  if (value.IsHolding<VtVec4fArray>()) {
-    return RefinePrimvarImpl<VtVec4fArray>(value, stencil, fvar_channel);
-  }
-  if (value.IsHolding<VtVec3fArray>()) {
-    return RefinePrimvarImpl<VtVec3fArray>(value, stencil, fvar_channel);
-  }
-  if (value.IsHolding<VtVec2fArray>()) {
-    return RefinePrimvarImpl<VtVec2fArray>(value, stencil, fvar_channel);
-  }
-  if (value.IsHolding<VtFloatArray>()) {
-    return RefinePrimvarImpl<VtFloatArray>(value, stencil, fvar_channel);
-  }
-  // Integer and boolean primvars are interpolated as floats.
-  auto to_float = [](const auto& src) {
-    return VtValue(VtFloatArray(src.begin(), src.end()));
-  };
-  if (value.IsHolding<VtIntArray>()) {
-    return RefinePrimvarImpl<VtFloatArray>(
-        to_float(value.UncheckedGet<VtIntArray>()), stencil, fvar_channel);
-  }
-  if (value.IsHolding<VtBoolArray>()) {
-    return RefinePrimvarImpl<VtFloatArray>(
-        to_float(value.UncheckedGet<VtBoolArray>()), stencil, fvar_channel);
-  }
-  return {};
+  return VisitRefinableArray(value, [&](const auto& src) -> VtValue {
+    using ArrayT = std::decay_t<decltype(src)>;
+    if constexpr (std::is_same_v<ArrayT, VtIntArray> ||
+                  std::is_same_v<ArrayT, VtBoolArray>) {
+      // Integer and boolean primvars are interpolated as floats.
+      return RefinePrimvarImpl(VtFloatArray(src.begin(), src.end()), stencil,
+                               fvar_channel);
+    } else {
+      return RefinePrimvarImpl(src, stencil, fvar_channel);
+    }
+  });
 }
 
 PXR_NAMESPACE_CLOSE_SCOPE
