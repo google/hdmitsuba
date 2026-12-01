@@ -18,8 +18,10 @@
 // nodes (`mx::Node` -> `ProgramStage::Unresolved` SSA value `NodeId`s), called
 // lazily from `shader_lower.cc`.
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -130,6 +132,17 @@ NodeId LowerMixVal(mtlx::IrBuilder& b, NodeId m, FgFn&& fg_fn, BgFn&& bg_fn) {
 
 inline void WarnUnsupported(ProgramLowerState& ps, const std::string& msg) {
   if (ps.warned.insert(msg).second) TF_WARN("%s", msg.c_str());
+}
+
+template <typename T, typename U>
+uint16_t InternIndex(std::vector<T>& vec, U&& val, const char* what) {
+  auto it = std::find(vec.begin(), vec.end(), val);
+  if (it != vec.end()) return static_cast<uint16_t>(it - vec.begin());
+  if (vec.size() >= mtlx::kMaxImm) {
+    throw std::runtime_error(std::string("materialx: too many ") + what);
+  }
+  vec.push_back(std::forward<U>(val));
+  return static_cast<uint16_t>(vec.size() - 1);
 }
 
 }  // namespace mtlx_detail

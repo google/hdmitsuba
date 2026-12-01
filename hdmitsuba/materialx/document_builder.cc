@@ -161,6 +161,14 @@ bool IsMaterialXTerminal(const HdMaterialNetwork2& network,
   return it != network.nodes.end() && IsMaterialXNode(it->second);
 }
 
+std::string_view FindTokenMeta(const HdMaterialNode2& node,
+                               std::string_view prefix, std::string_view name) {
+  auto it = node.parameters.find(TfToken(absl::StrCat(prefix, name)));
+  return (it != node.parameters.end() && it->second.IsHolding<TfToken>())
+             ? std::string_view(it->second.UncheckedGet<TfToken>().GetString())
+             : std::string_view{};
+}
+
 // Resolves a Hydra parameter's MaterialX type and formats its `VtValue` string
 // in a single type dispatch. Returns `{mtlx_type, value_string}`, or
 // `std::nullopt` if `val` holds an unsupported type.
@@ -171,14 +179,9 @@ std::optional<std::pair<std::string, std::string>> FormatMtlxParam(
   if (explicit_type.empty() && nd) {
     if (mx::InputPtr p = nd->getActiveInput(name)) explicit_type = p->getType();
   }
-  std::string_view usd_type;
-  if (explicit_type.empty()) {
-    if (auto it =
-            hd_node.parameters.find(TfToken(absl::StrCat("typeName:", name)));
-        it != hd_node.parameters.end() && it->second.IsHolding<TfToken>()) {
-      usd_type = it->second.UncheckedGet<TfToken>().GetString();
-    }
-  }
+  std::string_view usd_type = explicit_type.empty()
+                                  ? FindTokenMeta(hd_node, "typeName:", name)
+                                  : std::string_view{};
 
   auto make = [&](std::string_view inferred_type, std::string val_str) {
     return std::make_pair(explicit_type.empty() ? std::string(inferred_type)
@@ -389,12 +392,9 @@ BuiltNode BuildDocumentNode(DocBuildCtx& ctx, const SdfPath& path) {
     if (!formatted) continue;
     mx::InputPtr mx_in =
         mx_node->setInputValue(p_name, formatted->second, formatted->first);
-    if (auto cs_it = hd_node.parameters.find(
-            TfToken(absl::StrCat("colorSpace:", p_name)));
-        cs_it != hd_node.parameters.end() &&
-        cs_it->second.IsHolding<TfToken>()) {
-      const TfToken& cs = cs_it->second.UncheckedGet<TfToken>();
-      if (!cs.IsEmpty()) mx_in->setColorSpace(cs.GetString());
+    if (std::string_view cs = FindTokenMeta(hd_node, "colorSpace:", p_name);
+        !cs.empty()) {
+      mx_in->setColorSpace(std::string(cs));
     }
   }
 

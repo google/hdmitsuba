@@ -125,14 +125,7 @@ ResolvedInput ResolveInput(GraphResolver& r, const ScopedNode& s,
   }
   const mx::NodeDefPtr& nd = GetNodeInfo(r, s.node).nodedef;
   mx::InputPtr def = nd ? nd->getActiveInput(name) : nullptr;
-  if (!def) return {};
-  if (def->hasDefaultGeomPropString()) {
-    return {ResolvedInput::GeomProp, {}, {}, std::move(def)};
-  }
-  if (def->hasValueString()) {
-    return {ResolvedInput::Value, {}, {}, std::move(def)};
-  }
-  return {};
+  return def ? ResolvePort(r, std::move(def), nullptr) : ResolvedInput{};
 }
 
 std::optional<ResolvedInput> ResolveGraphImpl(GraphResolver& r,
@@ -182,6 +175,14 @@ std::string GetStringInput(GraphResolver& r, const ScopedNode& s,
 ScopedNode ResolveConnected(GraphResolver& r, const ScopedNode& s,
                             const std::string& name, const char* mat_input) {
   ResolvedInput res = ForwardResolved(r, ResolveInput(r, s, name), mat_input);
+  return res.kind == ResolvedInput::Connected ? std::move(res.upstream)
+                                              : ScopedNode{};
+}
+
+ScopedNode ResolveConnected(GraphResolver& r, const mx::PortElementPtr& port,
+                            const char* mat_input) {
+  ResolvedInput res =
+      ForwardResolved(r, ResolvePort(r, port, nullptr), mat_input);
   return res.kind == ResolvedInput::Connected ? std::move(res.upstream)
                                               : ScopedNode{};
 }

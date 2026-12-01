@@ -79,7 +79,9 @@ class IrBuilder {
   NodeId Zero() { return Const(0.0); }
   NodeId One() { return Const(1.0); }
   NodeId Const(double value);
-  NodeId ConstRgb(double r, double g, double b);
+  NodeId ConstRgb(double r, double g, double b) {
+    return Rgb(Const(r), Const(g), Const(b));
+  }
 
   uint16_t AddParam(double value);
   NodeId Param(double value) { return ParamRef(AddParam(value)); }
@@ -134,10 +136,15 @@ class IrBuilder {
   NodeId GeomBitangent() { return Emit(Op::GeomBitangentWorld); }
   NodeId Chan(NodeId v, uint16_t c) { return Emit(Op::Chan, {v}, c); }
   NodeId Neg(NodeId a) { return Emit(Op::Neg, {a}); }
+  NodeId Sqrt(NodeId a) { return Emit(Op::Sqrt, {a}); }
   NodeId Add(NodeId a, NodeId b) { return Emit(Op::Add, {a, b}); }
   NodeId Sub(NodeId a, NodeId b) { return Emit(Op::Sub, {a, b}); }
   NodeId Mul(NodeId a, NodeId b) { return Emit(Op::Mul, {a, b}); }
   NodeId Div(NodeId a, NodeId b) { return Emit(Op::Div, {a, b}); }
+  NodeId Min(NodeId a, NodeId b) { return Emit(Op::Min, {a, b}); }
+  NodeId Max(NodeId a, NodeId b) { return Emit(Op::Max, {a, b}); }
+  NodeId Lt(NodeId a, NodeId b) { return Emit(Op::Lt, {a, b}); }
+  NodeId Le(NodeId a, NodeId b) { return Emit(Op::Le, {a, b}); }
   NodeId Fma(NodeId a, NodeId b, NodeId c) { return Emit(Op::Fma, {a, b, c}); }
   NodeId Select(NodeId c, NodeId t, NodeId f) {
     return Emit(Op::Select, {c, t, f});
@@ -145,7 +152,10 @@ class IrBuilder {
   NodeId Mix(NodeId fg, NodeId bg, NodeId m) {
     return Emit(Op::Mix, {fg, bg, m});
   }
-  NodeId Clip01(NodeId v) { return Emit(Op::Clip, {v, Zero(), One()}); }
+  NodeId Clip(NodeId v, NodeId lo, NodeId hi) {
+    return Emit(Op::Clip, {v, lo, hi});
+  }
+  NodeId Clip01(NodeId v) { return Clip(v, Zero(), One()); }
   NodeId MakeVec(absl::Span<const NodeId> elems) {
     return Emit(Op::MakeVec, elems);
   }
@@ -167,27 +177,56 @@ class IrBuilder {
     return EmitRaw(Op::ClosureOpaqueBlocker, {}, 0, 0, 0);
   }
   NodeId ClosureDiffuse(NodeId weight, NodeId color, NodeId roughness,
-                        uint16_t energy_comp, NodeId normal);
+                        uint16_t energy_comp, NodeId normal) {
+    return Emit(Op::ClosureDiffuse, {weight, color, roughness, normal},
+                energy_comp);
+  }
   NodeId ClosureBurley(NodeId weight, NodeId color, NodeId roughness,
-                       NodeId normal);
+                       NodeId normal) {
+    return Emit(Op::ClosureBurley, {weight, color, roughness, normal});
+  }
   NodeId ClosureSheen(NodeId weight, NodeId color, NodeId roughness,
-                      uint16_t mode, NodeId normal);
-  NodeId ClosureTranslucent(NodeId weight, NodeId color, NodeId normal);
+                      uint16_t mode, NodeId normal) {
+    return Emit(Op::ClosureSheen, {weight, color, roughness, normal}, mode);
+  }
+  NodeId ClosureTranslucent(NodeId weight, NodeId color, NodeId normal) {
+    return Emit(Op::ClosureTranslucent, {weight, color, kInvalidNode, normal});
+  }
   NodeId ClosureDielectric(NodeId weight, NodeId roughness, uint16_t mode,
                            NodeId normal, NodeId tangent, NodeId tf_thickness,
                            NodeId tf_ior, NodeId refl_tint, NodeId ior,
-                           NodeId trans_tint = kInvalidNode);
+                           NodeId trans_tint = kInvalidNode) {
+    return Emit(
+        Op::ClosureDielectric,
+        {weight, roughness, normal, tangent, tf_thickness, tf_ior, refl_tint,
+         ior, trans_tint == kInvalidNode ? refl_tint : trans_tint},
+        mode);
+  }
   NodeId ClosureConductor(NodeId weight, NodeId roughness, uint16_t mode,
                           NodeId normal, NodeId tangent, NodeId tf_thickness,
-                          NodeId tf_ior, NodeId ior, NodeId ext);
+                          NodeId tf_ior, NodeId ior, NodeId ext) {
+    return Emit(
+        Op::ClosureConductor,
+        {weight, roughness, normal, tangent, tf_thickness, tf_ior, ior, ext},
+        mode);
+  }
   NodeId ClosureGenSchlick(NodeId weight, NodeId roughness, uint16_t mode,
                            NodeId normal, NodeId tangent, NodeId tf_thickness,
                            NodeId tf_ior, NodeId color0, NodeId color82,
-                           NodeId color90, NodeId exponent);
+                           NodeId color90, NodeId exponent) {
+    return Emit(Op::ClosureGenSchlick,
+                {weight, roughness, normal, tangent, tf_thickness, tf_ior,
+                 color0, color82, color90, exponent, kInvalidNode},
+                mode);
+  }
   NodeId ClosureChiangHair(NodeId tint_r, NodeId tint_tt, NodeId tint_trt,
                            NodeId rough_r, NodeId rough_tt, NodeId rough_trt,
                            NodeId ior, NodeId absorption, NodeId cuticle_angle,
-                           NodeId normal, NodeId curve_dir);
+                           NodeId normal, NodeId curve_dir) {
+    return Emit(Op::ClosureChiangHair,
+                {tint_r, tint_tt, tint_trt, rough_r, rough_tt, rough_trt, ior,
+                 absorption, cuticle_angle, normal, curve_dir});
+  }
   NodeId ClosureLayer(NodeId top, NodeId base) {
     return Emit(Op::ClosureLayer, {top, base});
   }

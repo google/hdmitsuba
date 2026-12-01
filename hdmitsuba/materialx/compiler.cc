@@ -78,12 +78,13 @@ TextureKey MakeAlphaKey(TextureKey key) {
   return key;
 }
 
-template <typename Vec>
-void CompactVec(Vec& vec, absl::Span<const uint16_t> live) {
-  for (size_t i = 0; i < live.size(); ++i) {
-    if (i != live[i]) vec[i] = std::move(vec[live[i]]);
-  }
-  vec.resize(live.size());
+template <typename Pred>
+bool AnyNode(const mtlx::Program& prog, Pred&& pred) {
+  if (std::any_of(prog.nodes.begin(), prog.nodes.end(), pred)) return true;
+  return std::any_of(prog.regions.begin(), prog.regions.end(),
+                     [&](const mtlx::Region& r) {
+                       return std::any_of(r.nodes.begin(), r.nodes.end(), pred);
+                     });
 }
 
 void CollectLiveImages(const mtlx::Program& prog,
@@ -99,9 +100,7 @@ void CollectLiveImages(const mtlx::Program& prog,
                         absl::Span<const uint8_t> live,
                         std::initializer_list<NodeId> roots) {
     auto record_use = [&](NodeId id, int ch) {
-      if (id == kInvalidNode || !live[id] || nodes[id].op != mtlx::Op::Image) {
-        return;
-      }
+      if (id == kInvalidNode || nodes[id].op != mtlx::Op::Image) return;
       int& slot = img_single_ch[nodes[id].imm];
       slot = (ch >= 0 && ch <= 3 && (slot == -2 || slot == ch)) ? ch : -1;
     };
@@ -165,14 +164,8 @@ NodeId ResolveOneImage(mtlx::IrBuilder& b, const SymbolicImage& img, NodeId u,
 
   auto sample_tex = [&](const CachedTexture& cached,
                         uint8_t out_ch = 0) -> NodeId {
-    auto it = std::find(inputs.begin(), inputs.end(), cached.texture);
-    if (it == inputs.end()) {
-      if (inputs.size() >= mtlx::kMaxImm) {
-        throw std::runtime_error("materialx: too many texture inputs");
-      }
-      it = inputs.insert(inputs.end(), cached.texture);
-    }
-    uint16_t idx = static_cast<uint16_t>(it - inputs.begin());
+    uint16_t idx =
+        mtlx_detail::InternIndex(inputs, cached.texture, "texture inputs");
     uint8_t read_ch = cached.channel_count == 1 ? 1 : 3;
     uint8_t ch = out_ch ? out_ch : read_ch;
     if (u == kInvalidNode) {
@@ -190,8 +183,7 @@ NodeId ResolveOneImage(mtlx::IrBuilder& b, const SymbolicImage& img, NodeId u,
   using OobMode = SymbolicImage::OobMode;
   if (img.u_oob != OobMode::None || img.v_oob != OobMode::None) {
     auto oob_axis = [&](NodeId c) {
-      return b.Add(b.Emit(mtlx::Op::Lt, {c, b.Zero()}),
-                   b.Emit(mtlx::Op::Lt, {b.One(), c}));
+      return b.Add(b.Lt(c, b.Zero()), b.Lt(b.One(), c));
     };
     auto oob_val = [&](OobMode mode) {
       return mode == OobMode::Black ? b.Zero() : def_out;
@@ -274,14 +266,11 @@ std::vector<NodeId> ReplayResolvedScope(mtlx::IrBuilder& b, ResolveContext& ctx,
 std::pair<mtlx::Program, std::vector<ref<Object>>> ResolveImages(
     const mtlx::Program& prog, absl::Span<const SymbolicImage> images,
     const LookupTextureFn& lookup_texture) {
-  auto has_image = [](absl::Span<const mtlx::Node> nodes) {
-    return std::any_of(nodes.begin(), nodes.end(), [](const mtlx::Node& n) {
-      return n.op == mtlx::Op::Image;
-    });
-  };
-  bool any_image = has_image(prog.nodes);
-  for (const mtlx::Region& r : prog.regions) any_image |= has_image(r.nodes);
-  if (!any_image) return {prog, {}};
+  if (images.empty() || !AnyNode(prog, [](const mtlx::Node& n) {
+        return n.op == mtlx::Op::Image;
+      })) {
+    return {prog, {}};
+  }
 
   std::vector<ref<Object>> inputs;
   auto [live_main, live_regions] = mtlx::ComputeLiveMask(prog);
@@ -289,8 +278,7 @@ std::pair<mtlx::Program, std::vector<ref<Object>>> ResolveImages(
   out.params = prog.params;
   out.attr_names = prog.attr_names;
   out.thin_walled = prog.thin_walled;
-  std::vector<uint16_t> region_remap(prog.regions.size(),
-                                     static_cast<uint16_t>(mtlx::kMaxImm));
+  std::vector<uint16_t> region_remap(prog.regions.size(), mtlx::kMaxImm);
   ResolveContext ctx{prog, images, lookup_texture, inputs, region_remap};
 
   // Regions are stored bottom-up (nested `HeightToNormal` references
@@ -323,16 +311,11 @@ std::pair<mtlx::Program, std::vector<ref<Object>>> ResolveImages(
 }
 
 bool ProgramUsesUv(const mtlx::Program& prog) {
-  auto scan = [&](absl::Span<const mtlx::Node> nodes) {
-    return std::any_of(nodes.begin(), nodes.end(), [&](const mtlx::Node& n) {
-      return n.op == mtlx::Op::GeomUV || n.op == mtlx::Op::SampleInput ||
-             (n.op == mtlx::Op::HeightToNormal &&
-              prog.regions[n.imm].tc_root == kInvalidNode);
-    });
-  };
-  if (scan(prog.nodes)) return true;
-  return std::any_of(prog.regions.begin(), prog.regions.end(),
-                     [&](const mtlx::Region& r) { return scan(r.nodes); });
+  return AnyNode(prog, [&](const mtlx::Node& n) {
+    return n.op == mtlx::Op::GeomUV || n.op == mtlx::Op::SampleInput ||
+           (n.op == mtlx::Op::HeightToNormal &&
+            prog.regions[n.imm].tc_root == kInvalidNode);
+  });
 }
 
 struct CompiledProgram {
@@ -352,8 +335,8 @@ CompiledProgram CompileProgram(const LoweredProgram& lowered,
       mtlx::OptimizeProgram(std::move(resolved), spectral_result);
   std::vector<std::pair<std::string, int>> attr_requests =
       lowered.attr_requests;
-  CompactVec(inputs, res.live_inputs);
-  CompactVec(attr_requests, res.live_attrs);
+  mtlx::CompactVec(inputs, res.live_inputs);
+  mtlx::CompactVec(attr_requests, res.live_attrs);
   return {std::move(res.prog), std::move(inputs), std::move(attr_requests)};
 }
 
@@ -428,7 +411,6 @@ TranslatedMaterial CompileMaterialXNetwork(
     const SdfPath& id, const LoweredMaterialX& lowered,
     const LookupTextureFn& lookup_texture, std::string_view variant) {
   TranslatedMaterial out;
-  if (!lowered.doc) return out;
   const LoweredDocument& doc = *lowered.doc;
   try {
     if (doc.bsdf) {

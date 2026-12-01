@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <MaterialXCore/Document.h>
@@ -49,18 +50,25 @@ struct SurfaceCaches {
   absl::flat_hash_map<NodeKey, NodeId> edf;
 };
 
-ScopedNode UnwrapTerminal(GraphResolver& r, const mx::OutputPtr& out,
-                          const char* mat_input = "surfaceshader") {
-  mx::NodePtr node = out ? out->getConnectedNode() : nullptr;
-  if (!node) return {};
-  ResolvedInput res = ForwardResolved(r,
-                                      {ResolvedInput::Connected,
-                                       {std::move(node), nullptr},
-                                       out->getOutputString(),
-                                       nullptr},
-                                      mat_input);
-  return res.kind == ResolvedInput::Connected ? std::move(res.upstream)
-                                              : ScopedNode{};
+std::optional<mtlx::Op> LookupLeafBsdfOp(std::string_view cat) {
+  static constexpr struct {
+    std::string_view name;
+    mtlx::Op op;
+  } kLeafBsdfs[] = {
+      {"oren_nayar_diffuse_bsdf", mtlx::Op::ClosureDiffuse},
+      {"subsurface_bsdf", mtlx::Op::ClosureDiffuse},
+      {"burley_diffuse_bsdf", mtlx::Op::ClosureBurley},
+      {"sheen_bsdf", mtlx::Op::ClosureSheen},
+      {"translucent_bsdf", mtlx::Op::ClosureTranslucent},
+      {"dielectric_bsdf", mtlx::Op::ClosureDielectric},
+      {"conductor_bsdf", mtlx::Op::ClosureConductor},
+      {"generalized_schlick_bsdf", mtlx::Op::ClosureGenSchlick},
+      {"chiang_hair_bsdf", mtlx::Op::ClosureChiangHair},
+  };
+  for (const auto& [name, op] : kLeafBsdfs) {
+    if (cat == name) return op;
+  }
+  return std::nullopt;
 }
 
 NodeId LowerEdf(ScopeLowerState& scope, const ScopedNode& node,
@@ -88,7 +96,7 @@ NodeId LowerEdf(ScopeLowerState& scope, const ScopedNode& node,
       TF_DEBUG(HDMITSUBA_MATERIAL)
           .Msg("Approximating MaterialX '%s' as uniform_edf.\n", cat.c_str());
     }
-    res = b.Emit(mtlx::Op::Max, {in("color", b.One()), b.Zero()});
+    res = b.Max(in("color", b.One()), b.Zero());
   } else if (cat == "generalized_schlick_edf") {
     NodeId base = child("base");
     if (!b.IsZero(base)) {
@@ -98,20 +106,19 @@ NodeId LowerEdf(ScopeLowerState& scope, const ScopedNode& node,
       // `mix(c0, c90, 2 / ((exp + 1) * (exp + 2)))`.
       NodeId w = c0;
       if (c0 != c90) {
-        NodeId exp =
-            b.Emit(mtlx::Op::Max, {in("exponent", b.Const(5.0)), b.Zero()});
+        NodeId exp = b.Max(in("exponent", b.Const(5.0)), b.Zero());
         w = b.Mix(c90, c0,
                   b.Div(b.Const(2.0),
                         b.Mul(b.Add(exp, b.One()), b.Add(exp, b.Const(2.0)))));
       }
-      res = b.Mul(base, b.Emit(mtlx::Op::Max, {w, b.Zero()}));
+      res = b.Mul(base, b.Max(w, b.Zero()));
     }
   } else if (cat == "add") {
     res = b.Add(child("in1"), child("in2"));
   } else if (cat == "multiply") {
     NodeId base = child("in1");
     if (!b.IsZero(base)) {
-      res = b.Mul(base, b.Emit(mtlx::Op::Max, {in("in2", b.One()), b.Zero()}));
+      res = b.Mul(base, b.Max(in("in2", b.One()), b.Zero()));
     }
   } else if (cat == "mix") {
     res = LowerMixVal(
@@ -123,13 +130,9 @@ NodeId LowerEdf(ScopeLowerState& scope, const ScopedNode& node,
 }
 
 NodeId LowerDiffuseClosure(ScopeLowerState& scope, const ScopedNode& node,
-                           const std::string& cat) {
+                           mtlx::Op op, bool is_oren_nayar) {
   auto in = BindInputs(scope, node);
   mtlx::IrBuilder& b = scope.b;
-  mtlx::Op op = cat == "translucent_bsdf"      ? mtlx::Op::ClosureTranslucent
-                : cat == "burley_diffuse_bsdf" ? mtlx::Op::ClosureBurley
-                : cat == "sheen_bsdf"          ? mtlx::Op::ClosureSheen
-                                               : mtlx::Op::ClosureDiffuse;
   NodeId w = in("weight", b.One());
   if (b.IsZero(w)) {
     return mtlx::LeafHasLayerThroughput(op, 0) ? b.ClosureNull()
@@ -152,20 +155,15 @@ NodeId LowerDiffuseClosure(ScopeLowerState& scope, const ScopedNode& node,
     return b.ClosureSheen(w, color, rough, mode, normal);
   }
   uint16_t energy_comp =
-      (cat == "oren_nayar_diffuse_bsdf" && !b.IsZero(in("energy_compensation")))
-          ? 1
-          : 0;
+      (is_oren_nayar && !b.IsZero(in("energy_compensation"))) ? 1 : 0;
   return b.ClosureDiffuse(w, color, rough, energy_comp, normal);
 }
 
 NodeId LowerMicrofacetClosure(ScopeLowerState& scope, const ScopedNode& node,
-                              const std::string& cat) {
+                              mtlx::Op op) {
   auto in = BindInputs(scope, node);
   mtlx::IrBuilder& b = scope.b;
   GraphResolver& r = scope.prog_state.resolver;
-  mtlx::Op op = cat == "dielectric_bsdf"  ? mtlx::Op::ClosureDielectric
-                : cat == "conductor_bsdf" ? mtlx::Op::ClosureConductor
-                                          : mtlx::Op::ClosureGenSchlick;
   NodeId w = in("weight", b.One());
   uint16_t sm = mtlx::kScatterR;
   if (op != mtlx::Op::ClosureConductor) {
@@ -249,15 +247,15 @@ NodeId LowerBsdfClosure(ScopeLowerState& scope, const ScopedNode& node,
   const std::string& cat = NodeCategory(ps.resolver, node.node);
   NodeId res = b.ClosureNull();
 
-  if (cat == "oren_nayar_diffuse_bsdf" || cat == "subsurface_bsdf" ||
-      cat == "burley_diffuse_bsdf" || cat == "sheen_bsdf" ||
-      cat == "translucent_bsdf") {
-    res = LowerDiffuseClosure(scope, node, cat);
-  } else if (cat == "dielectric_bsdf" || cat == "conductor_bsdf" ||
-             cat == "generalized_schlick_bsdf") {
-    res = LowerMicrofacetClosure(scope, node, cat);
-  } else if (cat == "chiang_hair_bsdf") {
-    res = LowerChiangHairClosure(scope, node);
+  if (std::optional<mtlx::Op> leaf = LookupLeafBsdfOp(cat)) {
+    if (mtlx::IsDiffuseClosure(*leaf)) {
+      res = LowerDiffuseClosure(scope, node, *leaf,
+                                cat == "oren_nayar_diffuse_bsdf");
+    } else if (mtlx::IsMicrofacetClosure(*leaf)) {
+      res = LowerMicrofacetClosure(scope, node, *leaf);
+    } else {
+      res = LowerChiangHairClosure(scope, node);
+    }
   } else if (node.node->getType() == mx::VDF_TYPE_STRING) {
     CheckVdfWarning(scope, node, cat);
   } else if (cat == "layer" || cat == "add") {
@@ -364,8 +362,7 @@ SurfaceRoots LowerSurface(ScopeLowerState& scope, const ScopedNode& node,
     } else {
       SurfaceRoots fg = child("fg"), bg = child("bg");
       res = {b.ClosureMix(fg.bsdf, bg.bsdf, m),
-             ScalarizeOpacity(b, b.Mix(fg.opacity, bg.opacity, m)),
-             b.Mix(fg.edf, bg.edf, m)};
+             b.Mix(fg.opacity, bg.opacity, m), b.Mix(fg.edf, bg.edf, m)};
     }
   } else if (node.node->getType() == mx::EDF_TYPE_STRING) {
     res = {b.ClosureNull(), b.One(), LowerEdf(scope, node, caches.edf)};
@@ -452,7 +449,7 @@ std::optional<LoweredDocument> LowerMaterialXDocument(
   lowered.has_displacement = displacement_node != nullptr;
 
   if (surface_node) {
-    ScopedNode surf_root = UnwrapTerminal(resolver, surface_out);
+    ScopedNode surf_root = ResolveConnected(resolver, surface_out);
     ProgramLowerState ps{doc, resolver, warned};
     ScopeLowerState scope(ps);
     SurfaceCaches caches;
@@ -477,7 +474,7 @@ std::optional<LoweredDocument> LowerMaterialXDocument(
   if (surface_node && check_surface_displacement &&
       surface_out->getType() == mx::MATERIAL_TYPE_STRING) {
     ScopedNode surf_disp =
-        UnwrapTerminal(resolver, surface_out, "displacementshader");
+        ResolveConnected(resolver, surface_out, "displacementshader");
     if (surf_disp &&
         surf_disp.node->getType() == mx::DISPLACEMENT_SHADER_TYPE_STRING) {
       disp_root = std::move(surf_disp);
@@ -486,7 +483,7 @@ std::optional<LoweredDocument> LowerMaterialXDocument(
   }
   if (!disp_root && displacement_node) {
     disp_root =
-        UnwrapTerminal(resolver, displacement_out, "displacementshader");
+        ResolveConnected(resolver, displacement_out, "displacementshader");
   }
   if (disp_root) {
     ProgramLowerState ps{doc, resolver, warned};

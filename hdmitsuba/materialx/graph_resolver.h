@@ -88,6 +88,8 @@ std::string GetStringInput(GraphResolver& r, const ScopedNode& s,
 ScopedNode ResolveConnected(GraphResolver& r, const ScopedNode& s,
                             const std::string& name,
                             const char* mat_input = "surfaceshader");
+ScopedNode ResolveConnected(GraphResolver& r, const mx::PortElementPtr& port,
+                            const char* mat_input = "surfaceshader");
 
 }  // namespace mtlx_detail
 PXR_NAMESPACE_CLOSE_SCOPE

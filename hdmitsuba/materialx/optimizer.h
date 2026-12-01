@@ -14,14 +14,27 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <absl/types/span.h>
+
 #include "hdmitsuba/materialx/program.h"
 
 namespace mitsuba::mtlx {
+
+// Compacts `vec` in place to the elements at monotonically increasing indices
+// `live`.
+template <typename Vec>
+inline void CompactVec(Vec& vec, absl::Span<const uint16_t> live) {
+  for (size_t i = 0; i < live.size(); ++i) {
+    if (i != live[i]) vec[i] = std::move(vec[live[i]]);
+  }
+  vec.resize(live.size());
+}
 
 // Reachability masks `{live_nodes, live_regions}` from program roots.
 // `live_regions[k]` is empty when region `k` is dead, otherwise parallel to
