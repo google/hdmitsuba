@@ -471,9 +471,10 @@ def _sample_light_transform(
     prim: Usd.Prim,
     time: Usd.TimeCode,
     motion_interval: tuple[float, float],
+    is_area_light: bool,
 ) -> mi.ScalarTransform4f | mi.AnimatedTransform4f:
   """Samples the light's world transform, falling back to static for area lights."""
-  if _is_area_light(prim, time):
+  if is_area_light:
     transform = motion.sample_world_transform(prim, time, motion_interval)
     if isinstance(transform, mi.AnimatedTransform4f):
       Tf.Warn(f'Motion blur is not supported for light {prim.GetPath()}.')
@@ -512,7 +513,10 @@ def convert_light(
   Returns:
     The Mitsuba emitter dictionary.
   """
-  world_transform = _sample_light_transform(prim, time, motion_interval)
+  is_area_light = _is_area_light(prim, time)
+  world_transform = _sample_light_transform(
+      prim, time, motion_interval, is_area_light
+  )
   color, intensity = _base_emission(prim, time)
 
   for light_class, converter in _LIGHT_CONVERTERS:
@@ -521,7 +525,7 @@ def convert_light(
       vis = util.parse_ray_visibility(
           prim.GetAttribute('mitsuba:visibility').Get(time), None
       )
-      if _is_area_light(prim, time):
+      if is_area_light:
         emitter['bsdf'] = {'type': 'null'}
         emitter['visibility'] = vis or 'secondary'
       elif prim.IsA(UsdLux.DomeLight) and vis:

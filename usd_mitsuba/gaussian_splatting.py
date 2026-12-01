@@ -16,12 +16,12 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 import drjit as dr
 import mitsuba as mi
 import numpy as np
+from pxr import Tf
 from pxr import Usd
 from pxr import UsdVol
 
@@ -42,10 +42,6 @@ def convert_gaussian_splats(
     A dictionary containing the Mitsuba ellipsoidsmesh shape.
   """
   usd_splats = UsdVol.ParticleField3DGaussianSplat(prim)
-  if not usd_splats:
-    raise ValueError(
-        f'Prim {prim.GetPath()} is not a ParticleField3DGaussianSplat.'
-    )
 
   points = usd_splats.GetPositionsAttr().Get(time)
   scales = usd_splats.GetScalesAttr().Get(time)
@@ -63,13 +59,10 @@ def convert_gaussian_splats(
       ('opacities', opacities),
   ):
     if attr is None or len(attr) != num_splats:
-      logging.warning(
-          'Gaussian splats %s have missing or mismatched %s (%s vs %d'
-          ' positions), skipping.',
-          prim.GetPath(),
-          name,
-          'none' if attr is None else len(attr),
-          num_splats,
+      Tf.Warn(
+          f'Gaussian splats {prim.GetPath()} have missing or mismatched {name}'
+          f" ({'none' if attr is None else len(attr)} vs {num_splats}"
+          ' positions), skipping.'
       )
       return {}
 
@@ -88,13 +81,10 @@ def convert_gaussian_splats(
       abs(scale_diag[1] - scale_factor) > scale_eps
       or abs(scale_diag[2] - scale_factor) > scale_eps
   ):
-    logging.warning(
-        'Non-uniform transform scale (%f, %f, %f) on Gaussian splats %s is not'
-        ' supported; applying x-axis scale uniformly.',
-        scale_diag[0],
-        scale_diag[1],
-        scale_diag[2],
-        prim.GetPath(),
+    Tf.Warn(
+        f'Non-uniform transform scale ({scale_diag[0]:f}, {scale_diag[1]:f},'
+        f' {scale_diag[2]:f}) on Gaussian splats {prim.GetPath()} is not'
+        ' supported; applying x-axis scale uniformly.'
     )
 
   # Vt arrays expose their storage through the buffer protocol, so np.asarray
@@ -131,29 +121,24 @@ def convert_gaussian_splats(
   }
 
   # SH coeffs (optional, uniform white degree-0 fallback if missing or invalid)
-  has_sh = False
-  sh_coeffs_attr = usd_splats.GetRadianceSphericalHarmonicsCoefficientsAttr()
-  sh_degree_attr = usd_splats.GetRadianceSphericalHarmonicsDegreeAttr()
-  if sh_coeffs_attr.IsValid() and sh_degree_attr.IsValid():
-    sh_coeffs = sh_coeffs_attr.Get(time)
-    sh_degree = sh_degree_attr.Get(time)
-    if sh_coeffs is not None and sh_degree is not None:
-      num_coeffs = (sh_degree + 1) * (sh_degree + 1)
-      if len(sh_coeffs) == num_splats * num_coeffs:
-        sh_np = np.asarray(sh_coeffs, dtype=np.float32).reshape(
-            (num_splats, num_coeffs * 3)
-        )
-        mi_splats['sh_coeffs'] = mi.TensorXf(sh_np)
-        has_sh = True
-      else:
-        logging.warning(
-            'SH coefficients size mismatch: %d vs expected %d. Defaulting to'
-            ' uniform white color.',
-            len(sh_coeffs),
-            num_splats * num_coeffs,
-        )
+  sh_coeffs = usd_splats.GetRadianceSphericalHarmonicsCoefficientsAttr().Get(
+      time
+  )
+  sh_degree = usd_splats.GetRadianceSphericalHarmonicsDegreeAttr().Get(time)
+  if sh_coeffs is not None and sh_degree is not None:
+    num_coeffs = (sh_degree + 1) * (sh_degree + 1)
+    if len(sh_coeffs) == num_splats * num_coeffs:
+      sh_np = np.asarray(sh_coeffs, dtype=np.float32).reshape(
+          (num_splats, num_coeffs * 3)
+      )
+      mi_splats['sh_coeffs'] = mi.TensorXf(sh_np)
+    else:
+      Tf.Warn(
+          f'SH coefficients size mismatch: {len(sh_coeffs)} vs expected'
+          f' {num_splats * num_coeffs}. Defaulting to uniform white color.'
+      )
 
-  if not has_sh:
+  if 'sh_coeffs' not in mi_splats:
     mi_splats['sh_coeffs'] = dr.full(mi.TensorXf, 1.0, (num_splats, 3))
 
   return {util.get_mitsuba_id(prim): mi_splats}

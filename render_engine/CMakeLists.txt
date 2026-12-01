@@ -31,8 +31,6 @@ target_link_libraries(engine_lib PUBLIC
   hdsi
   hdx
 )
-# Make sure we build with PIC since it will be loaded by Python extension
-set_target_properties(engine_lib PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # Nanobind module for Python bindings
 nanobind_add_module(usd_render

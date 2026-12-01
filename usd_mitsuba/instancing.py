@@ -58,24 +58,26 @@ def convert_point_instancer(
     instancer_prim: Usd.Prim,
     subdivision_level: int,
     time: Usd.TimeCode,
-    mi_scene_dict: dict[str, Any],
     sensor_bindings: Mapping[Sdf.Path, Usd.Prim],
     motion_interval: tuple[float, float] = (0.0, 0.0),
     purposes: Collection[str] = (
         UsdGeom.Tokens.default_,
         UsdGeom.Tokens.render,
     ),
-) -> None:
+) -> dict[str, Any]:
   """Converts a PointInstancer prim to Mitsuba ShapeGroups and Instances.
 
   Args:
     instancer_prim: The PointInstancer USD prim.
     subdivision_level: The subdivision level for prototype meshes.
     time: The time code to evaluate at.
-    mi_scene_dict: The top-level Mitsuba scene dictionary to populate.
     sensor_bindings: Precomputed shape path -> sensor prim map.
     motion_interval: Frame-relative shutter interval `(open, close)`.
     purposes: The USD purposes of the prototype geometry to convert.
+
+  Returns:
+    A dictionary mapping Mitsuba scene object IDs to ShapeGroup and Instance
+    dictionaries.
   """
   instancer = UsdGeom.PointInstancer(instancer_prim)
   instancer_id = util.get_mitsuba_id(instancer_prim)
@@ -86,12 +88,13 @@ def convert_point_instancer(
       )
   ]
   if not transforms:
-    return
+    return {}
   proto_indices = instancer.GetProtoIndicesAttr().Get(time)
   if not proto_indices:
-    return
+    return {}
   prototype_paths = instancer.GetPrototypesRel().GetTargets()
   used_proto_indices = set(proto_indices)
+  result: dict[str, Any] = {}
   shape_groups = {}
   for proto_idx in used_proto_indices:
     if proto_idx >= len(prototype_paths):
@@ -121,16 +124,15 @@ def convert_point_instancer(
         prim_range.PruneChildren()
         continue
       if (
-          child_prim.IsA(UsdGeom.Gprim)
-          and UsdGeom.Imageable(child_prim).ComputePurpose() not in purposes
+          not child_prim.IsA(UsdGeom.Gprim)
+          or UsdGeom.Imageable(child_prim).ComputePurpose() not in purposes
       ):
         continue
+      relative_trans = (
+          UsdGeom.Xformable(child_prim).ComputeLocalToWorldTransform(time)
+          * proto_to_local_transform
+      )
       if child_prim.IsA(UsdGeom.Mesh):
-        child_xform = UsdGeom.Xformable(child_prim)
-        relative_trans = (
-            child_xform.ComputeLocalToWorldTransform(time)
-            * proto_to_local_transform
-        )
         meshes = mesh.convert_mesh(
             child_prim,
             subdivision_level,
@@ -138,22 +140,20 @@ def convert_point_instancer(
             sensor_bindings,
             custom_transform=relative_trans,
         )
-        for _, mesh_obj in meshes.items():
+        for mesh_obj in meshes.values():
           group_dict[f'shape_{shape_idx}'] = mesh_obj
           shape_idx += 1
       elif parts := util.get_implicit_surface_parts(child_prim, time):
-        child_to_prototype = util.to_mitsuba_transform(
-            UsdGeom.Xformable(child_prim).ComputeLocalToWorldTransform(time)
-            * proto_to_local_transform
-        )
+        child_to_prototype = util.to_mitsuba_transform(relative_trans)
         # Like mesh prototypes, these carry no emitter, which Mitsuba does not
         # support on instances.
         bsdf, _, _, interior_medium = material.convert_material(
             child_prim, time=time
         )
+        visibility = util.get_ray_visibility(child_prim, time)
         for part in parts.values():
           part['to_world'] = child_to_prototype @ part['to_world']
-          part['visibility'] = util.get_ray_visibility(child_prim, time)
+          part['visibility'] = visibility
           if bsdf is not None:
             part['bsdf'] = bsdf
           if interior_medium is not None:
@@ -161,15 +161,13 @@ def convert_point_instancer(
           group_dict[f'shape_{shape_idx}'] = part
           shape_idx += 1
       elif child_prim.IsA(UsdGeom.Points):
-        child_to_prototype = util.to_mitsuba_transform(
-            UsdGeom.Xformable(child_prim).ComputeLocalToWorldTransform(time)
-            * proto_to_local_transform
-        )
-        if shape := points.convert_points(child_prim, time, child_to_prototype):
+        if shape := points.convert_points(
+            child_prim, time, util.to_mitsuba_transform(relative_trans)
+        ):
           group_dict[f'shape_{shape_idx}'] = shape
           shape_idx += 1
     if shape_idx > 0:
-      mi_scene_dict[group_id] = group_dict
+      result[group_id] = group_dict
       shape_groups[proto_idx] = group_id
 
   num_instances = min(len(transforms), len(proto_indices))
@@ -178,7 +176,7 @@ def convert_point_instancer(
     if proto_idx not in shape_groups:
       continue
     inst_id = f'instance_{instancer_id}_{proto_idx}_{inst_idx}'
-    mi_scene_dict[inst_id] = {
+    result[inst_id] = {
         'type': 'instance',
         'shapegroup': {
             'type': 'ref',
@@ -186,3 +184,4 @@ def convert_point_instancer(
         },
         'to_world': transforms[inst_idx],
     }
+  return result

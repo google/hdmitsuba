@@ -14,9 +14,9 @@
 
 """Handles material conversions for Mitsuba rendering.
 
-This module provides the routines to both generate and read USD definitions
-of common Mitsuba BSDFs. This translation layer simplifies creation and use
-of USD assets for Mitsuba rendering.
+This module translates USD materials (UsdPreviewSurface, MaterialX, and
+Mitsuba-specific USD shaders) into Mitsuba BSDFs, emitters, displacement
+textures, and participating media.
 """
 
 from __future__ import annotations
@@ -46,10 +46,6 @@ USD_TO_MI_PRINCIPLED_RENAMING = {
     'specular': 'specular',
     'ior': 'eta',
     'opacity': 'spec_trans',
-}
-
-MI_TO_USD_PRINCIPLED_RENAMING = {
-    v: k for k, v in USD_TO_MI_PRINCIPLED_RENAMING.items()
 }
 
 # Standard non-color shader inputs defined in the UsdPreviewSurface
@@ -140,7 +136,7 @@ def _find_terminal_connection(
   return None
 
 
-def find_shader(
+def _find_shader(
     prop: UsdShade.Input | UsdShade.Output,
 ) -> UsdShade.Shader | None:
   """Returns the first upstream UsdShade.Shader.
@@ -210,7 +206,7 @@ def _extract_usd_transform2d(
   """Extracts a Mitsuba UV transform from upstream UsdTransform2d nodes."""
   identity = mi.scalar_rgb.ScalarAffineTransform3f()
   xf = identity
-  curr = find_shader(shader.GetInput('st'))
+  curr = _find_shader(shader.GetInput('st'))
   while curr is not None and curr.GetIdAttr().Get(time) == 'UsdTransform2d':
     if (t := curr.GetInput('translation').Get(time)) is not None:
       xf = xf.translate(tuple(t))
@@ -218,7 +214,7 @@ def _extract_usd_transform2d(
       xf = xf.rotate(r)
     if (s := curr.GetInput('scale').Get(time)) is not None:
       xf = xf.scale(tuple(s))
-    curr = find_shader(curr.GetInput('in'))
+    curr = _find_shader(curr.GetInput('in'))
   if xf == identity:
     return None
   # Mesh UVs are V-flipped on load (uv_mi = F @ uv_usd, with F = F^-1), so
@@ -257,6 +253,50 @@ def _load_uv_texture_image(filename: str, ch_idx: int) -> dict[str, Any] | None:
     ch_bmp.set_srgb_gamma(bmp.srgb_gamma())
     bmp = ch_bmp
   return {'type': 'bitmap', 'bitmap': bmp}
+
+
+def _apply_uv_texture_scale_bias(
+    shader: UsdShade.Shader,
+    input_name: str | None,
+    ch_idx: int,
+    texture: dict[str, Any],
+    time: Usd.TimeCode = Usd.TimeCode.Default(),
+) -> dict[str, Any]:
+  """Applies the UsdUVTexture `scale` and `bias` inputs to a texture dict."""
+  raw_scale = shader.GetInput('scale').Get(time)
+  raw_bias = shader.GetInput('bias').Get(time)
+  channels = [ch_idx] * 3 if ch_idx >= 0 else [0, 1, 2]
+  scale = [raw_scale[c] if raw_scale is not None else 1.0 for c in channels]
+  bias = [raw_bias[c] if raw_bias is not None else 0.0 for c in channels]
+  if input_name == 'normal':
+    # UsdPreviewSurface expects `inputs:normal` in `[-1, 1]`
+    # (https://openusd.org/release/spec_usdpreviewsurface.html#preview-surface),
+    # whereas Mitsuba's `normalmap` decodes its texture `t` as `2 * t - 1`.
+    scale = [0.5 * s for s in scale]
+    bias = [0.5 * b + 0.5 for b in bias]
+  if scale == [1.0] * 3 and bias == [0.0] * 3:
+    return texture
+  if texture['type'] == 'uniform':
+    return {'type': 'uniform', 'value': texture['value'] * scale[0] + bias[0]}
+  if texture['type'] == 'srgb':
+    return {
+        'type': 'srgb',
+        'color': tuple(
+            c * s + b for c, s, b in zip(texture['color'], scale, bias)
+        ),
+        'unbounded': True,
+    }
+  # Scale and bias are expression literals, which (unlike `srgb` constants) are
+  # not clamped to `[0, 1]` in spectral variants. Per-channel values need the
+  # `rgb()` color op, which is only reached by full images.
+  if len(set(scale)) == 1 and len(set(bias)) == 1:
+    expr = f'fma(in[0], {scale[0]!r}, {bias[0]!r})'
+  else:
+    terms = ', '.join(
+        f'fma(in[0].{c}, {s!r}, {b!r})' for c, s, b in zip('rgb', scale, bias)
+    )
+    expr = f'rgb({terms})'
+  return {'type': 'math', 'expr': expr, 'in0': texture}
 
 
 def _convert_uv_texture(
@@ -478,7 +518,7 @@ def usd_mitsuba_material_to_dict(
         and (stream := _open_asset_stream(result['filename']))
     ):
       result['grid'] = mi.VolumeGrid(stream)
-      del result['filename']
+      result.pop('filename')
 
     return result
 
@@ -505,8 +545,6 @@ def usd_preview_surface_to_mitsuba(
   """
 
   def _get_value(value: Any, invert: bool = False) -> Any:
-    if isinstance(value, Sdf.AssetPath):
-      return value.path
     if invert:
       value = 1 - value
     if isinstance(value, Gf.Vec3f):
@@ -677,6 +715,16 @@ class MeshMaterial:
   mesh_attributes: tuple[tuple[str, int], ...] = ()
 
 
+def _find_displacement_connection(
+    material: UsdShade.Material,
+) -> tuple[UsdShade.Shader, str] | None:
+  """Returns the `(shader, output)` driving `material`'s displacement."""
+  conn = _find_terminal_connection(material.GetDisplacementOutput)
+  if conn is not None and _shader_id(conn[0]) == 'UsdPreviewSurface':
+    return _find_shader_output(conn[0].GetInput('displacement'))
+  return conn
+
+
 def convert_mesh_material(
     prim: Usd.Prim,
     double_sided: bool = False,
@@ -831,57 +879,3 @@ def convert_material(
   """
   mat = convert_mesh_material(prim, double_sided, time)
   return mat.bsdf, mat.emitter, mat.displacement, mat.interior_medium
-
-
-def _find_displacement_connection(
-    material: UsdShade.Material,
-) -> tuple[UsdShade.Shader, str] | None:
-  """Returns the `(shader, output)` driving `material`'s displacement."""
-  conn = _find_terminal_connection(material.GetDisplacementOutput)
-  if conn is not None and _shader_id(conn[0]) == 'UsdPreviewSurface':
-    return _find_shader_output(conn[0].GetInput('displacement'))
-  return conn
-
-
-def _apply_uv_texture_scale_bias(
-    shader: UsdShade.Shader,
-    input_name: str | None,
-    ch_idx: int,
-    texture: dict[str, Any],
-    time: Usd.TimeCode = Usd.TimeCode.Default(),
-) -> dict[str, Any]:
-  """Applies the UsdUVTexture `scale` and `bias` inputs to a texture dict."""
-  raw_scale = shader.GetInput('scale').Get(time)
-  raw_bias = shader.GetInput('bias').Get(time)
-  channels = [ch_idx] * 3 if ch_idx >= 0 else [0, 1, 2]
-  scale = [raw_scale[c] if raw_scale is not None else 1.0 for c in channels]
-  bias = [raw_bias[c] if raw_bias is not None else 0.0 for c in channels]
-  if input_name == 'normal':
-    # UsdPreviewSurface expects `inputs:normal` in `[-1, 1]`
-    # (https://openusd.org/release/spec_usdpreviewsurface.html#preview-surface),
-    # whereas Mitsuba's `normalmap` decodes its texture `t` as `2 * t - 1`.
-    scale = [0.5 * s for s in scale]
-    bias = [0.5 * b + 0.5 for b in bias]
-  if scale == [1.0] * 3 and bias == [0.0] * 3:
-    return texture
-  if texture['type'] == 'uniform':
-    return {'type': 'uniform', 'value': texture['value'] * scale[0] + bias[0]}
-  if texture['type'] == 'srgb':
-    return {
-        'type': 'srgb',
-        'color': tuple(
-            c * s + b for c, s, b in zip(texture['color'], scale, bias)
-        ),
-        'unbounded': True,
-    }
-  # Scale and bias are expression literals, which (unlike `srgb` constants) are
-  # not clamped to `[0, 1]` in spectral variants. Per-channel values need the
-  # `rgb()` color op, which is only reached by full images.
-  if len(set(scale)) == 1 and len(set(bias)) == 1:
-    expr = f'fma(in[0], {scale[0]!r}, {bias[0]!r})'
-  else:
-    terms = ', '.join(
-        f'fma(in[0].{c}, {s!r}, {b!r})' for c, s, b in zip('rgb', scale, bias)
-    )
-    expr = f'rgb({terms})'
-  return {'type': 'math', 'expr': expr, 'in0': texture}

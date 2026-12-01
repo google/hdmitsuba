@@ -167,7 +167,7 @@ class MitsubaHydraRenderEngine(bpy.types.HydraRenderEngine):
         "mitsuba:integrator:type": props.integrator_type,
         "mitsuba:seed": props.seed,
         "mitsuba:use_kernel_freezing": props.use_kernel_freezing,
-        "enableInteractive": True if is_viewport else sampling.use_progressive,
+        "enableInteractive": is_viewport or sampling.use_progressive,
     }
     if props.integrator_type in _DEPTH_INTEGRATORS:
       result["mitsuba:integrator:max_depth"] = props.max_depth

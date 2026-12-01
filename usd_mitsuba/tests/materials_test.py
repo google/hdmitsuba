@@ -172,7 +172,7 @@ def test_add_mitsuba_shader_as_usd_preview_surface(bsdf_dict):
   stage = Usd.Stage.CreateInMemory()
   prim_path = Sdf.Path('/test')
   shader = material_authoring.add_mitsuba_shader_as_usd_preview_surface(
-      stage, bsdf_dict, prim_path
+      stage, prim_path, bsdf_dict
   )
   assert shader is not None
 

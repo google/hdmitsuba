@@ -44,60 +44,12 @@ from usd_mitsuba import render_settings as render_settings_lib
 from usd_mitsuba import util
 
 
-def _convert_simple_shape(
-    prim: Usd.Prim,
-    time: Usd.TimeCode,
-    motion_interval: tuple[float, float],
-    sensor_bindings: Mapping[Sdf.Path, Usd.Prim],
-) -> dict[str, Any]:
-  """Handles a cube or plane prim and returns the Mitsuba shape dictionary."""
-  is_plane = prim.IsA(UsdGeom.Plane)
-  # Unlike the other implicit shapes, planes carry `doubleSided` through Hydra.
-  double_sided = (
-      UsdGeom.Plane(prim).GetDoubleSidedAttr().Get(time) if is_plane else False
-  )
-  bsdf, emitter, displacement, interior_medium = material.convert_material(
-      prim, double_sided, time
-  )
-  if displacement is not None:
-    shape_label = 'planes' if is_plane else 'cubes'
-    raise ValueError(
-        f'Displacement is not supported for {shape_label}. Please use a mesh.'
-    )
-
-  shape_dict = util.get_implicit_surface_parts(prim, time)['']
-  shape_dict['visibility'] = util.get_ray_visibility(prim, time)
-  if bsdf is not None:
-    shape_dict['bsdf'] = bsdf
-  if interior_medium is not None:
-    shape_dict['interior'] = interior_medium
-  if emitter is not None:
-    shape_dict['emitter'] = emitter
-  if sensor_prim := sensor_bindings.get(prim.GetPath()):
-    shape_dict['sensor'] = camera.usd_to_mitsuba(
-        UsdGeom.Camera(sensor_prim), time=time
-    )
-
-  # Emissive shapes and shapes with an attached surface sensor are never wrapped
-  # since Mitsuba does not support emitters or sensors on instances; like area
-  # lights, they render with their static transform.
-  prim_id = util.get_mitsuba_id(prim)
-  if 'emitter' in shape_dict or 'sensor' in shape_dict:
-    to_world = util.get_world_transform(prim, time)
-  else:
-    to_world = motion.sample_world_transform(
-        prim, time, motion_interval, uniform=True
-    )
-  if isinstance(to_world, mi.AnimatedTransform4f):
-    return motion.wrap_in_instance(prim_id, [shape_dict], to_world)
-  shape_dict['to_world'] = to_world @ shape_dict['to_world']
-  return {prim_id: shape_dict}
-
-
 def _supports_transform(
     part: dict[str, Any], to_world: mi.ScalarTransform4f, eps: float = 1e-4
 ) -> bool:
   """Returns whether `part` supports the object-to-world transform `to_world`."""
+  if part['type'] in ('cube', 'rectangle'):
+    return True
   cols = np.array((to_world @ part['to_world']).matrix, dtype=np.float64)[
       :3, :3
   ].T
@@ -118,26 +70,35 @@ def _convert_implicit_surface(
     sensor_bindings: Mapping[Sdf.Path, Usd.Prim],
     motion_interval: tuple[float, float],
 ) -> dict[str, Any]:
-  """Converts a sphere or cylinder prim to native Mitsuba shapes."""
+  """Converts a cube, plane, sphere, or cylinder prim to native Mitsuba shapes."""
   parts = util.get_implicit_surface_parts(prim, time)
 
+  # Unlike the other implicit shapes, planes carry `doubleSided` through Hydra.
+  double_sided = (
+      UsdGeom.Plane(prim).GetDoubleSidedAttr().Get(time)
+      if prim.IsA(UsdGeom.Plane)
+      else False
+  )
   bsdf, emitter, displacement, interior_medium = material.convert_material(
-      prim, time=time
+      prim, double_sided, time
   )
   if displacement is not None:
     raise ValueError(
         'Displacement is not supported for implicit surfaces. Please use a'
         ' mesh.'
     )
+  visibility = util.get_ray_visibility(prim, time)
   for i, part in enumerate(parts.values()):
-    part['visibility'] = util.get_ray_visibility(prim, time)
+    part['visibility'] = visibility
     if bsdf is not None:
       part['bsdf'] = bsdf
     if interior_medium is not None:
       part['interior'] = interior_medium
     if emitter is not None:
       part['emitter'] = (
-          emitter if i == 0 else material.convert_material(prim, time=time)[1]
+          emitter
+          if i == 0
+          else material.convert_material(prim, double_sided, time)[1]
       )
 
   first_part = next(iter(parts.values()))
@@ -225,7 +186,7 @@ _CATMULL_ROM_TO_BSPLINE = (
 
 
 def _catmull_rom_to_bspline(
-    points: mi.Float, counts: np.ndarray, pinned: bool
+    control_points: mi.Float, counts: np.ndarray, pinned: bool
 ) -> mi.Float:
   """Converts Catmull-Rom strands into disjoint 4-point B-spline segments."""
   first = -1 if pinned else 0
@@ -242,10 +203,12 @@ def _catmull_rom_to_bspline(
   )
   clamped = dr.clip(local, 0, dr.gather(mi.Int32, counts_dr, strand) - 1)
   anchor = dr.gather(mi.Int32, dr.prefix_sum(counts_dr), strand) + clamped
-  w = [dr.gather(mi.Vector4f, points, anchor[k]) for k in range(4)]
+  w = [dr.gather(mi.Vector4f, control_points, anchor[k]) for k in range(4)]
   if pinned:
     for k in (0, 3):
-      nb = dr.gather(mi.Vector4f, points, anchor[k] + clamped[k] - local[k])
+      nb = dr.gather(
+          mi.Vector4f, control_points, anchor[k] + clamped[k] - local[k]
+      )
       w[k] = 2.0 * w[k] - mi.Vector4f(nb.x, nb.y, nb.z, w[k].w)
   return dr.ravel((_CATMULL_ROM_TO_BSPLINE @ mi.Matrix4f(*w)).T)
 
@@ -269,10 +232,7 @@ def _convert_curves(
   world_mat = np.array(
       curve_prim.ComputeLocalToWorldTransform(time), dtype=np.float32
   )
-  ones = np.ones((curve_points.shape[0], 1), dtype=np.float32)
-  pts_homog = np.hstack([curve_points, ones])
-  pts_world_homog = pts_homog @ world_mat
-  curve_points = pts_world_homog[:, :3] / pts_world_homog[:, 3:4]
+  curve_points = curve_points @ world_mat[:3, :3] + world_mat[3, :3]
   bsdf, _, _, _ = material.convert_material(prim, time=time)
 
   world_scale = float(np.mean(np.linalg.norm(world_mat[:3, :3], axis=1)))
@@ -397,7 +357,7 @@ def _convert_render_settings(
   if aovs:
     aov_integrator: dict[str, Any] = {'type': 'aov', 'aovs': ','.join(aovs)}
     if render_color:
-      aov_integrator['integrator'] = dict(integrator_dict)
+      aov_integrator['integrator'] = integrator_dict
     integrator_dict = aov_integrator
 
   return integrator_dict
@@ -413,8 +373,8 @@ def convert_to_mitsuba(
 ) -> dict[str, Any]:
   """Converts a USD stage to a Mitsuba scene for rendering.
 
-  This function converts to a Mitsuba scene dictionary, which can be used to
-  can be modified further or loaded using `mi.load_dict`.
+  This function converts to a Mitsuba scene dictionary, which can be modified
+  further or loaded using `mi.load_dict`.
 
   Args:
     stage: The USD stage to convert.
@@ -465,16 +425,16 @@ def convert_to_mitsuba(
         and UsdGeom.Imageable(prim).ComputePurpose() not in purposes
     ):
       continue
-    mi_id = util.get_mitsuba_id(prim)
     if prim.IsA(UsdGeom.PointInstancer):
-      instancing.convert_point_instancer(
-          prim,
-          subdivision_level,
-          time,
-          mi_scene_dict,
-          sensor_bindings,
-          motion_interval,
-          purposes=purposes,
+      mi_scene_dict.update(
+          instancing.convert_point_instancer(
+              prim,
+              subdivision_level,
+              time,
+              sensor_bindings,
+              motion_interval,
+              purposes=purposes,
+          )
       )
     elif prim.IsA(UsdGeom.Mesh):
       mi_scene_dict.update(
@@ -486,12 +446,10 @@ def convert_to_mitsuba(
               motion_interval=motion_interval,
           )
       )
-    elif prim.IsA(UsdGeom.Cube) or prim.IsA(UsdGeom.Plane):
-      mi_scene_dict.update(
-          _convert_simple_shape(prim, time, motion_interval, sensor_bindings)
-      )
     elif (
-        prim.IsA(UsdGeom.Sphere)
+        prim.IsA(UsdGeom.Cube)
+        or prim.IsA(UsdGeom.Plane)
+        or prim.IsA(UsdGeom.Sphere)
         or prim.IsA(UsdGeom.Cylinder)
         or prim.IsA(UsdGeom.Cylinder_1)
     ):
@@ -505,15 +463,19 @@ def convert_to_mitsuba(
     elif prim.IsA(UsdGeom.Camera):
       # A sensor bound to a shape is emitted as part of that shape.
       if camera.get_target_shape_path(prim) is None:
-        mi_scene_dict[mi_id] = camera.usd_to_mitsuba(
+        mi_scene_dict[util.get_mitsuba_id(prim)] = camera.usd_to_mitsuba(
             UsdGeom.Camera(prim), time=time
         )
     elif prim.IsA(UsdLux.NonboundableLightBase) or prim.IsA(
         UsdLux.BoundableLightBase
     ):
-      mi_scene_dict[mi_id] = light.convert_light(prim, time, motion_interval)
+      mi_scene_dict[util.get_mitsuba_id(prim)] = light.convert_light(
+          prim, time, motion_interval
+      )
     elif prim.IsA(UsdGeom.Curves):
-      mi_scene_dict[mi_id] = _convert_curves(prim, time, sensor_bindings)
+      mi_scene_dict[util.get_mitsuba_id(prim)] = _convert_curves(
+          prim, time, sensor_bindings
+      )
     elif prim.IsA(UsdVol.ParticleField3DGaussianSplat):
       mi_scene_dict.update(
           gaussian_splatting.convert_gaussian_splats(prim, time)

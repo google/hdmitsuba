@@ -111,7 +111,7 @@ def convert_mesh(
   level_primvar = UsdGeom.PrimvarsAPI(prim).GetPrimvar(
       'mitsuba:subdivision_level'
   )
-  if level_primvar and (level := level_primvar.Get()) is not None:
+  if level_primvar and (level := level_primvar.Get(time)) is not None:
     subdivision_level = level
 
   mesh_data = hdmitsuba_ext.extract_mesh_data(stage, path, time)
@@ -192,11 +192,12 @@ def convert_mesh(
           mesh_data.material_ids, subprims, materials
       )
   }
+  visibility = util.get_ray_visibility(prim, time)
   converted_meshes = {}
   for i, sub in enumerate(sub_meshes):
     subprim, mat = materials_by_id[sub.material_id]
     props = mi.Properties()
-    props['visibility'] = util.get_ray_visibility(prim, time)
+    props['visibility'] = visibility
     if mat.bsdf is not None:
       props['bsdf'] = mat.bsdf
     if mat.interior_medium is not None:
