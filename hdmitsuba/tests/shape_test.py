@@ -174,15 +174,13 @@ def test_modify_points():
   points *= 1.3
   mesh.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(points))
 
-  image_modified = engine.render()['color']
-  test_helpers.write_image(image_modified, 'test_modify_points_modified.png')
+  image_modified, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_modify_points_modified',
+      atol=0.05,
+      engine=engine,
+  )
   assert np.mean(np.abs(image_modified[..., :3] - image[..., :3])) > 0.02
-
-  engine_new = usd_render.RenderEngine(stage)
-  engine_new.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
-  image_modified_2 = engine_new.render()['color']
-  test_helpers.write_image(image_modified_2, 'test_modify_points_new.png')
-  # np.testing.assert_allclose(image_modified, image_modified_2, atol=0.05)
 
 
 def test_visibility():
@@ -312,7 +310,8 @@ def test_curve_width_world_scale():
       atol=0.05,
   )
 
-  stage_scaled = Usd.Stage.Open(
+  stage_scaled = Usd.Stage.CreateInMemory()
+  stage_scaled.GetRootLayer().subLayerPaths.append(
       f'{test_helpers.TEST_ASSETS_PATH}/shapes/curve.usda'
   )
   test_helpers.create_render_settings(stage_scaled, resolution=(128, 128))

@@ -45,7 +45,6 @@
 #include <pxr/imaging/hd/renderBuffer.h>
 #include <pxr/imaging/hd/renderDelegate.h>
 #include <pxr/imaging/hd/renderIndex.h>
-#include <pxr/imaging/hd/rendererPlugin.h>
 #include <pxr/imaging/hd/rendererPluginRegistry.h>
 #include <pxr/imaging/hd/repr.h>
 #include <pxr/imaging/hd/rprimCollection.h>
@@ -496,14 +495,13 @@ void RenderEngine::Configure(
     render_buffer_ids_.clear();
 
     // Create render delegate, scene index chain, and params delegate.
-    renderer_plugin_ =
-        HdRendererPluginRegistry::GetInstance().GetRendererPlugin(
-            hydra_delegate_id);
-    if (!renderer_plugin_) {
-      throw std::runtime_error(absl::StrCat("Failed to get renderer plugin: ",
-                                            hydra_delegate_id.GetText()));
+    render_delegate_ =
+        HdRendererPluginRegistry::GetInstance().CreateRenderDelegate(
+            hydra_delegate_id, delegate_overrides);
+    if (!render_delegate_) {
+      throw std::runtime_error(absl::StrCat(
+          "Failed to create render delegate: ", hydra_delegate_id.GetText()));
     }
-    render_delegate_ = renderer_plugin_->CreateDelegate(delegate_overrides);
 
     render_index_.reset(
         HdRenderIndex::New(render_delegate_.Get(), HdDriverVector{}));

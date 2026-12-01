@@ -22,16 +22,12 @@ import os
 
 import drjit as dr
 import mitsuba as mi
-import numpy as np
-from pxr import Sdf
 from pxr import Tf
 from pxr import Trace
 from pxr import Usd
-from pxr import UsdRender
 
 import usd_render
 
-_RENDER_SETTINGS_PATH = '/renderSettings'
 _DEFAULT_FRAME = 'default'
 
 
@@ -160,19 +156,17 @@ def main() -> None:
 
   args = parser.parse_args()
 
-  if args.drjit_log:
-    log_level = getattr(dr.LogLevel, args.drjit_log.capitalize(), None)
+  for name, log_enum, set_log_level, level_name in (
+      ('Dr.Jit', dr.LogLevel, dr.set_log_level, args.drjit_log),
+      ('Mitsuba', mi.LogLevel, mi.set_log_level, args.mitsuba_log),
+  ):
+    if not level_name:
+      continue
+    log_level = getattr(log_enum, level_name.capitalize(), None)
     if log_level is not None:
-      dr.set_log_level(log_level)
+      set_log_level(log_level)
     else:
-      Tf.Warn(f'Unknown Dr.Jit log level: {args.drjit_log}')
-
-  if args.mitsuba_log:
-    log_level = getattr(mi.LogLevel, args.mitsuba_log.capitalize(), None)
-    if log_level is not None:
-      mi.set_log_level(log_level)
-    else:
-      Tf.Warn(f'Unknown Mitsuba log level: {args.mitsuba_log}')
+      Tf.Warn(f'Unknown {name} log level: {level_name}')
 
   if args.profile:
     Trace.Collector().enabled = True
@@ -180,22 +174,9 @@ def main() -> None:
 
   mi.set_variant(args.variant)
 
-  renderer = args.renderer
-  extension = args.extension
+  stage = Usd.Stage.Open(args.scene)
 
-  scene_path = args.scene
-  scene_name = os.path.splitext(os.path.basename(scene_path))[0]
-  stage = Usd.Stage.Open(scene_path)
-  camera_path = args.camera_path
-  render_settings = UsdRender.Settings.Define(stage, _RENDER_SETTINGS_PATH)
-  render_settings.GetPrim().CreateAttribute(
-      'mitsuba:variant', Sdf.ValueTypeNames.String
-  ).Set(mi.variant())
-  stage.SetMetadata(
-      UsdRender.Tokens.renderSettingsPrimPath, _RENDER_SETTINGS_PATH
-  )
-
-  overrides = {}
+  overrides: dict[str, object] = {'mitsuba:variant': mi.variant()}
   if args.spp is not None:
     overrides['mitsuba:sampler:sample_count'] = args.spp
   if args.seed is not None:
@@ -203,9 +184,9 @@ def main() -> None:
 
   engine = usd_render.RenderEngine(stage)
   engine.configure(
-      hydra_delegate_id=renderer,
+      hydra_delegate_id=args.renderer,
       width=args.width,
-      camera_path=camera_path,
+      camera_path=args.camera_path,
       overrides=overrides,
   )
   time_code = _resolve_time_code(stage, args.frame)
@@ -214,11 +195,10 @@ def main() -> None:
 
   dr.sync_thread()
   image = outputs['color']
-  print(image.shape)
-  print(np.max(image))
   output_path = args.output
   if not output_path:
-    output_path = f'/tmp/{scene_name}_{renderer}.{extension}'
+    scene_name = os.path.splitext(os.path.basename(args.scene))[0]
+    output_path = f'/tmp/{scene_name}_{args.renderer}.{args.extension}'
 
   os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
   ext = os.path.splitext(output_path)[1].lower().lstrip('.')

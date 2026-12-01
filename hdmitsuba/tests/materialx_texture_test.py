@@ -620,6 +620,7 @@ def test_geomprop_alias_nodes(
   si.dp_dv = mi.Vector3f(0.0, -1.0, 0.0)
   si.uv = mi.Point2f(0.25, 0.75)
 
+  capfd.readouterr()
   for node_id, prop, channels, expected, warn in (
       ('ND_geompropvalue_vector3', 'Pworld', 3, (0.2, 0.4, 0.6), None),
       ('ND_geompropvalue_vector3', 'Nworld', 3, (0.0, 0.0, 1.0), None),
