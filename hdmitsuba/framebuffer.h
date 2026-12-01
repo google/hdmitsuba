@@ -38,6 +38,34 @@
 
 PXR_NAMESPACE_OPEN_SCOPE
 
+namespace detail {
+
+struct CropRect {
+  size_t x;
+  size_t y;
+  size_t w;
+  size_t h;
+};
+
+inline CropRect ResolveCropRect(const std::optional<GfRect2i>& crop_window,
+                                size_t dst_width, size_t dst_height) {
+  if (crop_window.has_value()) {
+    return {static_cast<size_t>(crop_window->GetMinX()),
+            static_cast<size_t>(crop_window->GetMinY()),
+            static_cast<size_t>(crop_window->GetWidth()),
+            static_cast<size_t>(crop_window->GetHeight())};
+  }
+  return {0, 0, dst_width, dst_height};
+}
+
+inline bool IsLuminanceToColor(int src_channels, int dst_channels,
+                               bool is_int = false) {
+  return !is_int && (src_channels == 1 || src_channels == 2) &&
+         (dst_channels == 3 || dst_channels == 4);
+}
+
+}  // namespace detail
+
 // Copies data from a host float buffer (backed by a Mitsuba Tensor) to a Hydra
 // Render Buffer.
 template <typename TensorT>
@@ -50,9 +78,8 @@ void CopyFromHostToRenderBuffer(
     return;
   }
   int dst_channels = HdGetComponentCount(render_buffer->GetFormat());
-  const bool is_luminance_to_color = !is_int &&
-                                     (channels == 1 || channels == 2) &&
-                                     (dst_channels == 3 || dst_channels == 4);
+  const bool is_luminance_to_color =
+      detail::IsLuminanceToColor(channels, dst_channels, is_int);
   // Supports matching channel counts, RGB <-> RGBA (pad/drop alpha), and
   // luminance/luminance-alpha (Y/YA) broadcast into RGB/RGBA color buffers.
   if (!TF_VERIFY(
@@ -67,16 +94,8 @@ void CopyFromHostToRenderBuffer(
   size_t dst_height = render_buffer->GetHeight();
   size_t src_channels = tensor.shape()[2];
 
-  size_t crop_x = 0;
-  size_t crop_y = 0;
-  size_t crop_w = dst_width;
-  size_t crop_h = dst_height;
-  if (crop_window.has_value()) {
-    crop_x = crop_window->GetMinX();
-    crop_y = crop_window->GetMinY();
-    crop_w = crop_window->GetWidth();
-    crop_h = crop_window->GetHeight();
-  }
+  const auto [crop_x, crop_y, crop_w, crop_h] =
+      detail::ResolveCropRect(crop_window, dst_width, dst_height);
 
   if (crop_w != tensor.shape()[1] || crop_h != tensor.shape()[0]) {
     TF_FATAL_ERROR(
@@ -88,7 +107,6 @@ void CopyFromHostToRenderBuffer(
                            crop_h != dst_height);
   void* dst_ptr = render_buffer->PrepareHostBuffer(/*zero_fill=*/is_cropped);
   if (!dst_ptr) {
-    render_buffer->SetConverged(true);
     return;
   }
 
@@ -176,17 +194,6 @@ void CopyFromHostToRenderBuffer(
       }
     }
   }
-  render_buffer->SetConverged(true);
-}
-
-// Copies data from a Mitsuba Tensor to a Hydra Render Buffer (Scalar/CPU path).
-template <typename TensorT>
-void ScalarCopyToRenderBuffer(
-    HdMitsubaRenderBuffer* render_buffer, const TensorT& tensor, int src_offset,
-    int channels, bool is_int,
-    const std::optional<GfRect2i>& crop_window = std::nullopt) {
-  CopyFromHostToRenderBuffer(render_buffer, tensor.array().data(), tensor,
-                             src_offset, channels, is_int, crop_window);
 }
 
 struct CopyDestination {
@@ -221,13 +228,8 @@ void PerformBatchedCopy(
       return;
     }
 
-    size_t crop_x = 0, crop_y = 0, crop_w = dst_width, crop_h = dst_height;
-    if (crop_window.has_value()) {
-      crop_x = crop_window->GetMinX();
-      crop_y = crop_window->GetMinY();
-      crop_w = crop_window->GetWidth();
-      crop_h = crop_window->GetHeight();
-    }
+    const auto [crop_x, crop_y, crop_w, crop_h] =
+        detail::ResolveCropRect(crop_window, dst_width, dst_height);
 
     const uint32_t src_channels = static_cast<uint32_t>(tensor.shape()[2]);
     auto op_u32 = [](size_t v) {
@@ -325,8 +327,7 @@ void PerformBatchedCopy(
                         : (dest.channels >= 4 ? read_src(src_off + 3u)
                                               : padded_alpha);
         }
-      } else if ((dest.channels == 1 || dest.channels == 2) &&
-                 (dst_channels == 3 || dst_channels == 4)) {
+      } else if (detail::IsLuminanceToColor(dest.channels, dst_channels)) {
         vals[0] = vals[1] = vals[2] = read_src(src_off);
         if (dst_channels == 4) {
           vals[3] = dest.channels == 2 ? read_src(src_off + 1u) : padded_alpha;
@@ -362,10 +363,6 @@ void PerformBatchedCopy(
           output.array);
     }
     dr::sync_thread();
-
-    for (const auto& output : device_outputs) {
-      output.buffer->SetConverged(true);
-    }
   } else {
     if constexpr (dr::is_jit_v<Float>) {
       dr::schedule(tensor.array());

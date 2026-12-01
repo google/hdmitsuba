@@ -15,6 +15,7 @@
 #include <memory>
 #include <utility>
 
+#include <absl/base/no_destructor.h>
 #include <pxr/base/tf/staticTokens.h>
 #include <pxr/base/tf/token.h>
 #include <pxr/pxr.h>
@@ -43,7 +44,7 @@ class SdrMitsubaParserPlugin : public SdrParserPlugin {
   }
 
   const SdrTokenVec& GetDiscoveryTypes() const override {
-    static const SdrTokenVec* ret = new SdrTokenVec{_tokens->mitsuba};
+    static const absl::NoDestructor<SdrTokenVec> ret({_tokens->mitsuba});
     return *ret;
   }
 

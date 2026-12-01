@@ -125,8 +125,6 @@ namespace dr = drjit;
 
 namespace {
 
-constexpr size_t kDefaultSampleCount = 128;
-
 // Serializes Mitsuba/Dr.Jit runtime access across distinct SceneModel
 // instances (e.g. a host viewport and a background material-preview or final
 // render delegate). Dr.Jit's pointer registry (`jit_registry_*`) is
@@ -154,9 +152,8 @@ void FlushJit() {
 }
 
 template <typename T>
-std::optional<T> GetSetting(const VtDictionary& settings,
-                            const std::string& key) {
-  auto it = settings.find(key);
+std::optional<T> GetSetting(const VtDictionary& settings, const TfToken& key) {
+  auto it = settings.find(key.GetString());
   if (it == settings.end() || it->second.IsEmpty()) {
     return std::nullopt;
   }
@@ -182,7 +179,7 @@ std::optional<T> GetSetting(const VtDictionary& settings,
     }
   }
   TF_WARN("Type mismatch for render setting '%s': expected %s, got %s",
-          key.c_str(), TfType::Find<T>().GetTypeName().c_str(),
+          key.GetText(), TfType::Find<T>().GetTypeName().c_str(),
           it->second.GetTypeName().c_str());
   return std::nullopt;
 }
@@ -347,8 +344,6 @@ class SceneModel final : public SceneManager {
     }
   }
 
-  ref<BSDF> DefaultBsdf() { return default_bsdf_; }
-
   static const VtValue& PrimvarValue(const VtValue& v) { return v; }
   static const VtValue& PrimvarValue(const PrimvarState& s) { return s.value; }
 
@@ -394,7 +389,7 @@ class SceneModel final : public SceneManager {
         return inserted_it->second;
       }
     }
-    return is_emitter ? emitter_default_bsdf_ : DefaultBsdf();
+    return is_emitter ? emitter_default_bsdf_ : default_bsdf_;
   }
 
   // Returns the primvars that `material_id` reads as mesh attributes.
@@ -460,7 +455,7 @@ class SceneModel final : public SceneManager {
   void SyncCurves(CurveSpec spec) override {
     TF_DEBUG(HDMITSUBA_SYNC).Msg("SyncCurves: %s\n", spec.id.GetText());
     absl::MutexLock lock(state_mutex_);
-    curve_specs_[spec.id] = std::move(spec);
+    UpsertSpec(curve_specs_, std::move(spec));
     has_pending_commits_ = true;
     reset_progressive_ = true;
   }
@@ -552,19 +547,6 @@ class SceneModel final : public SceneManager {
   void SetAovBindings(
       const HdRenderPass* render_pass,
       const HdRenderPassAovBindingVector& aov_bindings) override {
-    if (aov_bindings.empty()) {
-      absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
-      absl::MutexLock state_lock(state_mutex_);
-      absl::MutexLock aov_lock(aov_states_mutex_);
-      if (auto it = pass_aov_states_.find(render_pass);
-          it != pass_aov_states_.end()) {
-        if (it->second.aov_integrator && frozen_render_)
-          frozen_render_->Clear();
-        pass_aov_states_.erase(it);
-      }
-      return;
-    }
-
     RenderPassState pass_state;
     pass_state.aov_requests.reserve(aov_bindings.size());
     std::vector<std::string> aov_strings;
@@ -580,14 +562,14 @@ class SceneModel final : public SceneManager {
         pass_state.color_buffer = buf;
       } else {
         pass_state.aov_requests.push_back(
-            {spec->mitsuba_aov, buf, spec->channels});
+            {spec->mitsuba_aov, buf,
+             static_cast<int>(HdGetComponentCount(spec->format))});
         aov_strings.push_back(spec->mitsuba_aov);
       }
     }
     pass_state.aov_integrator_keys = absl::StrJoin(aov_strings, ",");
     absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
     absl::MutexLock state_lock(state_mutex_);
-    absl::MutexLock aov_lock(aov_states_mutex_);
     reset_progressive_ = true;
     RenderPassState& existing = pass_aov_states_[render_pass];
     if (existing.aov_integrator) {
@@ -605,7 +587,6 @@ class SceneModel final : public SceneManager {
               const TfTokenVector& render_tags) override {
     absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
     absl::MutexLock state_lock(state_mutex_);
-    absl::MutexLock aov_lock(aov_states_mutex_);
     const bool denoise_dirty = std::exchange(denoise_dirty_, false);
     NewJitScope<Float>();
     auto pass_it = pass_aov_states_.find(render_pass);
@@ -660,10 +641,8 @@ class SceneModel final : public SceneManager {
     if (sensor != last_sensor_) {
       last_sensor_ = sensor;
       reset_progressive_ = true;
-      if constexpr (dr::is_jit_v<Float>) {
-        if (frozen_render_) {
-          frozen_render_->Clear();
-        }
+      if (frozen_render_) {
+        frozen_render_->Clear();
       }
     }
 
@@ -762,6 +741,14 @@ class SceneModel final : public SceneManager {
                   1.0f / static_cast<float>(current_progressive_sample_)),
           accum_buffer_.shape());
     };
+    auto set_converged = [&](bool converged) {
+      if (pass_state.color_buffer) {
+        pass_state.color_buffer->SetConverged(converged);
+      }
+      for (auto& req : pass_state.aov_requests) {
+        req.buffer->SetConverged(converged);
+      }
+    };
     TensorXf display_result;
     if (samples_to_render > 0) {
       // 3. Render a chunk of samples
@@ -826,21 +813,14 @@ class SceneModel final : public SceneManager {
       display_result = average_accum();
     } else {
       // Already converged, ensure buffers are marked as converged.
-      bool converged = true;
-      if (pass_state.color_buffer) {
-        pass_state.color_buffer->SetConverged(converged);
-      }
-      for (auto& req : pass_state.aov_requests) {
-        req.buffer->SetConverged(converged);
-      }
+      set_converged(true);
       return;
     }
 
     // 5. Copy the data to the output render buffers.
     size_t base_channels = sensor->film()->base_channels().size();
     size_t aov_start_channel =
-        base_channels +
-        (integrator_ ? integrator_->aov_names(sensor->film()).size() : 0);
+        base_channels + integrator_->aov_names(sensor->film()).size();
     TensorXf denoised_rgb_tensor;
     if (denoise_ && pass_state.color_buffer && base_channels >= 3) {
       denoised_rgb_tensor =
@@ -868,7 +848,8 @@ class SceneModel final : public SceneManager {
                      static_cast<size_t>(req.channel_count), total_channels)) {
         return;
       }
-      bool is_int = absl::StrContains(req.mitsuba_name, "_index");
+      const bool is_int =
+          HdGetComponentFormat(req.buffer->GetFormat()) == HdFormatInt32;
       destinations_.push_back({req.buffer, static_cast<int>(current_offset),
                                req.channel_count, is_int});
       current_offset += req.channel_count;
@@ -877,15 +858,9 @@ class SceneModel final : public SceneManager {
                               denoised_rgb);
 
     // 6. Set convergence status
-    bool converged =
-        !progressive_rendering_ ||
-        (current_progressive_sample_ >= static_cast<int>(sample_count_));
-    if (pass_state.color_buffer) {
-      pass_state.color_buffer->SetConverged(converged);
-    }
-    for (auto& req : pass_state.aov_requests) {
-      req.buffer->SetConverged(converged);
-    }
+    set_converged(!progressive_rendering_ ||
+                  current_progressive_sample_ >=
+                      static_cast<int>(sample_count_));
   }
 
   bool IsConverged() const override {
@@ -907,11 +882,11 @@ class SceneModel final : public SceneManager {
       const VtDictionary& namespaced_settings) override {
     absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
     absl::MutexLock state_lock(state_mutex_);
-    absl::MutexLock aov_lock(aov_states_mutex_);
-    interactive_samples_per_pass_ =
-        std::max(1, GetSetting<int>(namespaced_settings,
-                                    "mitsuba:interactive_samples_per_pass")
-                        .value_or(1));
+    interactive_samples_per_pass_ = std::max(
+        1, GetSetting<int>(
+               namespaced_settings,
+               HdMitsubaRenderSettingsTokens->interactive_samples_per_pass)
+               .value_or(1));
     PluginSpecNode integrator_spec = ParsePluginSpec(
         namespaced_settings, "mitsuba:integrator:", /*default_type=*/"path");
     const bool has_hide_emitters =
@@ -950,20 +925,23 @@ class SceneModel final : public SceneManager {
     }
     const size_t clamped_samples = static_cast<size_t>(std::max<int64_t>(
         0,
-        GetSetting<int64_t>(namespaced_settings, "mitsuba:sampler:sample_count")
+        GetSetting<int64_t>(namespaced_settings,
+                            HdMitsubaRenderSettingsTokens->sampler_sample_count)
             .value_or(static_cast<int64_t>(kDefaultSampleCount))));
     if (clamped_samples != sample_count_) {
       sample_count_ = clamped_samples;
       reset_progressive_ = true;
     }
     const uint32_t new_seed = static_cast<uint32_t>(
-        GetSetting<int64_t>(namespaced_settings, "mitsuba:seed").value_or(0));
+        GetSetting<int64_t>(namespaced_settings,
+                            HdMitsubaRenderSettingsTokens->seed)
+            .value_or(0));
     if (new_seed != seed_) {
       seed_ = new_seed;
       reset_progressive_ = true;
     }
-    auto progressive =
-        GetSetting<bool>(namespaced_settings, "enableInteractive");
+    auto progressive = GetSetting<bool>(
+        namespaced_settings, HdRenderSettingsTokens->enableInteractive);
     if (progressive.has_value()) {
       if (*progressive != progressive_rendering_) {
         progressive_rendering_ = *progressive;
@@ -974,7 +952,8 @@ class SceneModel final : public SceneManager {
       }
     }
     auto enabled =
-        GetSetting<bool>(namespaced_settings, "mitsuba:use_kernel_freezing");
+        GetSetting<bool>(namespaced_settings,
+                         HdMitsubaRenderSettingsTokens->use_kernel_freezing);
     if (enabled.has_value()) {
       TF_DEBUG(HDMITSUBA_LIFECYCLE)
           .Msg("Kernel freezing setting: %d\n", *enabled);
@@ -991,7 +970,8 @@ class SceneModel final : public SceneManager {
       }
     }
     const bool new_denoise =
-        GetSetting<bool>(namespaced_settings, "mitsuba:denoise")
+        GetSetting<bool>(namespaced_settings,
+                         HdMitsubaRenderSettingsTokens->denoise)
             .value_or(false);
     if (new_denoise != denoise_) {
       denoise_ = new_denoise;
@@ -1062,11 +1042,11 @@ class SceneModel final : public SceneManager {
         for (const auto& mat_id : spec.geometry.material_ids) {
           apply_material_dirty(mat_id, spec, needs_bsdf_update);
         }
-        if (sensor_binding_dirty_.contains(spec.id)) {
-          spec.needs_rebuild = true;
-        }
       } else if constexpr (std::is_same_v<SpecType, CurveSpec>) {
         apply_material_dirty(spec.material_id, spec, needs_bsdf_update);
+      }
+      if constexpr (std::is_same_v<SpecType, MeshSpec> ||
+                    std::is_same_v<SpecType, CurveSpec>) {
         if (sensor_binding_dirty_.contains(spec.id)) {
           spec.needs_rebuild = true;
         }
@@ -1175,6 +1155,17 @@ class SceneModel final : public SceneManager {
     }
   }
 
+  mitsuba::ref<Sensor> BuildSensor(const CameraSpec& spec) const {
+    // Denoisers require the uncorrelated pixel noise of the box filter, and
+    // progressive multi-pass accumulation requires `independent` so structured
+    // samplers (`stratified`, `multijitter`, `orthogonal`) do not collapse
+    // per-pass small sample counts into biased grids.
+    const PluginSpecNode effective_sampler =
+        progressive_rendering_ ? PluginSpecNode("independent") : sampler_spec_;
+    return PrimTranslator::BuildSensor(spec, progressive_rendering_ || denoise_,
+                                       effective_sampler);
+  }
+
   bool CommitCameras() {
     bool rebuild =
         ParallelCommit<decltype(camera_specs_), mitsuba::ref<Sensor>>(
@@ -1185,17 +1176,7 @@ class SceneModel final : public SceneManager {
                 return;
               }
               if (spec->needs_rebuild) {
-                // Denoisers require the uncorrelated pixel noise of the box
-                // filter, and progressive multi-pass accumulation requires
-                // `independent` so structured samplers (`stratified`,
-                // `multijitter`, `orthogonal`) do not collapse per-pass small
-                // sample counts into biased grids.
-                const bool use_box_filter = progressive_rendering_ || denoise_;
-                const PluginSpecNode effective_sampler =
-                    progressive_rendering_ ? PluginSpecNode("independent")
-                                           : sampler_spec_;
-                res = PrimTranslator::BuildSensor(*spec, use_box_filter,
-                                                  effective_sampler);
+                res = BuildSensor(*spec);
               } else if (spec->dirty_bits != 0) {
                 auto it = sensors_.find(spec->id);
                 if (!TF_VERIFY(it != sensors_.end(),
@@ -1226,18 +1207,12 @@ class SceneModel final : public SceneManager {
     if (sens_it == shape_sensors_.end()) {
       return nullptr;
     }
-    const PluginSpecNode effective_sampler =
-        progressive_rendering_ ? PluginSpecNode("independent") : sampler_spec_;
-    return PrimTranslator::BuildSensor(camera_specs_.at(sens_it->second),
-                                       progressive_rendering_ || denoise_,
-                                       effective_sampler);
+    return BuildSensor(camera_specs_.at(sens_it->second));
   }
 
   struct EmitterSensorPair {
     mitsuba::ref<Object> mesh_emitter = nullptr;
-    Object* emitter_ptr = nullptr;
     mitsuba::ref<Sensor> mesh_sensor = nullptr;
-    Object* sensor_ptr = nullptr;
   };
 
   EmitterSensorPair ResolveEmitterAndSensor(
@@ -1246,22 +1221,19 @@ class SceneModel final : public SceneManager {
     EmitterSensorPair pair;
     if (emitter_spec.has_value()) {
       pair.mesh_emitter = PrimTranslator::CreateAreaEmitter(*emitter_spec);
-      pair.emitter_ptr = pair.mesh_emitter.get();
     }
-    if (pair.emitter_ptr == nullptr) {
+    if (!pair.mesh_emitter) {
       auto emitter_it = material_emitters_.find(material_id);
       if (emitter_it != material_emitters_.end()) {
         pair.mesh_emitter =
             CreateMaterialEmitter(emitter_it->second, double_sided,
                                   mitsuba::Emitter<Float, Spectrum>::Variant);
-        pair.emitter_ptr = pair.mesh_emitter.get();
       }
     }
     // A Mitsuba sensor can only be attached to one shape, so like the area
     // emitter above, every (re)built mesh gets a fresh one.
     if (attach_sensor) {
       pair.mesh_sensor = ResolveShapeSensor(shape_id);
-      pair.sensor_ptr = pair.mesh_sensor.get();
     }
     return pair;
   }
@@ -1406,8 +1378,8 @@ class SceneModel final : public SceneManager {
         auto env = ResolveEmitterAndSensor(spec.emitter_spec, material_id,
                                            spec.id, spec.double_sided,
                                            /*attach_sensor=*/i == 0);
-        if (env.emitter_ptr) props.set("emitter", env.emitter_ptr);
-        if (env.sensor_ptr) props.set("sensor", env.sensor_ptr);
+        if (env.mesh_emitter) props.set("emitter", env.mesh_emitter.get());
+        if (env.mesh_sensor) props.set("sensor", env.mesh_sensor.get());
       }
       auto shape = PluginManager::instance()->create_object<Shape>(props);
       shape->set_id(parts[i].id);
@@ -1480,12 +1452,13 @@ class SceneModel final : public SceneManager {
                                         /*attach_sensor=*/i == 0);
         }
         ref<BSDF> bsdf = ResolveBsdf(sub_mesh.material_id, sub_mesh.primvars,
-                                     env.emitter_ptr != nullptr);
+                                     env.mesh_emitter != nullptr);
         Object* interior_medium = ResolveInteriorMedium(sub_mesh.material_id);
         auto mesh = PrimTranslator::BuildMesh(
             sub_mesh.id, sub_mesh.triangles, sub_mesh.primvars,
             ResolveMeshAttributes(sub_mesh.material_id), bsdf.get(),
-            env.emitter_ptr, env.sensor_ptr, spec.visibility, interior_medium);
+            env.mesh_emitter.get(), env.mesh_sensor.get(), spec.visibility,
+            interior_medium);
         if (mesh) {
           res.meshes.push_back(mesh);
         }
@@ -1559,16 +1532,14 @@ class SceneModel final : public SceneManager {
     }
   }
 
-  bool MergeNonInstancedMesh(CommittedMesh& res,
-                             const std::string& /*id_str*/) {
+  void MergeNonInstancedMesh(CommittedMesh& res) {
     for (auto& mesh : res.meshes) {
       shapes_[mesh->id()] = mesh;
     }
-    return true;  // Rebuild scene
   }
 
-  bool MergeInstancedMesh(CommittedMesh& res, const std::string& id_str) {
-    if (res.meshes.empty()) return true;
+  void MergeInstancedMesh(CommittedMesh& res, const std::string& id_str) {
+    if (res.meshes.empty()) return;
     for (auto& mesh : res.meshes) {
       shapes_[absl::StrCat(kProtoPrefix, mesh->id())] = mesh;
     }
@@ -1576,7 +1547,6 @@ class SceneModel final : public SceneManager {
     for (size_t i = 0; i < res.instances.size(); ++i) {
       shapes_[absl::StrCat(kInstancePrefix, id_str, "_", i)] = res.instances[i];
     }
-    return true;  // Rebuild scene
   }
 
   bool HasEmitter(const MeshSpec& spec) const {
@@ -1662,14 +1632,14 @@ class SceneModel final : public SceneManager {
       const MeshSpec* spec = work_items[i].spec;
 
       if (spec->needs_rebuild) {
-        std::string id_str = spec->id.GetAsString();
         // Clean up old shapes
         EraseShapeObjects(spec->id);
         if (!spec->instance_transforms.empty()) {
-          rebuild |= MergeInstancedMesh(results[i], id_str);
+          MergeInstancedMesh(results[i], spec->id.GetAsString());
         } else {
-          rebuild |= MergeNonInstancedMesh(results[i], id_str);
+          MergeNonInstancedMesh(results[i]);
         }
+        rebuild = true;
       }
       pending_specs[i]->MarkClean();
     }
@@ -1682,7 +1652,7 @@ class SceneModel final : public SceneManager {
         [&](CurveSpec* spec, mitsuba::ref<Shape>& res) {
           auto bsdf_it = bsdfs_.find(spec->material_id);
           ref<BSDF> bsdf =
-              bsdf_it != bsdfs_.end() ? bsdf_it->second : DefaultBsdf();
+              bsdf_it != bsdfs_.end() ? bsdf_it->second : default_bsdf_;
 
           if (spec->needs_rebuild) {
             mitsuba::ref<Sensor> curve_sensor = ResolveShapeSensor(spec->id);
@@ -1917,7 +1887,6 @@ class SceneModel final : public SceneManager {
   absl::flat_hash_set<SdfPath, SdfPath::Hash> excluded_rprims_;
 
   absl::Mutex state_mutex_;
-  absl::Mutex aov_states_mutex_;
 
   absl::flat_hash_map<SdfPath, uint32_t, SdfPath::Hash> material_dirty_flags_;
   absl::flat_hash_set<SdfPath, SdfPath::Hash> sensor_binding_dirty_;
@@ -2130,11 +2099,12 @@ class SceneModel final : public SceneManager {
 };
 
 template <typename Float, typename Spectrum>
-SceneManager* CreateSceneManagerImpl() {
-  return new SceneModel<Float, Spectrum>();
+std::unique_ptr<SceneManager> CreateSceneManagerImpl() {
+  return std::make_unique<SceneModel<Float, Spectrum>>();
 }
 
-SceneManager* SceneManager::CreateSceneManager(const std::string& variant) {
+std::unique_ptr<SceneManager> SceneManager::CreateSceneManager(
+    const std::string& variant) {
   return MI_INVOKE_VARIANT(variant, CreateSceneManagerImpl);
 }
 

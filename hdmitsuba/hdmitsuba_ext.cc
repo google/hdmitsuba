@@ -49,7 +49,9 @@
 #include <pxr/usd/usdGeom/mesh.h>
 #include <pxr/usd/usdGeom/primvarsAPI.h>
 #include <pxr/usd/usdGeom/subset.h>
+#include <pxr/usd/usdGeom/tokens.h>
 #include <pxr/usd/usdGeom/xformCache.h>
+#include <pxr/usd/usdShade/tokens.h>
 #include <pxr/usd/usdSkel/animQuery.h>
 #include <pxr/usd/usdSkel/bindingAPI.h>
 #include <pxr/usd/usdSkel/blendShapeQuery.h>
@@ -77,6 +79,14 @@ NANOBIND_BOOST_CASTER(pxr::GfMatrix4d, "Gf.Matrix4d");
 
 namespace nb = nanobind;
 PXR_NAMESPACE_USING_DIRECTIVE
+
+namespace {
+
+using mitsuba::ClassName;
+using mitsuba::Color;
+using mitsuba::Error;
+using mitsuba::Spectrum;
+namespace dr = drjit;
 
 // The coarse mesh geometry of a UsdGeomMesh with its subdivision settings.
 // The material ids are the paths of the GeomSubsets, and the empty path for
@@ -116,8 +126,6 @@ HdInterpolation UsdInterpolationToHdInterpolation(const TfToken& interp) {
   if (interp == UsdGeomTokens->faceVarying) return HdInterpolationFaceVarying;
   return HdInterpolationConstant;
 }
-
-namespace {
 
 // Applies the UsdSkel blend shapes and skinning bound to `prim` to its
 // `points` and (possibly empty) `normals`, in the local space of `prim`.
@@ -229,8 +237,6 @@ VtVec3fArray ExtractCurvePoints(const UsdPrim& prim, UsdTimeCode time) {
   return points;
 }
 
-}  // namespace
-
 MeshExtractionData ExtractMeshData(UsdStagePtr stage, const SdfPath& path,
                                    UsdTimeCode time) {
   MeshExtractionData data;
@@ -289,26 +295,13 @@ MeshExtractionData ExtractMeshData(UsdStagePtr stage, const SdfPath& path,
   }
 
   std::vector<std::pair<SdfPath, VtIntArray>> subsets;
-  if (UsdAttribute subset_family_attr =
-          prim.GetAttribute(TfToken("subsetFamily:materialBind:familyType"))) {
-    TfToken family_type;
-    subset_family_attr.Get(&family_type);
-    if (family_type == TfToken("nonOverlapping")) {
-      for (const UsdPrim& child : prim.GetChildren()) {
-        if (child.IsA<UsdGeomSubset>()) {
-          UsdGeomSubset subset(child);
-          TfToken family_name;
-          subset.GetFamilyNameAttr().Get(&family_name);
-          TfToken elem_type;
-          subset.GetElementTypeAttr().Get(&elem_type);
-          if (family_name == TfToken("materialBind") &&
-              elem_type == TfToken("face")) {
-            VtIntArray indices;
-            subset.GetIndicesAttr().Get(&indices, time);
-            subsets.emplace_back(child.GetPath(), std::move(indices));
-          }
-        }
-      }
+  if (UsdGeomSubset::GetFamilyType(mesh, UsdShadeTokens->materialBind) ==
+      UsdGeomTokens->nonOverlapping) {
+    for (const UsdGeomSubset& subset : UsdGeomSubset::GetGeomSubsets(
+             mesh, UsdGeomTokens->face, UsdShadeTokens->materialBind)) {
+      VtIntArray indices;
+      subset.GetIndicesAttr().Get(&indices, time);
+      subsets.emplace_back(subset.GetPath(), std::move(indices));
     }
   }
   GeometryProcessor::AssignFaceMaterials(subsets, SdfPath(), data);
@@ -319,6 +312,12 @@ MeshExtractionData ExtractMeshData(UsdStagePtr stage, const SdfPath& path,
 std::string ActiveVariant() {
   return nb::cast<std::string>(
       nb::module_::import_("mitsuba").attr("variant")());
+}
+
+mitsuba::Object* UnwrapMitsubaObject(const nb::object& obj) {
+  if (obj.is_none()) return nullptr;
+  return reinterpret_cast<mitsuba::Object*>(
+      nb::cast<uintptr_t>(obj.attr("ptr")));
 }
 
 // Subdivides `mesh_data` and runs `RunGeometryPipeline` on it, see
@@ -371,10 +370,7 @@ std::vector<SubMeshOutput> ProcessMesh(
   for (const auto& [texture, requires_uv, is_vector, attributes] :
        displacements) {
     MaterialDisplacement& displacement = material_displacements.emplace_back();
-    if (!texture.is_none()) {
-      displacement.texture = reinterpret_cast<mitsuba::Object*>(
-          nb::cast<uintptr_t>(texture.attr("ptr")));
-    }
+    displacement.texture = UnwrapMitsubaObject(texture);
     displacement.requires_uv = requires_uv;
     displacement.is_vector = is_vector;
     displacement.attributes = attributes;
@@ -383,11 +379,6 @@ std::vector<SubMeshOutput> ProcessMesh(
                                                    requested_attributes.end());
 
   // Displacement textures are evaluated in the active Mitsuba variant.
-  using mitsuba::ClassName;
-  using mitsuba::Color;
-  using mitsuba::Error;
-  using mitsuba::Spectrum;
-  namespace dr = drjit;
   return MI_INVOKE_VARIANT(ActiveVariant(), RunGeometryPipeline, mesh_data.id,
                            geometry, transform, material_displacements,
                            requested);
@@ -405,18 +396,9 @@ void AttachMeshAttributes(mitsuba::Object* mesh,
 // mesh `mesh` of the active variant, see `add_mesh_attributes` below.
 void AddMeshAttributes(const nb::object& mesh, const SubMeshOutput& sub,
                        const MeshAttributeRequests& mesh_attributes) {
-  using mitsuba::ClassName;
-  using mitsuba::Color;
-  using mitsuba::Error;
-  using mitsuba::Spectrum;
-  namespace dr = drjit;
-  MI_INVOKE_VARIANT(
-      ActiveVariant(), AttachMeshAttributes,
-      reinterpret_cast<mitsuba::Object*>(nb::cast<uintptr_t>(mesh.attr("ptr"))),
-      sub.primvars, mesh_attributes);
+  MI_INVOKE_VARIANT(ActiveVariant(), AttachMeshAttributes,
+                    UnwrapMitsubaObject(mesh), sub.primvars, mesh_attributes);
 }
-
-namespace {
 
 // Returns the Python object of `obj`, with the type of the active variant
 // (e.g. `mi.BSDF`). This module cannot cast Mitsuba objects itself, as it does
