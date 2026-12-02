@@ -17,7 +17,6 @@
 #include <utility>
 
 #include <pxr/base/gf/matrix4d.h>
-#include <pxr/base/tf/diagnostic.h>
 #include <pxr/base/tf/token.h>
 #include <pxr/base/vt/types.h>
 #include <pxr/imaging/hd/changeTracker.h>
@@ -25,10 +24,7 @@
 #include <pxr/imaging/hd/primvarsSchema.h>
 #include <pxr/imaging/hd/renderDelegate.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
-#include <pxr/imaging/hd/tokens.h>
 #include <pxr/imaging/hd/types.h>
-#include <pxr/imaging/hd/visibilitySchema.h>
-#include <pxr/imaging/hd/xformSchema.h>
 #include <pxr/pxr.h>
 #include <pxr/usd/sdf/path.h>
 #include <pxr/usd/usdVol/tokens.h>
@@ -48,15 +44,15 @@ HdDirtyBits HdMitsubaParticleField::GetInitialDirtyBitsMask() const {
          HdChangeTracker::DirtyVisibility;
 }
 
-TfTokenVector const& HdMitsubaParticleField::GetBuiltinPrimvarNames() const {
-  static const TfTokenVector primvarNames = {
+const TfTokenVector& HdMitsubaParticleField::GetBuiltinPrimvarNames() const {
+  static const TfTokenVector primvar_names = {
       UsdVolTokens->positions,
       UsdVolTokens->scales,
       UsdVolTokens->orientations,
       UsdVolTokens->opacities,
       UsdVolTokens->radianceSphericalHarmonicsCoefficients,
       UsdVolTokens->radianceSphericalHarmonicsDegree};
-  return primvarNames;
+  return primvar_names;
 }
 
 void HdMitsubaParticleField::Sync(HdSceneDelegate* sceneDelegate,
@@ -71,8 +67,9 @@ void HdMitsubaParticleField::Sync(HdSceneDelegate* sceneDelegate,
 
   // 1. Visibility & Transform
   if (!GetPrimVisible(prim_source)) {
-    auto* mitsubaRenderParam = static_cast<HdMitsubaRenderParam*>(renderParam);
-    RemoveFromScene(mitsubaRenderParam->GetScene());
+    auto* mitsuba_render_param =
+        static_cast<HdMitsubaRenderParam*>(renderParam);
+    RemoveFromScene(mitsuba_render_param->GetScene());
     *dirtyBits = HdChangeTracker::Clean;
     return;
   }
@@ -143,8 +140,8 @@ void HdMitsubaParticleField::Sync(HdSceneDelegate* sceneDelegate,
                              sh_coeffs_.size() != previous_sh_size;
 
   // 3. Scene Sync
-  auto* mitsubaRenderParam = static_cast<HdMitsubaRenderParam*>(renderParam);
-  SceneManager* sceneManager = mitsubaRenderParam->GetScene();
+  auto* mitsuba_render_param = static_cast<HdMitsubaRenderParam*>(renderParam);
+  SceneManager* scene_manager = mitsuba_render_param->GetScene();
 
   ParticleFieldSpec spec;
   spec.id = id;
@@ -159,7 +156,7 @@ void HdMitsubaParticleField::Sync(HdSceneDelegate* sceneDelegate,
   spec.geometry_dirty = geometry_dirty;
   spec.opacities_dirty = opacities_dirty;
   spec.sh_dirty = sh_dirty;
-  sceneManager->SyncParticleField(std::move(spec));
+  scene_manager->SyncParticleField(std::move(spec));
   in_scene_ = true;
 
   *dirtyBits = HdChangeTracker::Clean;

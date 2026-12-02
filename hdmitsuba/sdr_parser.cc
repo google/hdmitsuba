@@ -26,7 +26,7 @@
 
 PXR_NAMESPACE_OPEN_SCOPE
 
-TF_DEFINE_PRIVATE_TOKENS(_tokens, (mitsuba)(shader));
+TF_DEFINE_PRIVATE_TOKENS(_tokens, (mitsuba));
 
 class SdrMitsubaParserPlugin : public SdrParserPlugin {
  public:

@@ -15,13 +15,8 @@
 #include "hdmitsuba/scene_manager.h"
 
 #include <algorithm>
-#include <atomic>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <exception>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -61,7 +56,6 @@
 #include <mitsuba/render/mesh.h>
 #include <mitsuba/render/scene.h>
 #include <mitsuba/render/sensor.h>
-#include <nanothread/nanothread.h>
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/base/tf/diagnostic.h>
@@ -76,7 +70,6 @@
 #include <pxr/imaging/hd/changeTracker.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/renderPass.h>
-#include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/imaging/hd/types.h>
 #include <pxr/pxr.h>
@@ -219,8 +212,6 @@ void SyncMitsubaPythonVariant(const std::string& variant) {
         "(e.g. volprim_rf_basic) will be unavailable.",
         variant.c_str());
   }
-#else
-  return;
 #endif
 }
 

@@ -31,7 +31,7 @@ class HdMitsubaParticleField final : public HdRprim {
   explicit HdMitsubaParticleField(const SdfPath& id);
   ~HdMitsubaParticleField() override = default;
 
-  TfTokenVector const& GetBuiltinPrimvarNames() const override;
+  const TfTokenVector& GetBuiltinPrimvarNames() const override;
 
   void Sync(HdSceneDelegate* sceneDelegate, HdRenderParam* renderParam,
             HdDirtyBits* dirtyBits, const TfToken& reprToken) override;

@@ -30,7 +30,6 @@
 #include <absl/container/flat_hash_set.h>
 #include <absl/strings/ascii.h>
 #include <absl/strings/match.h>
-#include <drjit-core/jit.h>
 #include <drjit/matrix.h>
 #include <mitsuba/core/config.h>
 #include <mitsuba/core/filesystem.h>
@@ -41,15 +40,12 @@
 #include <mitsuba/render/texture.h>
 #include <nanothread/nanothread.h>
 #include <pxr/base/gf/colorSpace.h>
-#include <pxr/base/gf/matrix3d.h>
-#include <pxr/base/gf/matrix3f.h>
-#include <pxr/base/gf/matrix4d.h>
-#include <pxr/base/gf/matrix4f.h>
 #include <pxr/base/gf/vec2f.h>
 #include <pxr/base/gf/vec4f.h>
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/base/tf/errorMark.h>
 #include <pxr/base/tf/span.h>
+#include <pxr/base/tf/staticTokens.h>
 #include <pxr/base/tf/type.h>
 #include <pxr/imaging/hd/material.h>
 #include <pxr/imaging/hio/image.h>
@@ -66,6 +62,28 @@
 PXR_NAMESPACE_OPEN_SCOPE
 
 namespace dr = drjit;
+
+// clang-format off
+TF_DEFINE_PRIVATE_TOKENS(
+    _tokens,
+    (UsdTransform2d)
+    (UsdUVTexture)
+    (bias)
+    ((colorSpace_file, "colorSpace:file"))
+    (file)
+    (filename)
+    (in)
+    (mitsuba_bitmap)
+    (normal)
+    (rotation)
+    (scale)
+    (sourceColorSpace)
+    (st)
+    (translation)
+    (wrapS)
+    (wrapT)
+);
+// clang-format on
 
 namespace {
 
@@ -94,7 +112,7 @@ bool UseRawBitmap(const std::string& source_color_space,
   static const absl::NoDestructor<
       absl::flat_hash_set<TfToken, TfToken::HashFunctor>>
       kNonColorInputs({
-          TfToken("normal"),
+          _tokens->normal,
           TfToken("normalmap"),
           TfToken("bump"),
           TfToken("bumpmap"),
@@ -142,23 +160,23 @@ TextureKey::UvMatrix ExtractUsdTransform2d(const HdMaterialNetwork2& network,
                : SdfPath();
   };
   Matrix3f m_usd = dr::identity<Matrix3f>();
-  for (SdfPath p = next(tex_node, TfToken("st")); !p.IsEmpty();) {
+  for (SdfPath p = next(tex_node, _tokens->st); !p.IsEmpty();) {
     auto xf_it = network.nodes.find(p);
     if (xf_it == network.nodes.end() ||
-        xf_it->second.nodeTypeId != TfToken("UsdTransform2d")) {
+        xf_it->second.nodeTypeId != _tokens->UsdTransform2d) {
       break;
     }
     const auto& params = xf_it->second.parameters;
-    auto get = [&](const char* name, auto def) {
-      auto it = params.find(TfToken(name));
+    auto get = [&](const TfToken& name, auto def) {
+      auto it = params.find(name);
       return it == params.end() ? def : it->second.GetWithDefault(def);
     };
-    const GfVec2f t = get("translation", GfVec2f(0.0f));
-    const GfVec2f s = get("scale", GfVec2f(1.0f));
+    const GfVec2f t = get(_tokens->translation, GfVec2f(0.0f));
+    const GfVec2f s = get(_tokens->scale, GfVec2f(1.0f));
     m_usd = m_usd * dr::translate<Matrix3f>({t[0], t[1]}) *
-            dr::rotate<Matrix3f>(dr::deg_to_rad(get("rotation", 0.0f))) *
+            dr::rotate<Matrix3f>(dr::deg_to_rad(get(_tokens->rotation, 0.0f))) *
             dr::scale<Matrix3f>({s[0], s[1]});
-    p = next(xf_it->second, TfToken("in"));
+    p = next(xf_it->second, _tokens->in);
   }
   // Mesh UVs are V-flipped on load (uv_mi = F * uv_usd, with F = F^-1), so
   // conjugate the USD-space transform into Mitsuba UV space: F * m_usd * F.
@@ -398,18 +416,17 @@ mitsuba::ref<mitsuba::Bitmap> ReadBitmapViaHio(const std::string& path) {
 std::pair<TextureKey::Rgb, TextureKey::Rgb> UsdUVTextureScaleBias(
     const HdMaterialNode2& node, const TfToken& input_name, int channel) {
   // UsdUVTexture outputs `texture * scale + bias`.
-  auto get_rgb = [&](const char* name, float fallback) {
+  auto get_rgb = [&](const TfToken& name, float fallback) {
     GfVec4f v(fallback);
-    if (auto it = node.parameters.find(TfToken(name));
-        it != node.parameters.end()) {
+    if (auto it = node.parameters.find(name); it != node.parameters.end()) {
       v = it->second.GetWithDefault(v);
     }
     return channel >= 0 ? TextureKey::Rgb{v[channel], v[channel], v[channel]}
                         : TextureKey::Rgb{v[0], v[1], v[2]};
   };
-  TextureKey::Rgb scale = get_rgb("scale", 1.0f);
-  TextureKey::Rgb bias = get_rgb("bias", 0.0f);
-  if (input_name == TfToken("normal")) {
+  TextureKey::Rgb scale = get_rgb(_tokens->scale, 1.0f);
+  TextureKey::Rgb bias = get_rgb(_tokens->bias, 0.0f);
+  if (input_name == _tokens->normal) {
     // UsdPreviewSurface expects `inputs:normal` in `[-1, 1]`
     // (https://openusd.org/release/spec_usdpreviewsurface.html#preview-surface),
     // whereas Mitsuba's `normalmap` decodes its texture `t` as `2 * t - 1`.
@@ -426,12 +443,13 @@ std::optional<TextureKey> ExtractTextureKey(const HdMaterialNetwork2& network,
                                             const TfToken& input_name,
                                             const TfToken& output_name) {
   const auto& parameters = node.parameters;
-  const bool is_usd_uv = (node.nodeTypeId == TfToken("UsdUVTexture"));
-  if (!is_usd_uv && node.nodeTypeId != TfToken("mitsuba_bitmap")) {
+  const bool is_usd_uv = (node.nodeTypeId == _tokens->UsdUVTexture);
+  if (!is_usd_uv && node.nodeTypeId != _tokens->mitsuba_bitmap) {
     return std::nullopt;
   }
   std::string resolved_path;
-  if (auto file_it = parameters.find(TfToken(is_usd_uv ? "file" : "filename"));
+  if (auto file_it =
+          parameters.find(is_usd_uv ? _tokens->file : _tokens->filename);
       file_it != parameters.end()) {
     resolved_path = ResolvePathFromValue(file_it->second);
   }
@@ -462,14 +480,14 @@ std::optional<TextureKey> ExtractTextureKey(const HdMaterialNetwork2& network,
     };
     // UsdImaging forwards the `colorSpace` metadata of `inputs:file` as
     // `colorSpace:file`, which applies if `sourceColorSpace` is unset or auto.
-    std::string cs = get_str(TfToken("sourceColorSpace"));
-    if (cs.empty() || cs == "auto") cs = get_str(TfToken("colorSpace:file"));
+    std::string cs = get_str(_tokens->sourceColorSpace);
+    if (cs.empty() || cs == "auto") cs = get_str(_tokens->colorSpace_file);
     key.raw = UseRawBitmap(cs, input_name, key.channel);
 
     // Mitsuba's bitmap only has a single wrap_mode: use wrapS, falling back to
     // wrapT if wrapS is unauthored, `useMetadata` or unsupported.
-    for (const char* param : {"wrapS", "wrapT"}) {
-      std::string w = get_str(TfToken(param));
+    for (const TfToken& param : {_tokens->wrapS, _tokens->wrapT}) {
+      std::string w = get_str(param);
       if (w == "repeat" || w == "clamp" || w == "mirror") {
         key.wrap_mode = std::move(w);
         break;
@@ -478,7 +496,7 @@ std::optional<TextureKey> ExtractTextureKey(const HdMaterialNetwork2& network,
         TF_WARN(
             "Unsupported wrap mode '%s' on '%s' for UsdUVTexture '%s'; "
             "ignoring.",
-            w.c_str(), param, key.filename.c_str());
+            w.c_str(), param.GetText(), key.filename.c_str());
       }
     }
     key.to_uv = ExtractUsdTransform2d(network, node);

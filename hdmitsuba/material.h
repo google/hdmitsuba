@@ -21,7 +21,6 @@
 #include <mitsuba/core/properties.h>
 #include <pxr/imaging/hd/material.h>
 #include <pxr/imaging/hd/materialSchema.h>
-#include <pxr/imaging/hd/sprim.h>
 #include <pxr/imaging/hd/types.h>
 #include <pxr/pxr.h>
 #include <pxr/usd/sdf/path.h>
@@ -80,7 +79,7 @@ class HdMitsubaMaterial final : public HdMaterial {
 
   HdDirtyBits GetInitialDirtyBitsMask() const override;
 
-  void Finalize(HdRenderParam* renderParam) override;
+  void Finalize(HdRenderParam* render_param) override;
 };
 
 PXR_NAMESPACE_CLOSE_SCOPE

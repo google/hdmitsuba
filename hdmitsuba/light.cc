@@ -34,7 +34,6 @@
 #include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/imaging/hd/types.h>
-#include <pxr/imaging/hd/visibilitySchema.h>
 #include <pxr/pxr.h>
 #include <pxr/usd/sdf/assetPath.h>
 #include <pxr/usd/sdf/pathExpression.h>
@@ -289,9 +288,7 @@ ShapingSpec GetShapingSpec(const HdContainerDataSourceHandle& light_container,
 }
 
 HdMitsubaLight::HdMitsubaLight(const SdfPath& id, const TfToken& typeId)
-    : HdLight(id) {
-  type_id_ = typeId;
-}
+    : HdLight(id), type_id_(typeId) {}
 
 void HdMitsubaLight::Sync(HdSceneDelegate* sceneDelegate,
                           HdRenderParam* renderParam, HdDirtyBits* dirtyBits) {

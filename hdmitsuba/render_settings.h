@@ -24,7 +24,7 @@ PXR_NAMESPACE_OPEN_SCOPE
 
 class HdMitsubaRenderSettings final : public HdRenderSettings {
  public:
-  explicit HdMitsubaRenderSettings(SdfPath const& id);
+  explicit HdMitsubaRenderSettings(const SdfPath& id);
   ~HdMitsubaRenderSettings() override = default;
 
  protected:

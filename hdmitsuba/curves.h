@@ -16,7 +16,6 @@
 
 #include <pxr/base/tf/token.h>
 #include <pxr/imaging/hd/basisCurves.h>
-#include <pxr/imaging/hd/primTypeIndex.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/imaging/hd/types.h>
 #include <pxr/pxr.h>

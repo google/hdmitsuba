@@ -22,12 +22,9 @@
 #include <pxr/pxr.h>
 #include <pxr/usd/ar/resolver.h>
 
-#include "hdmitsuba/render_delegate.h"
 #include "hdmitsuba/scene_manager.h"
 
 PXR_NAMESPACE_OPEN_SCOPE
-
-class HdMitsubaRenderDelegate;
 
 // Binds `shared_data` onto the current thread's ArResolver cache stack for the
 // lifetime of this guard. If `shared_data` is empty, the cache of the enclosing

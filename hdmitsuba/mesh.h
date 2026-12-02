@@ -16,15 +16,12 @@
 
 #include <cstddef>
 #include <optional>
-#include <vector>
 
 #include <absl/container/flat_hash_map.h>
 #include <pxr/base/tf/staticTokens.h>
 #include <pxr/base/tf/token.h>
-#include <pxr/base/vt/types.h>
 #include <pxr/imaging/hd/changeTracker.h>
 #include <pxr/imaging/hd/mesh.h>
-#include <pxr/imaging/hd/renderDelegate.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/imaging/hd/types.h>
 #include <pxr/pxr.h>
@@ -71,7 +68,7 @@ class HdMitsubaMesh final : public HdMesh {
   // optional `mitsuba:subdivision_level` override.
   int ResolveRefineLevel(HdSceneDelegate* sceneDelegate) const;
 
-  void SyncTopology(HdSceneDelegate* sceneDelegate, int refineLevel);
+  void SyncTopology(HdSceneDelegate* sceneDelegate, int refine_level);
   void SyncPrimvars(HdSceneDelegate* sceneDelegate, HdDirtyBits dirtyBits);
   void UpdateScene(HdSceneDelegate* sceneDelegate, HdRenderParam* renderParam,
                    HdDirtyBits dirtyBits);

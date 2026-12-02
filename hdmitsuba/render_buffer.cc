@@ -21,7 +21,6 @@
 #include <pxr/base/gf/vec3i.h>
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/base/tf/stringUtils.h>
-#include <pxr/imaging/hd/perfLog.h>
 #include <pxr/imaging/hd/renderBuffer.h>
 #include <pxr/imaging/hd/types.h>
 #include <pxr/pxr.h>

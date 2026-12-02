@@ -15,8 +15,6 @@
 #pragma once
 
 #include <cstdint>
-#include <cstring>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <typeinfo>
@@ -25,7 +23,6 @@
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
 #include <mitsuba/core/object.h>
-#include <mitsuba/core/transform.h>
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/pxr.h>
 

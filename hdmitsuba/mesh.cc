@@ -228,11 +228,11 @@ int HdMitsubaMesh::ResolveRefineLevel(HdSceneDelegate* sceneDelegate) const {
 }
 
 void HdMitsubaMesh::SyncTopology(HdSceneDelegate* sceneDelegate,
-                                 int refineLevel) {
+                                 int refine_level) {
   TRACE_FUNCTION();
-  refine_level_ = refineLevel;
+  refine_level_ = refine_level;
   HdMeshTopology topology =
-      HdMeshTopology(GetMeshTopology(sceneDelegate), refineLevel);
+      HdMeshTopology(GetMeshTopology(sceneDelegate), refine_level);
   num_referenced_points_ = GeometryProcessor::ValidateTopology(
       GetId(), topology.GetFaceVertexCounts(), topology.GetFaceVertexIndices());
   if (!num_referenced_points_) return;
@@ -254,13 +254,13 @@ void HdMitsubaMesh::SyncTopology(HdSceneDelegate* sceneDelegate,
       subsets, sceneDelegate->GetMaterialId(GetId()), geometry_);
 
   SubdivisionEvaluator::FVarIndicesMap fvar_indices;
-  if (refineLevel > 0 && geometry_.is_smooth_surface) {
+  if (refine_level > 0 && geometry_.is_smooth_surface) {
     fvar_indices = GetFVarIndices(sceneDelegate);
   }
 
   topology.SetSubdivTags(GetSubdivTags(sceneDelegate));
 
-  subdiv_evaluator_.Initialize(topology.GetPxOsdMeshTopology(), refineLevel,
+  subdiv_evaluator_.Initialize(topology.GetPxOsdMeshTopology(), refine_level,
                                fvar_indices, TfToken(GetId().GetText()));
   subdiv_evaluator_.RefineTopology(geometry_);
 }

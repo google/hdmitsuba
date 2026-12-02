@@ -32,7 +32,6 @@
 #include <absl/container/flat_hash_set.h>
 #include <absl/strings/match.h>
 #include <absl/strings/str_cat.h>
-#include <absl/strings/str_join.h>
 #include <absl/strings/strip.h>
 #include <drjit/matrix.h>
 #include <drjit/tensor.h>
@@ -40,7 +39,6 @@
 #include <mitsuba/core/animated_transform.h>
 #include <mitsuba/core/bitmap.h>
 #include <mitsuba/core/config.h>
-#include <mitsuba/core/filesystem.h>
 #include <mitsuba/core/fwd.h>
 #include <mitsuba/core/mstream.h>
 #include <mitsuba/core/object.h>
@@ -60,10 +58,7 @@
 #include <mitsuba/render/shape.h>
 #include <mitsuba/render/texture.h>
 #include <mitsuba/render/volumegrid.h>
-#include <pxr/base/gf/matrix3d.h>
-#include <pxr/base/gf/matrix3f.h>
 #include <pxr/base/gf/matrix4d.h>
-#include <pxr/base/gf/matrix4f.h>
 #include <pxr/base/gf/quatf.h>
 #include <pxr/base/gf/rotation.h>
 #include <pxr/base/gf/vec3d.h>
@@ -72,17 +67,16 @@
 #include <pxr/base/plug/plugin.h>
 #include <pxr/base/plug/registry.h>
 #include <pxr/base/tf/diagnostic.h>
+#include <pxr/base/tf/staticTokens.h>
 #include <pxr/base/tf/token.h>
 #include <pxr/base/vt/types.h>
 #include <pxr/base/vt/value.h>
-#include <pxr/imaging/hd/camera.h>
 #include <pxr/imaging/hd/material.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/pxr.h>
 #include <pxr/usd/ar/asset.h>
 #include <pxr/usd/ar/resolvedPath.h>
 #include <pxr/usd/ar/resolver.h>
-#include <pxr/usd/sdf/assetPath.h>
 #include <pxr/usd/sdf/path.h>
 
 #include "hdmitsuba/debug_codes.h"
@@ -99,6 +93,28 @@ PXR_NAMESPACE_OPEN_SCOPE
 
 namespace dr = drjit;
 
+// clang-format off
+TF_DEFINE_PRIVATE_TOKENS(
+    _tokens,
+    (UsdPreviewSurface)
+    (UsdUVTexture)
+    (bump)
+    (bumpmap)
+    (diffuseColor)
+    (emissiveColor)
+    (fallback)
+    (mitsuba_bitmap)
+    (mitsuba_principled)
+    (normal)
+    (normalmap)
+    (opacity)
+    (opacityMode)
+    (opacityThreshold)
+    (st)
+    (varname)
+);
+// clang-format on
+
 namespace {
 
 using ScalarVector3f = mitsuba::Vector<float, 3>;
@@ -109,8 +125,8 @@ using ScalarVector3f = mitsuba::Vector<float, 3>;
 // that is parsed but not discovered silently falls back to a constant color.
 
 bool IsTextureNode(const HdMaterialNode2& node) {
-  return node.nodeTypeId == TfToken("UsdUVTexture") ||
-         node.nodeTypeId == TfToken("mitsuba_bitmap");
+  return node.nodeTypeId == _tokens->UsdUVTexture ||
+         node.nodeTypeId == _tokens->mitsuba_bitmap;
 }
 
 // Returns the number of channels of the mesh attribute read by a
@@ -128,8 +144,8 @@ int PrimvarReaderChannels(const HdMaterialNode2& node) {
 }
 
 bool IsPrincipledNode(const HdMaterialNode2& node) {
-  return node.nodeTypeId == TfToken("UsdPreviewSurface") ||
-         node.nodeTypeId == TfToken("mitsuba_principled");
+  return node.nodeTypeId == _tokens->UsdPreviewSurface ||
+         node.nodeTypeId == _tokens->mitsuba_principled;
 }
 
 // Maps a UsdPreviewSurface input onto a parameter of Mitsuba's principled BSDF.
@@ -142,14 +158,14 @@ struct PreviewSurfaceParam {
 
 const std::vector<PreviewSurfaceParam>& PreviewSurfaceParams() {
   static const absl::NoDestructor<std::vector<PreviewSurfaceParam>> params({
-      {TfToken("diffuseColor"), "base_color"},
+      {_tokens->diffuseColor, "base_color"},
       {TfToken("roughness"), "roughness"},
       {TfToken("metallic"), "metallic"},
       {TfToken("clearcoat"), "clearcoat"},
       {TfToken("clearcoatRoughness"), "clearcoat_gloss"},
       {TfToken("ior"), "eta", true},
       {TfToken("specular"), "specular", true},
-      {TfToken("opacity"), "spec_trans"},
+      {_tokens->opacity, "spec_trans"},
   });
   return *params;
 }
@@ -166,8 +182,8 @@ bool IsScalarOnlyPrincipledInput(const TfToken& input_name) {
 }
 
 // Returns the parameter `name` of `node`, or an empty value if it is not set.
-VtValue GetNodeParameter(const HdMaterialNode2& node, const char* name) {
-  auto it = node.parameters.find(TfToken(name));
+VtValue GetNodeParameter(const HdMaterialNode2& node, const TfToken& name) {
+  auto it = node.parameters.find(name);
   return it != node.parameters.end() ? it->second : VtValue();
 }
 
@@ -175,8 +191,7 @@ VtValue GetNodeParameter(const HdMaterialNode2& node, const char* name) {
 // input `input_name`. All other inputs (e.g. occlusion) are ignored, and so is
 // displacement, which is only consumed through the displacement terminal.
 bool IsTexturedPreviewSurfaceInput(const TfToken& input_name) {
-  if (input_name == TfToken("emissiveColor") ||
-      input_name == TfToken("normal")) {
+  if (input_name == _tokens->emissiveColor || input_name == _tokens->normal) {
     return true;
   }
   return std::any_of(PreviewSurfaceParams().begin(),
@@ -212,7 +227,7 @@ std::optional<LoweredMaterialX> DiscoverTextures(
           return;
         }
         const bool is_preview_surface =
-            node.nodeTypeId == TfToken("UsdPreviewSurface");
+            node.nodeTypeId == _tokens->UsdPreviewSurface;
         const bool is_principled = IsPrincipledNode(node);
         for (const auto& [conn_input, connections] : node.inputConnections) {
           if (connections.empty()) {
@@ -267,7 +282,7 @@ mitsuba::ref<mitsuba::VolumeGrid<Float, Spectrum>> LoadVolumeGrid(
 // Returns a texture node's RGBA `fallback` parameter. If unset, returns the
 // UsdUVTexture default (0, 0, 0, 1). Alpha defaults to 1 for RGB fallbacks.
 GfVec4f ExtractFallbackColor(const std::map<TfToken, VtValue>& parameters) {
-  auto it = parameters.find(TfToken("fallback"));
+  auto it = parameters.find(_tokens->fallback);
   if (it == parameters.end()) return GfVec4f(0.0f, 0.0f, 0.0f, 1.0f);
   const VtValue& val = it->second;
   if (val.IsHolding<GfVec4f>()) return val.UncheckedGet<GfVec4f>();
@@ -285,7 +300,7 @@ mitsuba::ref<mitsuba::Object> GetTexture(
     const TfToken& input_name, const TfToken& output_name,
     const TextureCache<Float, Spectrum>& texture_cache) {
   const bool is_normal =
-      (input_name == TfToken("normal") || input_name == TfToken("normalmap"));
+      (input_name == _tokens->normal || input_name == _tokens->normalmap);
   // Attempt to find the texture from the texture cache. This
   // assumes the texture cache was pre-populated by DiscoverTextures.
   if (auto key_opt =
@@ -310,23 +325,23 @@ mitsuba::ref<mitsuba::Object> GetTexture(
     }
   }
   // Instantiate a fallback texture.
-  if (input_name == TfToken("normal") || input_name == TfToken("bump")) {
+  if (input_name == _tokens->normal || input_name == _tokens->bump) {
     return nullptr;
   }
   const GfVec4f fb = ExtractFallbackColor(node.parameters);
-  const int ch = (node.nodeTypeId == TfToken("UsdUVTexture"))
+  const int ch = (node.nodeTypeId == _tokens->UsdUVTexture)
                      ? UsdUVTextureChannel(output_name)
                      : -1;
   // A UsdUVTexture applies its `scale` and `bias` to the fallback, too.
   TextureKey::Rgb scale = {1, 1, 1};
   TextureKey::Rgb bias = {0, 0, 0};
-  if (node.nodeTypeId == TfToken("UsdUVTexture")) {
+  if (node.nodeTypeId == _tokens->UsdUVTexture) {
     std::tie(scale, bias) = UsdUVTextureScaleBias(node, input_name, ch);
   }
   mitsuba::Properties fallback_props("srgb");
-  if (input_name == TfToken("normalmap")) {
+  if (input_name == _tokens->normalmap) {
     fallback_props.set("color", mitsuba::Color<float, 3>(0.5f, 0.5f, 1.0f));
-  } else if (input_name == TfToken("bumpmap")) {
+  } else if (input_name == _tokens->bumpmap) {
     fallback_props = mitsuba::Properties("uniform");
     fallback_props.set("value", 0.0f);
   } else if (ch >= 0) {
@@ -357,14 +372,14 @@ mitsuba::ref<mitsuba::Object> CreatePrimvarReaderTexture(
     TF_WARN("Primvar readers are only supported in surface shaders.");
     return nullptr;
   }
-  if ((input_name == TfToken("normal") || input_name == TfToken("normalmap")) &&
+  if ((input_name == _tokens->normal || input_name == _tokens->normalmap) &&
       channels < 3) {
     TF_WARN("Normal map input '%s' requires at least 3 channels; ignoring %s.",
             input_name.GetText(), node.nodeTypeId.GetText());
     return nullptr;
   }
   std::string varname;
-  if (auto it = node.parameters.find(TfToken("varname"));
+  if (auto it = node.parameters.find(_tokens->varname);
       it != node.parameters.end()) {
     varname = it->second.IsHolding<TfToken>()
                   ? it->second.UncheckedGet<TfToken>().GetString()
@@ -380,7 +395,7 @@ mitsuba::ref<mitsuba::Object> CreatePrimvarReaderTexture(
   auto tex = mitsuba::PluginManager::instance()->create_object(
       props, mitsuba::Texture<Float, Spectrum>::Variant,
       mitsuba::Texture<Float, Spectrum>::Type);
-  if (input_name == TfToken("normal")) {
+  if (input_name == _tokens->normal) {
     mitsuba::Properties math_props("math");
     math_props.set("expr", "fma(in[0], 0.5, 0.5)");
     math_props.set("in0", tex);
@@ -427,11 +442,11 @@ mitsuba::ref<mitsuba::Object> ParseNodeRecursive(
     const TfToken& input_name,
     const TextureCache<Float, Spectrum>& texture_cache,
     MeshAttributeRequests* mesh_attributes) {
-  const SdfPath& nodePath = conn.upstreamNode;
-  auto it = network.nodes.find(nodePath);
+  const SdfPath& node_path = conn.upstreamNode;
+  auto it = network.nodes.find(node_path);
   if (it == network.nodes.end()) {
     TF_RUNTIME_ERROR("Node %s not found in material network.",
-                     nodePath.GetText());
+                     node_path.GetText());
     return nullptr;
   }
 
@@ -448,7 +463,7 @@ mitsuba::ref<mitsuba::Object> ParseNodeRecursive(
         node, input_name, channels, mesh_attributes);
   }
 
-  if (auto cache_it = cache.find(nodePath); cache_it != cache.end()) {
+  if (auto cache_it = cache.find(node_path); cache_it != cache.end()) {
     return cache_it->second;
   }
 
@@ -494,7 +509,7 @@ mitsuba::ref<mitsuba::Object> ParseNodeRecursive(
       mitsuba::PluginManager::instance()->plugin_type(mitsuba_plugin_name);
   mitsuba::ref<mitsuba::Object> result = CreateExpandedObject(
       props, mitsuba::Scene<Float, Spectrum>::Variant, object_type);
-  cache[nodePath] = result;
+  cache[node_path] = result;
   return result;
 }
 
@@ -519,7 +534,7 @@ PrimTranslator<Float, Spectrum>::ParsePreviewSurface(
   // Leave the BSDF null for unsupported diffuse inputs (e.g. Ptex) so that the
   // geometry falls back to its displayColor.
   if (auto it =
-          preview_surface_node.inputConnections.find(TfToken("diffuseColor"));
+          preview_surface_node.inputConnections.find(_tokens->diffuseColor);
       it != preview_surface_node.inputConnections.end() &&
       !it->second.empty()) {
     auto node_it = network2.nodes.find(it->second[0].upstreamNode);
@@ -569,7 +584,7 @@ PrimTranslator<Float, Spectrum>::ParsePreviewSurface(
         opacity_texture = texture;
       } else {
         opacity = VtValue::Cast<float>(
-                      GetNodeParameter(preview_surface_node, "opacity"))
+                      GetNodeParameter(preview_surface_node, _tokens->opacity))
                       .GetWithDefault<float>(1.0f);
       }
     } else if (invert && constant_tex &&
@@ -596,12 +611,12 @@ PrimTranslator<Float, Spectrum>::ParsePreviewSurface(
   // `transparent` mode, which keeps the specular response.
   const float opacity_threshold =
       VtValue::Cast<float>(
-          GetNodeParameter(preview_surface_node, "opacityThreshold"))
+          GetNodeParameter(preview_surface_node, _tokens->opacityThreshold))
           .GetWithDefault<float>(0.0f);
   const bool presence =
       opacity_threshold > 0.0f ||
       VtValue::Cast<std::string>(
-          GetNodeParameter(preview_surface_node, "opacityMode"))
+          GetNodeParameter(preview_surface_node, _tokens->opacityMode))
               .GetWithDefault<std::string>() == "presence";
   if (opacity_threshold > 0.0f) {
     if (opacity_texture) {
@@ -629,17 +644,16 @@ PrimTranslator<Float, Spectrum>::ParsePreviewSurface(
   }
 
   // A non-zero emissive color is used to create a shape emitter.
-  const TfToken emissive_token("emissiveColor");
   mitsuba::ref<mitsuba::Object> emissive_texture =
-      ResolveConnectedTexture<Float, Spectrum>(network2, preview_surface_node,
-                                               emissive_token, texture_cache,
-                                               &res.mesh_attributes);
+      ResolveConnectedTexture<Float, Spectrum>(
+          network2, preview_surface_node, _tokens->emissiveColor, texture_cache,
+          &res.mesh_attributes);
   if (emissive_texture) {
     mitsuba::Properties emitter_props("area");
     emitter_props.set("radiance", emissive_texture);
     res.shape_emitter_props = emitter_props;
   } else {
-    auto it = preview_surface_node.parameters.find(emissive_token);
+    auto it = preview_surface_node.parameters.find(_tokens->emissiveColor);
     if (it != preview_surface_node.parameters.end() &&
         it->second.IsHolding<GfVec3f>()) {
       auto color = it->second.Get<GfVec3f>();
@@ -656,10 +670,9 @@ PrimTranslator<Float, Spectrum>::ParsePreviewSurface(
       props, mitsuba::BSDF<Float, Spectrum>::Variant,
       mitsuba::BSDF<Float, Spectrum>::Type);
 
-  TfToken normal_token("normal");
   mitsuba::ref<mitsuba::Object> texture =
       ResolveConnectedTexture<Float, Spectrum>(network2, preview_surface_node,
-                                               normal_token, texture_cache,
+                                               _tokens->normal, texture_cache,
                                                &res.mesh_attributes);
   if (texture) {
     mitsuba::Properties normal_props("normalmap");
@@ -712,7 +725,7 @@ MI_VARIANT TranslatedMaterial PrimTranslator<Float, Spectrum>::BuildMaterial(
       if (auto node_it = network2.nodes.find(surf_conn->upstreamNode);
           node_it != network2.nodes.end()) {
         const HdMaterialNode2& surface_node = node_it->second;
-        if (surface_node.nodeTypeId == TfToken("UsdPreviewSurface")) {
+        if (surface_node.nodeTypeId == _tokens->UsdPreviewSurface) {
           res = ParsePreviewSurface(network2, surface_node, texture_cache);
         } else {
           res.bsdf = ParseNodeRecursive<Float, Spectrum>(
@@ -1388,9 +1401,8 @@ PrimTranslator<Float, Spectrum>::BuildMesh(
       primvars, HdTokens->normals, vertex_count);
   const bool has_normals = normals_ptr != nullptr;
 
-  static const TfToken kStToken("st");
   const GfVec2f* texcoords_ptr =
-      FindVertexPrimvar<VtVec2fArray>(primvars, kStToken, vertex_count);
+      FindVertexPrimvar<VtVec2fArray>(primvars, _tokens->st, vertex_count);
 
   mitsuba::Properties props;
   props.set_id(id);
@@ -1509,8 +1521,7 @@ MI_VARIANT void PrimTranslator<Float, Spectrum>::UpdateMeshInPlace(
   keys.push_back("normals");
 
   if (update_topology_and_uvs) {
-    static const TfToken kStToken("st");
-    auto texcoords_it = primvars.find(kStToken);
+    auto texcoords_it = primvars.find(_tokens->st);
     if (texcoords_it != primvars.end() && mesh->has_texcoords()) {
       // Mitsuba's v axis points down.
       VtVec2fArray texcoords =
