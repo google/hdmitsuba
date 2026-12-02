@@ -38,6 +38,27 @@
 
 PXR_NAMESPACE_OPEN_SCOPE
 
+namespace {
+
+template <typename T>
+T GetPrimvarAtTime(const HdPrimvarsSchema& primvars, const TfToken& name,
+                   float time) {
+  if (auto ds = primvars.GetPrimvar(name).GetPrimvarValue()) {
+    VtValue value = ds->GetValue(time);
+    if (value.IsHolding<T>()) {
+      return value.UncheckedGet<T>();
+    }
+    if (!value.IsEmpty()) {
+      TF_WARN("Unexpected type for %s: expected %s, got %s", name.GetText(),
+              TfType::Find<T>().GetTypeName().c_str(),
+              value.GetTypeName().c_str());
+    }
+  }
+  return {};
+}
+
+}  // namespace
+
 HdMitsubaInstancer::HdMitsubaInstancer(HdSceneDelegate* delegate,
                                        const SdfPath& id)
     : HdInstancer(delegate, id) {}
@@ -58,20 +79,6 @@ void HdMitsubaInstancer::Sync(HdSceneDelegate* scene_delegate,
 
 VtMatrix4dArray HdMitsubaInstancer::ComputeInstanceTransformsAtTime(
     const SdfPath& prototype_id, float time) {
-  static const HdDataSourceLocator transforms_locator(
-      HdInstancerTokens->instanceTransforms,
-      HdPrimvarSchemaTokens->primvarValue);
-  static const HdDataSourceLocator translations_locator(
-      HdInstancerTokens->instanceTranslations,
-      HdPrimvarSchemaTokens->primvarValue);
-  static const HdDataSourceLocator scales_locator(
-      HdInstancerTokens->instanceScales, HdPrimvarSchemaTokens->primvarValue);
-  static const HdDataSourceLocator rotations_locator(
-      HdInstancerTokens->instanceRotations,
-      HdPrimvarSchemaTokens->primvarValue);
-  static const HdDataSourceLocator transform_locator(
-      HdXformSchema::GetSchemaToken(), HdXformSchemaTokens->matrix);
-
   HdContainerDataSourceHandle prim_source =
       GetPrimDataSource(GetDelegate(), GetId());
   HdInstancerTopologySchema topology_schema =
@@ -95,22 +102,19 @@ VtMatrix4dArray HdMitsubaInstancer::ComputeInstanceTransformsAtTime(
   VtQuathArray instancer_rotations_q;
   VtQuatfArray instancer_rotations_qf;
 
-  HdPrimvarsSchema primvars_schema =
-      HdPrimvarsSchema::GetFromParent(prim_source);
-  if (primvars_schema.IsDefined()) {
-    HdContainerDataSourceHandle primvars_container =
-        primvars_schema.GetContainer();
-
-    instancer_transforms = GetParam(primvars_container, transforms_locator,
-                                    instancer_transforms, time);
-    instancer_translations = GetParam(primvars_container, translations_locator,
-                                      instancer_translations, time);
-    instancer_scales =
-        GetParam(primvars_container, scales_locator, instancer_scales, time);
+  if (HdPrimvarsSchema primvars_schema =
+          HdPrimvarsSchema::GetFromParent(prim_source)) {
+    instancer_transforms = GetPrimvarAtTime<VtMatrix4dArray>(
+        primvars_schema, HdInstancerTokens->instanceTransforms, time);
+    instancer_translations = GetPrimvarAtTime<VtVec3fArray>(
+        primvars_schema, HdInstancerTokens->instanceTranslations, time);
+    instancer_scales = GetPrimvarAtTime<VtVec3fArray>(
+        primvars_schema, HdInstancerTokens->instanceScales, time);
 
     // Rotations can have different types, try them one by one.
-    if (auto data_source = HdSampledDataSource::Cast(HdContainerDataSource::Get(
-            primvars_container, rotations_locator))) {
+    if (auto data_source =
+            primvars_schema.GetPrimvar(HdInstancerTokens->instanceRotations)
+                .GetPrimvarValue()) {
       VtValue value = data_source->GetValue(time);
       if (value.IsHolding<VtVec4fArray>()) {
         instancer_rotations = value.UncheckedGet<VtVec4fArray>();
@@ -125,8 +129,10 @@ VtMatrix4dArray HdMitsubaInstancer::ComputeInstanceTransformsAtTime(
     }
   }
 
-  GfMatrix4d instancer_transform = GetParam<GfMatrix4d>(
-      prim_source, transform_locator, GfMatrix4d(1.0), time);
+  GfMatrix4d instancer_transform(1.0);
+  if (auto matrix_ds = HdXformSchema::GetFromParent(prim_source).GetMatrix()) {
+    instancer_transform = matrix_ds->GetTypedValue(time);
+  }
 
   const size_t num_scales = instancer_scales.size();
   const size_t num_rotations = instancer_rotations.size();

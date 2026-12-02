@@ -27,7 +27,6 @@
 #include <pxr/base/vt/value.h>
 #include <pxr/imaging/hd/enums.h>
 #include <pxr/imaging/pxOsd/meshTopology.h>
-#include <pxr/imaging/pxOsd/subdivTags.h>
 #include <pxr/imaging/pxOsd/tokens.h>
 #include <pxr/pxr.h>
 

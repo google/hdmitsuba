@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "debug_codes.h"
+#include "hdmitsuba/debug_codes.h"
 
 #include <pxr/base/tf/registryManager.h>
 

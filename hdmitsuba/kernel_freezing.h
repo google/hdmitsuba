@@ -32,9 +32,7 @@
 #include <drjit/array_router.h>
 #include <drjit/array_traits.h>
 #include <drjit/array_traverse.h>
-#include <mitsuba/core/logger.h>
 #include <mitsuba/core/object.h>
-#include <mitsuba/core/properties.h>
 #include <mitsuba/core/spectrum.h>
 #include <mitsuba/core/util.h>
 #include <mitsuba/render/film.h>

@@ -34,8 +34,8 @@ class HdMitsubaInstancer final : public HdInstancer {
   HdMitsubaInstancer(HdSceneDelegate* delegate, const SdfPath& id);
   ~HdMitsubaInstancer() override = default;
 
-  void Sync(HdSceneDelegate* sceneDelegate, HdRenderParam* renderParam,
-            HdDirtyBits* dirtyBits) override;
+  void Sync(HdSceneDelegate* scene_delegate, HdRenderParam* render_param,
+            HdDirtyBits* dirty_bits) override;
 
   std::vector<MotionTransform> ComputeInstanceTransforms(
       const SdfPath& prototype_id);

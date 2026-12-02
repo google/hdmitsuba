@@ -17,7 +17,6 @@
 
 #include <absl/base/no_destructor.h>
 #include <pxr/base/tf/staticTokens.h>
-#include <pxr/base/tf/stringUtils.h>
 #include <pxr/pxr.h>
 #include <pxr/usd/sdr/declare.h>
 #include <pxr/usd/sdr/discoveryPlugin.h>

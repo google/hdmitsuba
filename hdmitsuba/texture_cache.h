@@ -93,10 +93,11 @@ struct CachedTexture {
 // Returns the channel index (0=R, 1=G, 2=B, 3=A) for a UsdUVTexture
 // single-channel output name, or -1 otherwise.
 inline int UsdUVTextureChannel(const TfToken& output_name) {
-  if (output_name == TfToken("r")) return 0;
-  if (output_name == TfToken("g")) return 1;
-  if (output_name == TfToken("b")) return 2;
-  if (output_name == TfToken("a")) return 3;
+  const std::string& name = output_name.GetString();
+  if (name == "r") return 0;
+  if (name == "g") return 1;
+  if (name == "b") return 2;
+  if (name == "a") return 3;
   return -1;
 }
 

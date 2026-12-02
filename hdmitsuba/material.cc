@@ -227,10 +227,10 @@ HdDirtyBits HdMitsubaMaterial::GetInitialDirtyBitsMask() const {
   return DirtyBits::DirtyResource | DirtyBits::DirtyParams;
 }
 
-void HdMitsubaMaterial::Finalize(HdRenderParam* renderParam) {
-  auto* mitsuba_render_param = static_cast<HdMitsubaRenderParam*>(renderParam);
+void HdMitsubaMaterial::Finalize(HdRenderParam* render_param) {
+  auto* mitsuba_render_param = static_cast<HdMitsubaRenderParam*>(render_param);
   mitsuba_render_param->GetScene()->RemoveMaterial(GetId());
-  HdMaterial::Finalize(renderParam);
+  HdMaterial::Finalize(render_param);
 }
 
 PXR_NAMESPACE_CLOSE_SCOPE

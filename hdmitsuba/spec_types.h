@@ -26,9 +26,7 @@
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/base/tf/token.h>
 #include <pxr/base/vt/types.h>
-#include <pxr/imaging/hd/basisCurvesTopology.h>
 #include <pxr/imaging/hd/material.h>
-#include <pxr/imaging/hd/materialNetwork2Interface.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/imaging/hd/types.h>
 #include <pxr/pxr.h>

@@ -29,7 +29,7 @@
 
 PXR_NAMESPACE_OPEN_SCOPE
 
-HdMitsubaRenderSettings::HdMitsubaRenderSettings(SdfPath const& id)
+HdMitsubaRenderSettings::HdMitsubaRenderSettings(const SdfPath& id)
     : HdRenderSettings(id) {}
 
 void HdMitsubaRenderSettings::_Sync(HdSceneDelegate* sceneDelegate,

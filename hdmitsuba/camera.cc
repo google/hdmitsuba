@@ -14,7 +14,6 @@
 
 #include "hdmitsuba/camera.h"
 
-#include <algorithm>
 #include <optional>
 #include <string>
 #include <utility>
@@ -24,7 +23,6 @@
 #include <pxr/base/gf/vec2f.h>
 #include <pxr/base/tf/staticTokens.h>
 #include <pxr/base/tf/token.h>
-#include <pxr/base/vt/types.h>
 #include <pxr/imaging/hd/camera.h>
 #include <pxr/imaging/hd/renderDelegate.h>
 #include <pxr/imaging/hd/sceneDelegate.h>

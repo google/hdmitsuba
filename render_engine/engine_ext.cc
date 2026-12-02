@@ -22,7 +22,6 @@
 #include <variant>
 #include <vector>
 
-#include <absl/log/check.h>
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/optional.h>

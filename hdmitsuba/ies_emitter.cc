@@ -428,7 +428,7 @@ class IesEmitter final : public Emitter<Float, Spectrum> {
       return 0.f;
     }
     return m_nested->eval(si, active) *
-           eval_shaping(si.to_world(si.wi), si.time, si.wavelengths, active);
+           EvalShaping(si.to_world(si.wi), si.time, si.wavelengths, active);
   }
 
   std::pair<Ray3f, Spectrum> sample_ray(Float time, Float wavelength_sample,
@@ -438,7 +438,7 @@ class IesEmitter final : public Emitter<Float, Spectrum> {
     MI_MASKED_FUNCTION(mitsuba::ProfilerPhase::EndpointSampleRay, active);
     auto [ray, weight] =
         m_nested->sample_ray(time, wavelength_sample, sample2, sample3, active);
-    return {ray, weight * eval_shaping(ray.d, time, ray.wavelengths, active)};
+    return {ray, weight * EvalShaping(ray.d, time, ray.wavelengths, active)};
   }
 
   std::pair<DirectionSample3f, Spectrum> sample_direction(
@@ -447,7 +447,7 @@ class IesEmitter final : public Emitter<Float, Spectrum> {
     MI_MASKED_FUNCTION(mitsuba::ProfilerPhase::EndpointSampleDirection, active);
     auto [ds, weight] = m_nested->sample_direction(it, sample, active);
     ds.emitter = this;
-    return {ds, weight * eval_shaping(-ds.d, it.time, it.wavelengths, active)};
+    return {ds, weight * EvalShaping(-ds.d, it.time, it.wavelengths, active)};
   }
 
   Float pdf_direction(const Interaction3f& it, const DirectionSample3f& ds,
@@ -462,7 +462,7 @@ class IesEmitter final : public Emitter<Float, Spectrum> {
       return 0.f;
     }
     return m_nested->eval_direction(it, ds, active) *
-           eval_shaping(-ds.d, it.time, it.wavelengths, active);
+           EvalShaping(-ds.d, it.time, it.wavelengths, active);
   }
 
   std::pair<PositionSample3f, Float> sample_position(
@@ -521,7 +521,7 @@ class IesEmitter final : public Emitter<Float, Spectrum> {
   // interpolation weight of knot `i + 1`, clamped to the first and last knots.
   // Duplicate knots (steps) are never selected from the inside, so steps stay
   // sharp.
-  std::pair<UInt32, Float> lookup(const Axis& axis, const FloatStorage& knots,
+  std::pair<UInt32, Float> Lookup(const Axis& axis, const FloatStorage& knots,
                                   const Float& x) const {
     if (axis.inv_step > 0.f) {
       Float t = (x - axis.front) * axis.inv_step;
@@ -540,10 +540,10 @@ class IesEmitter final : public Emitter<Float, Spectrum> {
 
   // Evaluates the profile, cone and focus in the world-space emission direction
   // `w`, as hdEmbree.
-  Spectrum eval_shaping(const Vector3f& w, const Float& time,
-                        const Wavelength& wavelengths, Mask active) const {
+  Spectrum EvalShaping(const Vector3f& w, const Float& time,
+                       const Wavelength& wavelengths, Mask active) const {
     Vector3f local = world_transform(time).inverse() * w;
-    Float value = m_theta.size > 0 ? eval_profile(local, active) : Float(1.f);
+    Float value = m_theta.size > 0 ? EvalProfile(local, active) : Float(1.f);
     if (m_has_cone) {
       // Smooth falloff from `start` to `cutoff`, or a hard cutoff if they
       // match.
@@ -569,7 +569,7 @@ class IesEmitter final : public Emitter<Float, Spectrum> {
   }
 
   // Evaluates the profile in the light-space emission direction `local`.
-  Float eval_profile(const Vector3f& local, Mask active) const {
+  Float EvalProfile(const Vector3f& local, Mask active) const {
     Float theta = dr::safe_acos(local.z());
     // As OpenUSD's `PxrIESFile::eval`.
     theta = dr::select(
@@ -583,8 +583,8 @@ class IesEmitter final : public Emitter<Float, Spectrum> {
     Float phi = dr::atan2(local.y(), -local.x());
     phi = dr::select(phi < 0.f, phi + dr::TwoPi<Float>, phi);
 
-    auto [v_idx, v_weight] = lookup(m_theta, m_theta_knots, theta);
-    auto [h_idx, h_weight] = lookup(m_phi, m_phi_knots, phi);
+    auto [v_idx, v_weight] = Lookup(m_theta, m_theta_knots, theta);
+    auto [h_idx, h_weight] = Lookup(m_phi, m_phi_knots, phi);
     UInt32 i0 = h_idx * m_theta.size + v_idx;
     UInt32 i1 = i0 + m_theta.size;
     auto value = [&](const UInt32& i) {

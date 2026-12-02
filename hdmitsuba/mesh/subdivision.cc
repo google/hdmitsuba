@@ -15,7 +15,6 @@
 #include "hdmitsuba/mesh/subdivision.h"
 
 #include <algorithm>
-#include <cstring>
 #include <memory>
 #include <numeric>
 #include <type_traits>
@@ -76,21 +75,21 @@ auto VisitRefinableArray(const VtValue& value, Fn&& fn)
 
 // Evaluates subdivision stencils for a primvar array.
 template <typename T>
-VtArray<T> EvalSubdivisionStencil(const VtArray<T>& coarsePrimvar,
+VtArray<T> EvalSubdivisionStencil(const VtArray<T>& coarse_primvar,
                                   const OpenSubdiv::Far::StencilTable* stencil,
                                   bool include_coarse = true) {
   const int num_coarse = include_coarse ? stencil->GetNumControlVertices() : 0;
   const int num_refined = stencil->GetNumStencils();
   VtArray<T> refined_primvar(num_coarse + num_refined);
   T* dst_ptr = refined_primvar.data();
-  const size_t src_size = coarsePrimvar.size();
+  const size_t src_size = coarse_primvar.size();
 
   // 1. Copy coarse primvars.
   if (include_coarse) {
     const size_t num_src_to_copy =
         std::min(static_cast<size_t>(num_coarse), src_size);
     for (size_t i = 0; i < num_src_to_copy; ++i) {
-      dst_ptr[i] = coarsePrimvar[i];
+      dst_ptr[i] = coarse_primvar[i];
     }
   }
 
@@ -112,7 +111,7 @@ VtArray<T> EvalSubdivisionStencil(const VtArray<T>& coarsePrimvar,
       const int index = indices[stencil_offset + j];
       const float weight = weights[stencil_offset + j];
       if (index >= 0 && static_cast<size_t>(index) < src_size) {
-        refined_value += coarsePrimvar[index] * weight;
+        refined_value += coarse_primvar[index] * weight;
       }
     }
     dst_ptr[num_coarse + i] = refined_value;
