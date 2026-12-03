@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import drjit as dr
@@ -354,3 +355,152 @@ def get_implicit_surface_parts(
           'flip_normals': True,
       },
   }
+
+
+def strip_nested_ids(spec: dict[str, Any]) -> dict[str, Any]:
+  """Returns a copy of `spec` with all nested `'id'` keys removed.
+
+  Args:
+    spec: Nested Mitsuba plugin dictionary.
+
+  Returns:
+    A copy of `spec` with `'id'` keys stripped recursively.
+  """
+  return {
+      key: strip_nested_ids(child) if isinstance(child, dict) else child
+      for key, child in spec.items()
+      if key != 'id'
+  }
+
+
+_UNSUPPORTED_SHAPE_KEYS = (
+    ('type', 'native UsdGeom schemas'),
+    ('to_world', 'USD xformOps'),
+    ('emitter', 'mitsuba:emitter:*'),
+    ('sensor', 'UsdGeomCamera with mitsuba:sensor:shape'),
+)
+_IMPLICIT_SURFACE_GEOMETRY_KEYS = ('radius', 'center', 'p0', 'p1')
+
+
+def sanitize_shape_overrides(
+    overrides: Mapping[str, Any],
+    prim_path: Any,
+    *,
+    is_prototype: bool = False,
+    is_multipart: bool = False,
+    is_implicit_surface: bool = False,
+) -> dict[str, Any]:
+  """Strips unsupported `mitsuba:shape:*` keys with warnings.
+
+  Args:
+    overrides: Parsed `mitsuba:shape:` override dictionary.
+    prim_path: USD prim path used in diagnostic warnings.
+    is_prototype: Whether the shape is an instancer prototype.
+    is_multipart: Whether the shape expands into multiple Mitsuba shapes.
+    is_implicit_surface: Whether the shape is an analytic/implicit surface.
+
+  Returns:
+    A sanitized copy of `overrides`.
+  """
+  sanitized = dict(overrides)
+  for key, alternative in _UNSUPPORTED_SHAPE_KEYS:
+    if key in sanitized:
+      Tf.Warn(
+          f"Ignoring unsupported mitsuba:shape:{key} on '{prim_path}';"
+          f' use {alternative} instead.'
+      )
+      sanitized.pop(key)
+  if is_implicit_surface:
+    for key in _IMPLICIT_SURFACE_GEOMETRY_KEYS:
+      if key in sanitized:
+        Tf.Warn(
+            f"Ignoring unsupported mitsuba:shape:{key} on '{prim_path}';"
+            ' use native UsdGeomSphere/UsdGeomCylinder attributes instead.'
+        )
+        sanitized.pop(key)
+  if is_prototype or is_multipart:
+    sanitized.pop('id', None)
+  return sanitized
+
+
+def merge_shape_overrides(
+    shape_dict: dict[str, Any], shape_overrides: Mapping[str, Any]
+) -> None:
+  """Applies `mitsuba:shape:*` overrides onto `shape_dict` in place.
+
+  Args:
+    shape_dict: Target Mitsuba shape dictionary to update in place.
+    shape_overrides: Sanitized `mitsuba:shape:*` override dictionary.
+  """
+  for key, value in shape_overrides.items():
+    if isinstance(value, dict) and not value.get('type'):
+      Tf.Warn(
+          f"Missing 'type' attribute for nested Mitsuba plugin '{key}';"
+          ' skipping.'
+      )
+      continue
+    shape_dict[key] = value
+
+
+def preinstantiate_shared_shape_children(
+    shape_overrides: dict[str, Any],
+) -> None:
+  """Pre-instantiates shareable `bsdf`/`interior`/`exterior` plugins in place.
+
+  Args:
+    shape_overrides: Sanitized `mitsuba:shape:*` override dictionary.
+  """
+  for key in ('bsdf', 'interior', 'exterior'):
+    child = shape_overrides.get(key)
+    if not isinstance(child, dict):
+      continue
+    if not child.get('type'):
+      Tf.Warn(
+          f"Missing 'type' attribute for nested Mitsuba plugin '{key}';"
+          ' skipping.'
+      )
+      shape_overrides.pop(key)
+      continue
+    shape_overrides[key] = mi.load_dict(child)
+
+
+def apply_implicit_surface_overrides(
+    prim: Usd.Prim,
+    parts: dict[str, dict[str, Any]],
+    time: Usd.TimeCode,
+    shape_overrides: Mapping[str, Any],
+    bsdf: mi.BSDF | None,
+    interior_medium: mi.Medium | None,
+) -> None:
+  """Applies `mitsuba:shape:*` overrides, visibility, and BSDF defaults.
+
+  Args:
+    prim: The USD implicit surface prim.
+    parts: Implicit surface part dictionaries from `get_implicit_surface_parts`.
+    time: The time code to evaluate visibility at.
+    shape_overrides: Sanitized `mitsuba:shape:` overrides.
+    bsdf: Converted material BSDF, if any.
+    interior_medium: Converted interior medium, if any.
+  """
+  overrides = dict(shape_overrides)
+  extra_flip_normals = bool(overrides.pop('flip_normals', False))
+  if len(parts) > 1:
+    preinstantiate_shared_shape_children(overrides)
+  visibility = get_ray_visibility(prim, time)
+  part_overrides = overrides
+  for part_index, part in enumerate(parts.values()):
+    if part_index == 1:
+      part_overrides = strip_nested_ids(overrides)
+    part['visibility'] = visibility
+    if extra_flip_normals:
+      part['flip_normals'] = not part.get('flip_normals', False)
+    if interior_medium is not None:
+      part['interior'] = interior_medium
+    merge_shape_overrides(part, part_overrides)
+    if 'bsdf' not in part:
+      if bsdf is not None:
+        part['bsdf'] = bsdf
+      elif 'interior' in part or 'exterior' in part:
+        part['bsdf'] = {'type': 'null'}
+      elif 'emitter' in part:
+        part['bsdf'] = {'type': 'diffuse', 'reflectance': 0.0}

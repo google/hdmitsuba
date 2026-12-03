@@ -27,6 +27,7 @@
 #include <pxr/pxr.h>
 #include <pxr/usd/sdf/path.h>
 
+#include "hdmitsuba/plugin_builder.h"
 #include "hdmitsuba/spec_types.h"
 
 PXR_NAMESPACE_OPEN_SCOPE
@@ -89,6 +90,8 @@ class HdMitsubaLight final : public HdLight {
 
   TfToken type_id_;
   std::optional<RebuildKey> rebuild_key_;
+  PluginSpecNode emitter_spec_;
+  PluginSpecNode shape_spec_;
   bool warned_unsupported_motion_ = false;
 };
 
