@@ -105,10 +105,14 @@ struct LightSpec : public BaseSpec {
   ShapingSpec shaping;
   bool transform_dirty = true;
   bool emission_dirty = true;
+  PluginSpecNode emitter_spec;
 
   void FoldPendingFrom(const LightSpec& prev) {
     transform_dirty = (transform != prev.transform) || prev.transform_dirty;
     emission_dirty = (emission != prev.emission) || prev.emission_dirty;
+    if (emitter_spec != prev.emitter_spec) {
+      needs_rebuild = true;
+    }
     BaseSpec::FoldPendingFrom(prev);
   }
 
@@ -133,7 +137,11 @@ struct LightSpec : public BaseSpec {
   GfVec3f TexturedDomeTint() const {
     const float mean = (emission[0] + emission[1] + emission[2]) / 3.0f;
     if (prim_type != HdPrimTypeTokens->domeLight || texture_file_path.empty() ||
-        mean <= 0.0f) {
+        mean <= 0.0f ||
+        (!emitter_spec.plugin_type.empty() &&
+         emitter_spec.plugin_type != "envmap") ||
+        emitter_spec.HasProperty("filename") ||
+        emitter_spec.HasProperty("bitmap")) {
       return GfVec3f(1.0f);
     }
     return emission / mean;
@@ -181,10 +189,14 @@ struct ImplicitSurface {
 struct MeshSpec : public BaseSpec {
   MeshGeometry geometry;
   GfMatrix4d transform;
+  // USD `UsdLux.MeshLightAPI` emitter, if applied to this mesh.
   std::optional<LightSpec> emitter_spec = std::nullopt;
   // If set, the shape is rendered as this native Mitsuba shape with a single
   // material, and the topology is unused.
   std::optional<ImplicitSurface> implicit_surface = std::nullopt;
+  // Authored `mitsuba:emitter:*` overrides or standalone native emitter spec
+  // (independent of `MeshLightAPI`, also applies to emissive materials).
+  PluginSpecNode mitsuba_emitter_spec;
   // Instance-to-world transforms when rendered through Mitsuba instances. For a
   // non-instanced mesh with an animated transform (or an implicit surface whose
   // transform is not supported by its native shape) this holds a single entry
@@ -205,6 +217,8 @@ struct MeshSpec : public BaseSpec {
         // A mirroring transform flips the triangle winding.
         (transform.GetDeterminant() < 0.0) !=
             (prev.transform.GetDeterminant() < 0.0) ||
+        motion_wrapped != prev.motion_wrapped ||
+        mitsuba_emitter_spec != prev.mitsuba_emitter_spec ||
         !std::equal(instance_transforms.begin(), instance_transforms.end(),
                     prev.instance_transforms.begin(),
                     prev.instance_transforms.end(),
@@ -217,6 +231,17 @@ struct MeshSpec : public BaseSpec {
   }
 };
 
+// Returns true if `emitter_spec` selects `directionalarea` (directly or nested
+// inside `ies`), which caches surface area at construction.
+inline bool HasDirectionalAreaEmitterSpec(const PluginSpecNode& emitter_spec) {
+  return emitter_spec.plugin_type == "directionalarea" ||
+         (emitter_spec.plugin_type == "ies" &&
+          std::any_of(emitter_spec.children.begin(),
+                      emitter_spec.children.end(), [](const auto& entry) {
+                        return HasDirectionalAreaEmitterSpec(entry.second);
+                      }));
+}
+
 struct CurveSpec : public BaseSpec {
   SdfPath material_id;
   ScalarAffineTransform4f transform;
@@ -225,6 +250,7 @@ struct CurveSpec : public BaseSpec {
   std::vector<uint32_t> segment_indices;  // Precomputed segment indices
   // Mitsuba ray visibility of the shape (`mitsuba:visibility` primvar).
   std::string visibility = "all";
+  PluginSpecNode mitsuba_emitter_spec;
 };
 
 struct ParticleFieldSpec : public BaseSpec {

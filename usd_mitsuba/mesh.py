@@ -121,13 +121,33 @@ def convert_mesh(
       prim if material_id.isEmpty else stage.GetPrimAtPath(material_id)
       for material_id in mesh_data.material_ids
   ]
+  emitter_overrides = (
+      {}
+      if custom_transform is not None
+      else util.extract_nested_dict(prim, 'mitsuba:emitter:', time)
+  )
+  stripped_overrides = (
+      util.strip_nested_ids(emitter_overrides)
+      if len(subprims) > 1 and emitter_overrides
+      else emitter_overrides
+  )
+
   # GeomSubsets share the sidedness of their mesh.
   double_sided = UsdGeom.Mesh(prim).GetDoubleSidedAttr().Get(time)
+  has_mesh_light = prim.HasAPI(UsdLux.MeshLightAPI)
   materials = [
       material.convert_mesh_material(
-          subprim, double_sided, time, fallback_prim=prim
+          subprim,
+          double_sided,
+          time,
+          fallback_prim=prim,
+          emitter_overrides=(
+              None
+              if has_mesh_light
+              else (emitter_overrides if sub_index == 0 else stripped_overrides)
+          ),
       )
-      for subprim in subprims
+      for sub_index, subprim in enumerate(subprims)
   ]
 
   # Emitters and sensors are only attached to top-level shapes: Mitsuba does
@@ -138,6 +158,7 @@ def convert_mesh(
   has_emitter_or_sensor = (
       prim.HasAPI(UsdLux.MeshLightAPI)
       or sensor_prim is not None
+      or bool(emitter_overrides.get('type'))
       or any(mat.emitter is not None for mat in materials)
   )
 
@@ -207,13 +228,18 @@ def convert_mesh(
       # MeshLightAPI takes precedence over material-driven emission. Each
       # sub-mesh needs its own emitter instance, and the world transform is
       # also the IES light frame of a mesh light.
-      mesh_light_emitter = light.convert_mesh_light(prim, time, world_transform)
+      sub_emitter_overrides = (
+          emitter_overrides if i == 0 else stripped_overrides
+      )
+      mesh_light_emitter = light.convert_mesh_light(
+          prim, time, world_transform, sub_emitter_overrides
+      )
       if mesh_light_emitter is not None:
         props['emitter'] = mesh_light_emitter
-        if mat.bsdf is None:
-          props['bsdf'] = mi.load_dict({'type': 'diffuse', 'reflectance': 0.0})
       elif mat.emitter is not None:
         props['emitter'] = mat.emitter
+      elif sub_emitter_overrides.get('type'):
+        props['emitter'] = mi.load_dict(sub_emitter_overrides)
 
       if sensor_prim is not None and i == 0:
         props['sensor'] = mi.load_dict(

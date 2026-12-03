@@ -47,6 +47,7 @@
 #include <pxr/usd/sdf/path.h>
 
 #include "hdmitsuba/debug_codes.h"
+#include "hdmitsuba/plugin_builder.h"
 #include "hdmitsuba/render_param.h"
 #include "hdmitsuba/scene_manager.h"
 #include "hdmitsuba/spec_types.h"
@@ -132,7 +133,8 @@ HdMitsubaCurves::HdMitsubaCurves(const SdfPath& id) : HdBasisCurves(id) {}
 HdDirtyBits HdMitsubaCurves::GetInitialDirtyBitsMask() const {
   return HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyRepr |
          HdChangeTracker::DirtyTopology | HdChangeTracker::DirtyTransform |
-         HdChangeTracker::DirtyVisibility | HdChangeTracker::DirtyMaterialId;
+         HdChangeTracker::DirtyVisibility | HdChangeTracker::DirtyMaterialId |
+         kDirtyMitsubaParams;
 }
 
 void HdMitsubaCurves::Sync(HdSceneDelegate* sceneDelegate,
@@ -245,9 +247,17 @@ void HdMitsubaCurves::Sync(HdSceneDelegate* sceneDelegate,
     material_id = material_path->GetTypedValue(0.0f);
   }
 
+  if (!in_scene_ || (*dirtyBits & kDirtyMitsubaParams) != 0) {
+    ScopedResolverCache resolver_cache(
+        static_cast<HdMitsubaRenderParam*>(renderParam)->ResolverCacheData());
+    mitsuba_emitter_spec_ = ParsePluginSpec(GetMitsubaDataSource(data_source),
+                                            kMitsubaEmitterNamespace);
+  }
+
   // 6. Convert data to CurveSpec and pass it to the scene manager.
   CurveSpec spec;
   spec.id = id;
+  spec.mitsuba_emitter_spec = mitsuba_emitter_spec_;
   spec.transform = UsdToMitsubaTransform(transform);
   spec.material_id = std::move(material_id);
   spec.needs_rebuild = true;

@@ -38,10 +38,12 @@
 #include <pxr/base/tf/staticTokens.h>
 #include <pxr/base/tf/type.h>
 #include <pxr/base/vt/value.h>
+#include <pxr/imaging/hd/changeTracker.h>
 #include <pxr/imaging/hd/dataSource.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/imaging/hd/sceneIndex.h>
+#include <pxr/imaging/hd/types.h>
 #include <pxr/imaging/hd/visibilitySchema.h>
 #include <pxr/imaging/hd/xformSchema.h>
 #include <pxr/pxr.h>
@@ -52,6 +54,14 @@ PXR_NAMESPACE_OPEN_SCOPE
 
 // Prefix used for Mitsuba mesh vertex attributes created from USD primvars.
 inline constexpr std::string_view kVertexAttributePrefix = "vertex_";
+
+// Attribute namespace for Mitsuba emitter plugin specs (`mitsuba:emitter:*`).
+inline constexpr std::string_view kMitsubaEmitterNamespace = "mitsuba:emitter:";
+
+// Custom Hydra rprim dirty bit for `mitsuba:*` attributes (leaves
+// `HdChangeTracker::CustomBitsBegin` for `HdMitsubaMesh::DirtyLight`).
+inline constexpr HdDirtyBits kDirtyMitsubaParams =
+    HdChangeTracker::CustomBitsBegin << 1;
 
 // Primvars that a material reads as mesh attributes, paired with the number of
 // channels read (1 or 3). A primvar read with both channel counts appears
