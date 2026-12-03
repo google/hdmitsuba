@@ -57,6 +57,8 @@ inline constexpr std::string_view kVertexAttributePrefix = "vertex_";
 
 // Attribute namespace for Mitsuba emitter plugin specs (`mitsuba:emitter:*`).
 inline constexpr std::string_view kMitsubaEmitterNamespace = "mitsuba:emitter:";
+// Attribute namespace for Mitsuba shape plugin specs (`mitsuba:shape:*`).
+inline constexpr std::string_view kMitsubaShapeNamespace = "mitsuba:shape:";
 
 // Custom Hydra rprim dirty bit for `mitsuba:*` attributes (leaves
 // `HdChangeTracker::CustomBitsBegin` for `HdMitsubaMesh::DirtyLight`).

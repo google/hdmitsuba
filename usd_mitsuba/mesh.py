@@ -60,11 +60,12 @@ def _to_mitsuba_mesh(
   has_vertex_normals = 'normals' in primvars
   # Without (authored or computed) normals the mesh is flat shaded. Requesting
   # face normals keeps Mitsuba from deriving smooth shading normals of its own.
-  properties['face_normals'] = not has_vertex_normals
+  if 'face_normals' not in properties:
+    properties['face_normals'] = not has_vertex_normals
   texture_coordinates = np.array(primvars['st']) if 'st' in primvars else None
 
   normals = mi.TensorXf()
-  if has_vertex_normals:
+  if has_vertex_normals and not properties['face_normals']:
     normals = mi.TensorXf(np.array(primvars['normals'], dtype=np.float32))
   texcoords = mi.TensorXf()
   if texture_coordinates is not None:
@@ -82,6 +83,28 @@ def _to_mitsuba_mesh(
   )
   hdmitsuba_ext.add_mesh_attributes(mi_mesh, sub, mesh_attributes)
   return mi_mesh
+
+
+def _set_plugin_properties(
+    properties: mi.Properties, overrides: Mapping[str, Any]
+) -> None:
+  """Applies scalar parameters and instantiated child plugins onto `properties`."""
+  for key, value in overrides.items():
+    if not isinstance(value, dict):
+      properties[key] = value
+      continue
+    if not value.get('type'):
+      Tf.Warn(
+          f"Missing 'type' attribute for nested Mitsuba plugin '{key}';"
+          ' skipping.'
+      )
+      continue
+    loaded = mi.load_dict(value)
+    if isinstance(loaded, list):
+      for index, item in enumerate(loaded):
+        properties[f'{key}_{index}'] = item
+    else:
+      properties[key] = loaded
 
 
 def convert_mesh(
@@ -213,14 +236,24 @@ def convert_mesh(
           mesh_data.material_ids, subprims, materials
       )
   }
+  shape_overrides = util.sanitize_shape_overrides(
+      util.extract_nested_dict(prim, 'mitsuba:shape:', time),
+      prim.GetPath(),
+      is_prototype=custom_transform is not None,
+      is_multipart=len(sub_meshes) > 1,
+  )
+  custom_id = shape_overrides.pop('id', None)
+  util.preinstantiate_shared_shape_children(shape_overrides)
+
   visibility = util.get_ray_visibility(prim, time)
   converted_meshes = {}
+  sub_shape_overrides = shape_overrides
   for i, sub in enumerate(sub_meshes):
+    if i == 1:
+      sub_shape_overrides = util.strip_nested_ids(shape_overrides)
     subprim, mat = materials_by_id[sub.material_id]
     props = mi.Properties()
     props['visibility'] = visibility
-    if mat.bsdf is not None:
-      props['bsdf'] = mat.bsdf
     if mat.interior_medium is not None:
       props['interior'] = mat.interior_medium
 
@@ -246,12 +279,29 @@ def convert_mesh(
             camera.usd_to_mitsuba(UsdGeom.Camera(sensor_prim), time=time)
         )
 
-    converted_meshes[util.get_mitsuba_id(subprim)] = _to_mitsuba_mesh(
+    _set_plugin_properties(props, sub_shape_overrides)
+    if 'bsdf' not in props:
+      if mat.bsdf is not None:
+        props['bsdf'] = mat.bsdf
+      elif 'interior' in props or 'exterior' in props:
+        props['bsdf'] = mi.load_dict({'type': 'null'})
+      elif 'emitter' in props:
+        props['bsdf'] = mi.load_dict({'type': 'diffuse', 'reflectance': 0.0})
+
+    mesh_id = (
+        custom_id
+        if motion_transform is None and custom_id
+        else util.get_mitsuba_id(subprim)
+    )
+    props.set_id(mesh_id)
+    converted_meshes[mesh_id] = _to_mitsuba_mesh(
         sub, props, mat.mesh_attributes
     )
 
   if motion_transform is not None and converted_meshes:
     return motion.wrap_in_instance(
-        util.get_mitsuba_id(prim), converted_meshes.values(), motion_transform
+        custom_id or util.get_mitsuba_id(prim),
+        converted_meshes.values(),
+        motion_transform,
     )
   return converted_meshes

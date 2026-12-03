@@ -144,20 +144,24 @@ def convert_point_instancer(
           group_dict[f'shape_{shape_idx}'] = mesh_obj
           shape_idx += 1
       elif parts := util.get_implicit_surface_parts(child_prim, time):
+        shape_overrides = util.sanitize_shape_overrides(
+            util.extract_nested_dict(child_prim, 'mitsuba:shape:', time),
+            child_prim.GetPath(),
+            is_prototype=True,
+            is_multipart=len(parts) > 1,
+            is_implicit_surface=True,
+        )
         child_to_prototype = util.to_mitsuba_transform(relative_trans)
         # Like mesh prototypes, these carry no emitter, which Mitsuba does not
         # support on instances.
         bsdf, _, _, interior_medium = material.convert_material(
             child_prim, time=time
         )
-        visibility = util.get_ray_visibility(child_prim, time)
+        util.apply_implicit_surface_overrides(
+            child_prim, parts, time, shape_overrides, bsdf, interior_medium
+        )
         for part in parts.values():
           part['to_world'] = child_to_prototype @ part['to_world']
-          part['visibility'] = visibility
-          if bsdf is not None:
-            part['bsdf'] = bsdf
-          if interior_medium is not None:
-            part['interior'] = interior_medium
           group_dict[f'shape_{shape_idx}'] = part
           shape_idx += 1
       elif child_prim.IsA(UsdGeom.Points):

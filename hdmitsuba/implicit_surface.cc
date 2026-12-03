@@ -162,10 +162,14 @@ void HdMitsubaImplicitSurface::Sync(HdSceneDelegate* sceneDelegate,
     if (!in_scene_ || (*dirtyBits & kDirtyMitsubaParams) != 0) {
       ScopedResolverCache resolver_cache(
           static_cast<HdMitsubaRenderParam*>(renderParam)->ResolverCacheData());
-      mitsuba_emitter_spec_ = ParsePluginSpec(GetMitsubaDataSource(prim_source),
-                                              kMitsubaEmitterNamespace);
+      const HdContainerDataSourceHandle mitsuba_ds =
+          GetMitsubaDataSource(prim_source);
+      mitsuba_emitter_spec_ =
+          ParsePluginSpec(mitsuba_ds, kMitsubaEmitterNamespace);
+      shape_spec_ = ParsePluginSpec(mitsuba_ds, kMitsubaShapeNamespace);
     }
     spec.mitsuba_emitter_spec = mitsuba_emitter_spec_;
+    spec.shape_spec = shape_spec_;
   }
   for (const HdPrimvarDescriptor& descriptor :
        GetPrimvarDescriptors(sceneDelegate, HdInterpolationConstant)) {

@@ -661,4 +661,10 @@ def convert_light(
     )
     emitter_dict['bsdf'] = {'type': 'null'}
     emitter_dict['visibility'] = visibility or 'secondary'
+    shape_overrides = util.sanitize_shape_overrides(
+        util.extract_nested_dict(prim, 'mitsuba:shape:', time),
+        prim.GetPath(),
+        is_implicit_surface=True,
+    )
+    util.merge_shape_overrides(emitter_dict, shape_overrides)
   return emitter_dict

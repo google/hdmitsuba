@@ -703,11 +703,13 @@ PrimTranslator<Float, Spectrum>::ParsePreviewSurface(
 
 namespace {
 
-void WarnUnqueriedEmitterProperties(const mitsuba::Properties& props,
-                                    const SdfPath& id) {
+void WarnUnqueriedProperties(const mitsuba::Properties& props,
+                             std::string_view kind, std::string_view id) {
   if (const std::vector<std::string> unqueried = props.unqueried();
       !unqueried.empty()) {
-    TF_WARN("Unreferenced Mitsuba emitter properties on '%s': %s", id.GetText(),
+    TF_WARN("Unreferenced Mitsuba %.*s properties on '%.*s': %s",
+            static_cast<int>(kind.size()), kind.data(),
+            static_cast<int>(id.size()), id.data(),
             absl::StrJoin(unqueried, ", ").c_str());
   }
 }
@@ -727,7 +729,7 @@ mitsuba::ref<mitsuba::Object> CreateMaterialEmitter(
   mitsuba::ref<mitsuba::Object> emitter =
       mitsuba::PluginManager::instance()->create_object(
           props, variant, mitsuba::ObjectType::Emitter);
-  WarnUnqueriedEmitterProperties(props, id);
+  WarnUnqueriedProperties(props, "emitter", id.GetText());
   return emitter;
 }
 
@@ -900,7 +902,7 @@ mitsuba::Properties MaybeWrapIesProps(mitsuba::Properties nested_props,
   props.set("nested_emitter",
             mitsuba::PluginManager::instance()->create_object(
                 nested_props, Emitter::Variant, Emitter::Type));
-  WarnUnqueriedEmitterProperties(nested_props, spec.id);
+  WarnUnqueriedProperties(nested_props, "emitter", spec.id.GetText());
   if (!shaping.ies_file_path.empty()) {
     props.set("filename", shaping.ies_file_path);
     props.set("angle_scale", shaping.ies_angle_scale);
@@ -1031,7 +1033,8 @@ PrimTranslator<Float, Spectrum>::BuildLight(const LightSpec& spec) {
   if (spec.IsAreaLight()) {
     res.shape = mitsuba::PluginManager::instance()
                     ->create_object<mitsuba::Shape<Float, Spectrum>>(props);
-    res.shape->set_id(spec.id.GetAsString());
+    WarnUnqueriedProperties(props, "shape", spec.id.GetText());
+    res.shape->set_id(props.id().empty() ? spec.id.GetAsString() : props.id());
     if constexpr (dr::is_jit_v<Float>) {
       // Mitsuba's rectangle/disk constructors leave transforms or tangent
       // vectors as JIT literals; make them opaque from Frame 1 to avoid
@@ -1048,7 +1051,7 @@ PrimTranslator<Float, Spectrum>::BuildLight(const LightSpec& spec) {
   } else {
     res.emitter = mitsuba::PluginManager::instance()
                       ->create_object<mitsuba::Emitter<Float, Spectrum>>(props);
-    WarnUnqueriedEmitterProperties(props, spec.id);
+    WarnUnqueriedProperties(props, "emitter", spec.id.GetText());
     if (props.id().empty()) {
       res.emitter->set_id(spec.id.GetString());
     }
@@ -1083,7 +1086,7 @@ PrimTranslator<Float, Spectrum>::CreateAreaEmitter(
       mitsuba::PluginManager::instance()->create_object(
           emitter_props, mitsuba::Emitter<Float, Spectrum>::Variant,
           mitsuba::Emitter<Float, Spectrum>::Type);
-  WarnUnqueriedEmitterProperties(emitter_props, spec.id);
+  WarnUnqueriedProperties(emitter_props, "emitter", spec.id.GetText());
   return emitter;
 }
 
@@ -1116,7 +1119,14 @@ PrimTranslator<Float, Spectrum>::BuildLightProperties(const LightSpec& spec) {
     SetTransformProperty(props, AreaShapeTransform(spec));
     props.set("visibility", spec.visibility);
     props.set("emitter", CreateAreaEmitter(spec, spec.emitter_spec));
-    props.set("bsdf", NullBsdf());
+    const PluginSpecNode shape_spec =
+        SanitizeShapeSpec(spec.shape_spec, spec.id, /*is_prototype=*/false,
+                          /*is_multipart=*/false, /*is_implicit_surface=*/true);
+    MergePluginProperties(props, shape_spec,
+                          mitsuba::Shape<Float, Spectrum>::Variant);
+    if (!props.has_property("bsdf")) {
+      props.set("bsdf", NullBsdf());
+    }
     return props;
   };
 
@@ -1751,7 +1761,8 @@ PrimTranslator<Float, Spectrum>::BuildMesh(
     const VertexPrimvarMap& primvars,
     const MeshAttributeRequests& mesh_attributes, mitsuba::Object* bsdf,
     mitsuba::Object* emitter_ptr, mitsuba::Object* sensor_ptr,
-    const std::string& visibility, mitsuba::Object* interior_medium) {
+    const std::string& visibility, mitsuba::Object* interior_medium,
+    mitsuba::Object* exterior_medium, const PluginSpecNode* shape_spec) {
   using Mesh = mitsuba::Mesh<Float, Spectrum>;
 
   auto points_it = primvars.find(HdTokens->points);
@@ -1790,15 +1801,35 @@ PrimTranslator<Float, Spectrum>::BuildMesh(
   if (interior_medium != nullptr) {
     props.set("interior", interior_medium);
   }
+  if (exterior_medium != nullptr) {
+    props.set("exterior", exterior_medium);
+  }
   if (bsdf != nullptr) {
     props.set("bsdf", bsdf);
   }
-  mitsuba::ref<Mesh> mesh = new Mesh(props);
-  mesh->set_id(id);
+  if (shape_spec != nullptr && !shape_spec->Empty()) {
+    MergePluginProperties(props, *shape_spec,
+                          mitsuba::Shape<Float, Spectrum>::Variant);
+  }
+  bool flip_normals = false;
+  mitsuba::ref<Mesh> mesh;
+  try {
+    flip_normals = props.get<bool>("flip_normals", false);
+    props.remove_property("flip_normals");
+    mesh = new Mesh(props);
+    WarnUnqueriedProperties(props, "shape", id);
+  } catch (const std::exception& e) {
+    TF_WARN("Failed to create mesh '%s': %s", id.c_str(), e.what());
+    return nullptr;
+  }
+  if (mesh->id().empty()) {
+    mesh->set_id(id);
+  }
 
+  const bool use_vertex_normals = has_normals && !mesh->has_face_normals();
   mitsuba::PackedMesh packed(
       dr::backend_v<Float>, vertex_count, face_count,
-      mitsuba::make_layout(has_normals, texcoords_ptr != nullptr));
+      mitsuba::make_layout(use_vertex_normals, texcoords_ptr != nullptr));
 
   const GfVec3f* points_ptr = points_array.cdata();
   float* vrec = packed.vertices.data();
@@ -1808,7 +1839,7 @@ PrimTranslator<Float, Spectrum>::BuildMesh(
     vrec[mitsuba::PackedPositionOffset + 1] = p[1];
     vrec[mitsuba::PackedPositionOffset + 2] = p[2];
     packed.bbox.expand(mitsuba::PackedMesh::ScalarPoint3f(p[0], p[1], p[2]));
-    if (normals_ptr) {
+    if (use_vertex_normals) {
       const GfVec3f& n = normals_ptr[i];
       vrec[mitsuba::PackedFrameOffset + 0] = n[0];
       vrec[mitsuba::PackedFrameOffset + 1] = n[1];
@@ -1838,6 +1869,11 @@ PrimTranslator<Float, Spectrum>::BuildMesh(
     frec[3] = 0u;
   }
 
+  if (flip_normals) {
+    packed.set_transform(ScalarAffineTransform4f(), /*flip_normals=*/true);
+    packed.transform_records();
+  }
+
   AddPackedMeshAttributes(packed, vertex_count, primvars, mesh_attributes);
   mesh->from_packed(std::move(packed));
   return mitsuba::ref<mitsuba::Shape<Float, Spectrum>>(mesh.get());
@@ -1846,7 +1882,8 @@ PrimTranslator<Float, Spectrum>::BuildMesh(
 MI_VARIANT void PrimTranslator<Float, Spectrum>::UpdateMeshInPlace(
     mitsuba::Object* mesh_obj, const VtIntArray& face_indices,
     const VertexPrimvarMap& primvars,
-    const MeshAttributeRequests& mesh_attributes, HdDirtyBits dirty_bits) {
+    const MeshAttributeRequests& mesh_attributes, HdDirtyBits dirty_bits,
+    bool flip_normals) {
   using Mesh = mitsuba::Mesh<Float, Spectrum>;
   using TensorXf32 = typename Mesh::TensorXf32;
   using TensorXu32 = typename Mesh::TensorXu32;
@@ -1873,22 +1910,46 @@ MI_VARIANT void PrimTranslator<Float, Spectrum>::UpdateMeshInPlace(
   cb.set<TensorXf32>("positions", LoadFloatTensor<Mesh>(points_array.cdata(),
                                                         vertex_count, 3));
   if (update_topology_and_uvs) {
-    cb.set<TensorXu32>("faces",
-                       LoadFaceTensor<Mesh>(face_indices.cdata(), face_count));
+    if (flip_normals) {
+      std::vector<uint32_t> flipped_faces(face_count * 3);
+      const int* faces_in = face_indices.cdata();
+      for (size_t i = 0; i < face_count; ++i) {
+        flipped_faces[i * 3 + 0] = static_cast<uint32_t>(faces_in[i * 3 + 2]);
+        flipped_faces[i * 3 + 1] = static_cast<uint32_t>(faces_in[i * 3 + 1]);
+        flipped_faces[i * 3 + 2] = static_cast<uint32_t>(faces_in[i * 3 + 0]);
+      }
+      cb.set<TensorXu32>(
+          "faces", LoadFaceTensor<Mesh>(flipped_faces.data(), face_count));
+    } else {
+      cb.set<TensorXu32>(
+          "faces", LoadFaceTensor<Mesh>(face_indices.cdata(), face_count));
+    }
     keys.push_back("faces");
   }
 
   auto normals_it = primvars.find(HdTokens->normals);
   if (normals_it != primvars.end() && mesh->has_normals()) {
     const auto& normals_array = normals_it->second.UncheckedGet<VtVec3fArray>();
-    cb.set<TensorXf32>(
-        "normals",
-        LoadFloatTensor<Mesh>(normals_array.cdata(), normals_array.size(), 3));
+    if (flip_normals) {
+      VtVec3fArray flipped_normals(normals_array.size());
+      for (size_t i = 0; i < normals_array.size(); ++i) {
+        flipped_normals[i] = -normals_array[i];
+      }
+      cb.set<TensorXf32>("normals",
+                         LoadFloatTensor<Mesh>(flipped_normals.cdata(),
+                                               flipped_normals.size(), 3));
+    } else {
+      cb.set<TensorXf32>("normals",
+                         LoadFloatTensor<Mesh>(normals_array.cdata(),
+                                               normals_array.size(), 3));
+    }
+    keys.push_back("normals");
+  } else if (mesh->has_face_normals()) {
+    // Keep Mitsuba from recomputing vertex normals for flat-shaded meshes;
+    // meshes with `mitsuba:shape:face_normals = false` and no authored USD
+    // normals omit "normals" so Mitsuba recomputes smooth normals on update.
+    keys.push_back("normals");
   }
-  // Always add "normals" to the keys: This prevents Mitsuba from recomputing
-  // the normals. We handle normal recomputation explicitly in the hydra
-  // delegate.
-  keys.push_back("normals");
 
   if (update_topology_and_uvs) {
     auto texcoords_it = primvars.find(_tokens->st);
@@ -1929,10 +1990,10 @@ MI_VARIANT void PrimTranslator<Float, Spectrum>::AttachMeshAttributes(
 }
 
 MI_VARIANT mitsuba::ref<mitsuba::Shape<Float, Spectrum>>
-PrimTranslator<Float, Spectrum>::BuildCurves(const CurveSpec& spec,
-                                             mitsuba::Object* bsdf,
-                                             mitsuba::Object* emitter_ptr,
-                                             mitsuba::Object* sensor_ptr) {
+PrimTranslator<Float, Spectrum>::BuildCurves(
+    const CurveSpec& spec, mitsuba::Object* bsdf, mitsuba::Object* emitter_ptr,
+    mitsuba::Object* sensor_ptr, mitsuba::Object* interior_medium,
+    mitsuba::Object* exterior_medium, const PluginSpecNode* shape_spec) {
   static const absl::NoDestructor<std::string> kCurveResourcePath([]() {
     if (auto plugin =
             PlugRegistry::GetInstance().GetPluginWithName("hdMitsuba")) {
@@ -1943,6 +2004,8 @@ PrimTranslator<Float, Spectrum>::BuildCurves(const CurveSpec& spec,
 
   const std::string id_str = spec.id.GetAsString();
   mitsuba::Properties props(spec.plugin_name);
+  props.set_id(id_str);
+  props.set("visibility", spec.visibility);
   if (!kCurveResourcePath->empty()) {
     props.set("filename", *kCurveResourcePath);
   } else {
@@ -1957,12 +2020,30 @@ PrimTranslator<Float, Spectrum>::BuildCurves(const CurveSpec& spec,
   if (sensor_ptr != nullptr) {
     props.set("sensor", sensor_ptr);
   }
-  props.set("visibility", spec.visibility);
+  if (interior_medium != nullptr) {
+    props.set("interior", interior_medium);
+  }
+  if (exterior_medium != nullptr) {
+    props.set("exterior", exterior_medium);
+  }
+  if (shape_spec != nullptr && !shape_spec->Empty()) {
+    MergePluginProperties(props, *shape_spec,
+                          mitsuba::Shape<Float, Spectrum>::Variant);
+  }
 
-  mitsuba::ref<mitsuba::Shape<Float, Spectrum>> shape =
-      mitsuba::PluginManager::instance()
-          ->template create_object<mitsuba::Shape<Float, Spectrum>>(props);
-  shape->set_id(id_str);
+  mitsuba::ref<mitsuba::Shape<Float, Spectrum>> shape;
+  try {
+    shape =
+        mitsuba::PluginManager::instance()
+            ->template create_object<mitsuba::Shape<Float, Spectrum>>(props);
+    WarnUnqueriedProperties(props, "shape", id_str);
+  } catch (const std::exception& e) {
+    TF_WARN("Failed to create curves '%s': %s", id_str.c_str(), e.what());
+    return nullptr;
+  }
+  if (shape->id().empty()) {
+    shape->set_id(id_str);
+  }
 
   TraversalCallback cb(/*recurse_objects=*/false);
   shape->traverse(&cb);

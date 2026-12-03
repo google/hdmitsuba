@@ -292,6 +292,37 @@ void StripNestedIds(PluginSpecNode* spec) {
   }
 }
 
+struct SharedShapeChildren {
+  mitsuba::ref<mitsuba::Object> bsdf;
+  mitsuba::ref<mitsuba::Object> interior;
+  mitsuba::ref<mitsuba::Object> exterior;
+};
+
+template <typename Float, typename Spectrum>
+SharedShapeChildren ExtractSharedShapeChildren(PluginSpecNode* shape_spec) {
+  SharedShapeChildren shared;
+  auto extract = [&](const std::string& key, mitsuba::ObjectType expected_type,
+                     mitsuba::ref<mitsuba::Object>* out) {
+    auto it = shape_spec->children.find(key);
+    if (it == shape_spec->children.end() || it->second.plugin_type.empty()) {
+      return;
+    }
+    *out = BuildPluginObject(
+        it->second, mitsuba::Shape<Float, Spectrum>::Variant, expected_type);
+    shape_spec->children.erase(it);
+  };
+  extract("bsdf", mitsuba::ObjectType::BSDF, &shared.bsdf);
+  extract("interior", mitsuba::ObjectType::Medium, &shared.interior);
+  extract("exterior", mitsuba::ObjectType::Medium, &shared.exterior);
+  return shared;
+}
+
+bool HasFlipNormals(const PluginSpecNode& shape_spec) {
+  auto it = shape_spec.params.find("flip_normals");
+  return it != shape_spec.params.end() &&
+         it->second.GetWithDefault<bool>(false);
+}
+
 }  // namespace
 
 template <typename Float, typename Spectrum>
@@ -302,7 +333,7 @@ class SceneModel final : public SceneManager {
   using PrimTranslator = PrimTranslator<Float, Spectrum>;
 
   struct CommittedMesh {
-    std::vector<mitsuba::ref<Shape>> meshes;
+    std::vector<std::pair<std::string, mitsuba::ref<Shape>>> meshes;
     mitsuba::ref<Shape> shapegroup = nullptr;
     std::vector<mitsuba::ref<Shape>> instances;
   };
@@ -338,6 +369,8 @@ class SceneModel final : public SceneManager {
     emitter_bsdf_props.set("reflectance", 0.0f);
     emitter_default_bsdf_ =
         PluginManager::instance()->create_object<BSDF>(emitter_bsdf_props);
+    null_bsdf_ =
+        PluginManager::instance()->create_object<BSDF>(Properties("null"));
   }
 
   ~SceneModel() override {
@@ -369,9 +402,18 @@ class SceneModel final : public SceneManager {
   static const VtValue& PrimvarValue(const VtValue& v) { return v; }
   static const VtValue& PrimvarValue(const PrimvarState& s) { return s.value; }
 
+  static bool HasMedium(const PluginSpecNode* shape_spec) {
+    return shape_spec != nullptr && (shape_spec->HasChildPlugin("interior") ||
+                                     shape_spec->HasChildPlugin("exterior"));
+  }
+
   template <typename Map>
   ref<BSDF> ResolveBsdf(const SdfPath& material_id, const Map& primvars,
-                        bool is_emitter = false) {
+                        bool is_emitter = false,
+                        const PluginSpecNode* shape_spec = nullptr) {
+    if (shape_spec != nullptr && shape_spec->HasChildPlugin("bsdf")) {
+      return nullptr;
+    }
     auto bsdf_it = bsdfs_.find(material_id);
     if (bsdf_it != bsdfs_.end()) {
       return bsdf_it->second;
@@ -411,7 +453,21 @@ class SceneModel final : public SceneManager {
         return inserted_it->second;
       }
     }
+    if (HasMedium(shape_spec) || interior_media_.contains(material_id)) {
+      return null_bsdf_;
+    }
     return is_emitter ? emitter_default_bsdf_ : default_bsdf_;
+  }
+
+  template <typename Map>
+  ref<Object> ResolveShapeBsdf(const SharedShapeChildren& shared,
+                               const SdfPath& material_id, const Map& primvars,
+                               bool is_emitter,
+                               const PluginSpecNode& shape_spec) {
+    if (shared.bsdf) return shared.bsdf;
+    ref<BSDF> fallback =
+        ResolveBsdf(material_id, primvars, is_emitter, &shape_spec);
+    return fallback ? ref<Object>(fallback.get()) : nullptr;
   }
 
   // Returns the primvars that `material_id` reads as mesh attributes.
@@ -1410,19 +1466,22 @@ class SceneModel final : public SceneManager {
                                         const SdfPath& material_id,
                                         const Map& primvars,
                                         bool is_prototype) {
-    ref<BSDF> bsdf = ResolveBsdf(material_id, primvars, shape->is_emitter());
     if (!is_prototype && spec.dirty_bits != 0 && shape->is_emitter() &&
         spec.emitter_spec.has_value()) {
       // Update emissive mesh radiance (and IES light frame) in-place
       PrimTranslator::UpdateAreaEmitterInPlace(
           shape->emitter(), *spec.emitter_spec, spec.mitsuba_emitter_spec);
     }
-    shape->set_bsdf(bsdf.get());
+    if (ref<BSDF> bsdf = ResolveBsdf(material_id, primvars, shape->is_emitter(),
+                                     &spec.shape_spec)) {
+      shape->set_bsdf(bsdf.get());
+    }
   }
 
   void UpdateSubMeshesInPlace(const MeshSpec& spec,
                               const std::vector<SubMeshOutput>& sub_meshes,
                               std::string_view key_prefix) {
+    const bool flip_normals = HasFlipNormals(spec.shape_spec);
     for (const auto& sub_mesh : sub_meshes) {
       std::string key = absl::StrCat(key_prefix, sub_mesh.id);
       auto it = shapes_.find(key);
@@ -1435,7 +1494,8 @@ class SceneModel final : public SceneManager {
                                        !key_prefix.empty());
       PrimTranslator::UpdateMeshInPlace(
           it->second.get(), sub_mesh.triangles, sub_mesh.primvars,
-          ResolveMeshAttributes(sub_mesh.material_id), spec.dirty_bits);
+          ResolveMeshAttributes(sub_mesh.material_id), spec.dirty_bits,
+          flip_normals);
     }
   }
 
@@ -1528,13 +1588,29 @@ class SceneModel final : public SceneManager {
       TF_WARN("The surface sensor of %s only measures its side, not its caps.",
               spec.id.GetText());
     }
-    Object* interior_medium = ResolveInteriorMedium(material_id);
+    PluginSpecNode part_shape_spec =
+        SanitizeShapeSpec(spec.shape_spec, spec.id, is_prototype,
+                          /*is_multipart=*/parts.size() > 1,
+                          /*is_implicit_surface=*/true);
+    SharedShapeChildren shared =
+        ExtractSharedShapeChildren<Float, Spectrum>(&part_shape_spec);
+    const bool extra_flip_normals = HasFlipNormals(part_shape_spec);
+    part_shape_spec.params.erase("flip_normals");
+    Object* interior_medium = shared.interior
+                                  ? shared.interior.get()
+                                  : ResolveInteriorMedium(material_id);
+    Object* exterior_medium = shared.exterior.get();
     for (size_t i = 0; i < parts.size(); ++i) {
+      if (i == 1) {
+        StripNestedIds(&part_shape_spec);
+      }
       Properties props(parts[i].plugin);
+      props.set_id(parts[i].id);
       props.set("to_world", parts[i].to_world);
-      props.set("flip_normals", parts[i].flip_normals);
+      props.set("flip_normals", parts[i].flip_normals != extra_flip_normals);
       props.set("visibility", spec.visibility);
       if (interior_medium) props.set("interior", interior_medium);
+      if (exterior_medium) props.set("exterior", exterior_medium);
       // Every part needs an emitter of its own, whereas the sensor can only be
       // attached to the first one.
       EmitterSensorPair env;
@@ -1545,12 +1621,26 @@ class SceneModel final : public SceneManager {
         if (env.mesh_emitter) props.set("emitter", env.mesh_emitter.get());
         if (env.mesh_sensor) props.set("sensor", env.mesh_sensor.get());
       }
-      ref<BSDF> bsdf = ResolveBsdf(material_id, spec.geometry.primvars,
-                                   env.mesh_emitter != nullptr);
+      ref<Object> bsdf =
+          ResolveShapeBsdf(shared, material_id, spec.geometry.primvars,
+                           env.mesh_emitter != nullptr, spec.shape_spec);
       if (bsdf) props.set("bsdf", bsdf.get());
-      auto shape = PluginManager::instance()->create_object<Shape>(props);
-      shape->set_id(parts[i].id);
-      res.meshes.push_back(std::move(shape));
+      try {
+        MergePluginProperties(props, part_shape_spec, Shape::Variant);
+        auto shape = PluginManager::instance()->create_object<Shape>(props);
+        if (const std::vector<std::string> unqueried = props.unqueried();
+            !unqueried.empty()) {
+          TF_WARN("Unreferenced Mitsuba shape properties on '%s': %s",
+                  parts[i].id.c_str(), absl::StrJoin(unqueried, ", ").c_str());
+        }
+        if (shape->id().empty()) {
+          shape->set_id(parts[i].id);
+        }
+        res.meshes.emplace_back(parts[i].id, std::move(shape));
+      } catch (const std::exception& e) {
+        TF_WARN("Failed to create shape '%s': %s", parts[i].id.c_str(),
+                e.what());
+      }
     }
   }
 
@@ -1584,9 +1674,10 @@ class SceneModel final : public SceneManager {
       TF_WARN("Emitters and surface sensors on points %s are not supported.",
               id_str.c_str());
     }
-    res.meshes.push_back(PrimTranslator::BuildPoints(
-        id_str, points, UsdToMitsubaTransform(spec.transform), bsdf.get(),
-        spec.visibility));
+    res.meshes.emplace_back(
+        id_str, PrimTranslator::BuildPoints(
+                    id_str, points, UsdToMitsubaTransform(spec.transform),
+                    bsdf.get(), spec.visibility));
   }
 
   void CommitNonInstancedMeshWork(MeshCommitWork* work, CommittedMesh& res,
@@ -1620,8 +1711,16 @@ class SceneModel final : public SceneManager {
           "The surface sensor of %s only measures its first material subset.",
           spec.id.GetText());
     }
+    PluginSpecNode sub_shape_spec =
+        SanitizeShapeSpec(spec.shape_spec, spec.id, is_prototype,
+                          /*is_multipart=*/sub_meshes.size() > 1);
+    SharedShapeChildren shared =
+        ExtractSharedShapeChildren<Float, Spectrum>(&sub_shape_spec);
     res.meshes.reserve(sub_meshes.size());
     for (size_t i = 0; i < sub_meshes.size(); ++i) {
+      if (i == 1) {
+        StripNestedIds(&sub_shape_spec);
+      }
       const auto& sub_mesh = sub_meshes[i];
       EmitterSensorPair env;
       if (!is_prototype) {
@@ -1629,16 +1728,20 @@ class SceneModel final : public SceneManager {
                                       /*attach_sensor=*/i == 0,
                                       /*strip_emitter_ids=*/i > 0);
       }
-      ref<BSDF> bsdf = ResolveBsdf(sub_mesh.material_id, sub_mesh.primvars,
-                                   env.mesh_emitter != nullptr);
-      Object* interior_medium = ResolveInteriorMedium(sub_mesh.material_id);
+      Object* interior_medium =
+          shared.interior ? shared.interior.get()
+                          : ResolveInteriorMedium(sub_mesh.material_id);
+      Object* exterior_medium = shared.exterior.get();
+      ref<Object> bsdf =
+          ResolveShapeBsdf(shared, sub_mesh.material_id, sub_mesh.primvars,
+                           env.mesh_emitter != nullptr, spec.shape_spec);
       auto mesh = PrimTranslator::BuildMesh(
           sub_mesh.id, sub_mesh.triangles, sub_mesh.primvars,
           ResolveMeshAttributes(sub_mesh.material_id), bsdf.get(),
           env.mesh_emitter.get(), env.mesh_sensor.get(), spec.visibility,
-          interior_medium);
+          interior_medium, exterior_medium, &sub_shape_spec);
       if (mesh) {
-        res.meshes.push_back(mesh);
+        res.meshes.emplace_back(sub_mesh.id, std::move(mesh));
       }
     }
   }
@@ -1664,7 +1767,8 @@ class SceneModel final : public SceneManager {
       // Create ShapeGroup wrapping all prototype shapes.
       mitsuba::Properties group_props("shapegroup");
       for (size_t i = 0; i < res.meshes.size(); ++i) {
-        group_props.set("shape_" + std::to_string(i), res.meshes[i].get());
+        group_props.set("shape_" + std::to_string(i),
+                        res.meshes[i].second.get());
       }
       res.shapegroup =
           mitsuba::PluginManager::instance()->create_object<Shape>(group_props);
@@ -1673,9 +1777,15 @@ class SceneModel final : public SceneManager {
       res.shapegroup->parameters_changed();
 
       // Create Instances.
+      const bool apply_custom_id =
+          spec.motion_wrapped && spec.instance_transforms.size() == 1 &&
+          res.meshes.size() == 1 && !spec.shape_spec.id.empty();
       res.instances.reserve(spec.instance_transforms.size());
       for (const MotionTransform& xform : spec.instance_transforms) {
         mitsuba::Properties inst_props("instance");
+        if (apply_custom_id) {
+          inst_props.set_id(spec.shape_spec.id);
+        }
         inst_props.set("shapegroup", res.shapegroup.get());
         PrimTranslator::SetTransformProperty(inst_props, xform);
         res.instances.push_back(
@@ -1705,15 +1815,15 @@ class SceneModel final : public SceneManager {
   }
 
   void MergeNonInstancedMesh(CommittedMesh& res) {
-    for (auto& mesh : res.meshes) {
-      shapes_[mesh->id()] = mesh;
+    for (auto& [key, mesh] : res.meshes) {
+      shapes_[key] = mesh;
     }
   }
 
   void MergeInstancedMesh(CommittedMesh& res, const std::string& id_str) {
     if (res.meshes.empty()) return;
-    for (auto& mesh : res.meshes) {
-      shapes_[absl::StrCat(kProtoPrefix, mesh->id())] = mesh;
+    for (auto& [key, mesh] : res.meshes) {
+      shapes_[absl::StrCat(kProtoPrefix, key)] = mesh;
     }
     shapes_[absl::StrCat(kProtoGroupPrefix, id_str)] = res.shapegroup;
     for (size_t i = 0; i < res.instances.size(); ++i) {
@@ -1827,17 +1937,29 @@ class SceneModel final : public SceneManager {
             auto it = shapes_.find(spec->id.GetAsString());
             if (TF_VERIFY(it != shapes_.end(), "Curve not found: %s",
                           spec->id.GetText())) {
-              ref<BSDF> bsdf = ResolveBsdf(spec->material_id, PrimvarMap{},
-                                           it->second->is_emitter());
-              it->second->set_bsdf(bsdf.get());
+              if (ref<BSDF> bsdf = ResolveBsdf(spec->material_id, PrimvarMap{},
+                                               it->second->is_emitter(),
+                                               &spec->shape_spec)) {
+                it->second->set_bsdf(bsdf.get());
+              }
             }
             return;
           }
+          PluginSpecNode shape_spec =
+              SanitizeShapeSpec(spec->shape_spec, spec->id);
+          SharedShapeChildren shared =
+              ExtractSharedShapeChildren<Float, Spectrum>(&shape_spec);
+          Object* interior_medium =
+              shared.interior ? shared.interior.get()
+                              : ResolveInteriorMedium(spec->material_id);
+          Object* exterior_medium = shared.exterior.get();
           auto env = ResolveEmitterAndSensor(*spec, spec->material_id);
-          ref<BSDF> bsdf = ResolveBsdf(spec->material_id, PrimvarMap{},
-                                       env.mesh_emitter != nullptr);
+          ref<Object> bsdf =
+              ResolveShapeBsdf(shared, spec->material_id, PrimvarMap{},
+                               env.mesh_emitter != nullptr, spec->shape_spec);
           res = PrimTranslator::BuildCurves(
-              *spec, bsdf.get(), env.mesh_emitter.get(), env.mesh_sensor.get());
+              *spec, bsdf.get(), env.mesh_emitter.get(), env.mesh_sensor.get(),
+              interior_medium, exterior_medium, &shape_spec);
         },
         [&](CurveSpec* spec, mitsuba::ref<Shape>& res) {
           if (res) {
@@ -2116,6 +2238,7 @@ class SceneModel final : public SceneManager {
   absl::flat_hash_map<SdfPath, ref<Object>, SdfPath::Hash> interior_media_;
   ref<BSDF> default_bsdf_ = nullptr;
   ref<BSDF> emitter_default_bsdf_ = nullptr;
+  ref<BSDF> null_bsdf_ = nullptr;
   absl::flat_hash_map<std::tuple<float, float, float>, ref<BSDF>> color_bsdfs_;
   absl::Mutex color_bsdfs_mutex_;
 

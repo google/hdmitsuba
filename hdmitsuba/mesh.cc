@@ -336,8 +336,11 @@ void HdMitsubaMesh::UpdateScene(HdSceneDelegate* sceneDelegate,
   if (!in_scene_ || (dirtyBits & kDirtyMitsubaParams) != 0) {
     ScopedResolverCache resolver_cache(
         mitsuba_render_param->ResolverCacheData());
-    mitsuba_emitter_spec_ = ParsePluginSpec(GetMitsubaDataSource(prim_source),
-                                            kMitsubaEmitterNamespace);
+    const HdContainerDataSourceHandle mitsuba_ds =
+        GetMitsubaDataSource(prim_source);
+    mitsuba_emitter_spec_ =
+        ParsePluginSpec(mitsuba_ds, kMitsubaEmitterNamespace);
+    shape_spec_ = ParsePluginSpec(mitsuba_ds, kMitsubaShapeNamespace);
   }
 
   MeshSpec spec;
@@ -346,6 +349,7 @@ void HdMitsubaMesh::UpdateScene(HdSceneDelegate* sceneDelegate,
   spec.transform = transform;
   spec.emitter_spec = std::move(emitter_spec);
   spec.mitsuba_emitter_spec = mitsuba_emitter_spec_;
+  spec.shape_spec = shape_spec_;
   spec.instance_transforms = std::move(instance_transforms);
   spec.motion_wrapped = motion_wrapped;
   spec.needs_rebuild = needs_rebuild;

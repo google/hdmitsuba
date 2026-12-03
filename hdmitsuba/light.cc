@@ -352,10 +352,13 @@ void HdMitsubaLight::Sync(HdSceneDelegate* sceneDelegate,
     }
   }
   if (!rebuild_key_.has_value() || (*dirtyBits & HdLight::DirtyParams) != 0) {
-    emitter_spec_ = ParsePluginSpec(GetMitsubaDataSource(data_source),
-                                    kMitsubaEmitterNamespace);
+    const HdContainerDataSourceHandle mitsuba_ds =
+        GetMitsubaDataSource(data_source);
+    emitter_spec_ = ParsePluginSpec(mitsuba_ds, kMitsubaEmitterNamespace);
+    shape_spec_ = ParsePluginSpec(mitsuba_ds, kMitsubaShapeNamespace);
   }
   spec.emitter_spec = emitter_spec_;
+  spec.shape_spec = shape_spec_;
   spec.dirty_bits = *dirtyBits;
 
   MotionSamples<GfMatrix4d> world_transform = SampleTransform(

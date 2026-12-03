@@ -692,3 +692,34 @@ def test_cylinder_emitter_strips_duplicate_ids_on_caps():
   assert 'id' not in scene_dict['_Cyl_cap_top']['emitter']
   assert 'id' not in scene_dict['_Cyl_cap_bottom']['emitter']
   mi.load_dict(scene_dict)
+
+
+def test_rect_light_shape_overrides():
+  _, prim = _create_stage_with_light(UsdLux.RectLight)
+  UsdLux.RectLight(prim).GetColorAttr().Set(Gf.Vec3f(1.0, 0.0, 0.0))
+  prim.CreateAttribute(
+      'mitsuba:shape:flip_normals', Sdf.ValueTypeNames.Bool
+  ).Set(True)
+  prim.CreateAttribute('mitsuba:shape:id', Sdf.ValueTypeNames.String).Set(
+      'hero_rect_light'
+  )
+  # Unsupported `mitsuba:shape:emitter:*` is warned and ignored in favor of
+  # `mitsuba:emitter:*`.
+  prim.CreateAttribute(
+      'mitsuba:shape:emitter:type', Sdf.ValueTypeNames.String
+  ).Set('area')
+  prim.CreateAttribute(
+      'mitsuba:shape:emitter:twosided', Sdf.ValueTypeNames.Bool
+  ).Set(True)
+
+  emitter_dict = light.convert_light(prim)
+  assert emitter_dict['type'] == 'rectangle'
+  assert emitter_dict['flip_normals']
+  assert emitter_dict['id'] == 'hero_rect_light'
+  assert 'twosided' not in emitter_dict['emitter']
+  np.testing.assert_allclose(
+      emitter_dict['emitter']['radiance']['value'],
+      mi.ScalarColor3f(1.0, 0.0, 0.0),
+  )
+  shape = mi.load_dict(emitter_dict)
+  assert shape.id() == 'hero_rect_light'

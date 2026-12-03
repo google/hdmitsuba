@@ -784,3 +784,19 @@ def test_cross_thread_teardown_releases_buffers(
   baseline = render_and_destroy_on_worker()
   after = render_and_destroy_on_worker()
   assert after == baseline
+
+
+def test_mitsuba_plugin_specs_usda():
+  stage = test_helpers.open_test_stage(
+      "render_settings/mitsuba_plugin_specs.usda"
+  )
+  image_hd, image_mi = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix="test_mitsuba_plugin_specs_usda",
+      spp=None,
+      atol=0.05,
+  )
+  assert np.max(image_hd[..., :3]) > 0.1
+  assert np.max(image_mi) > 0.1
+  # Corner pixel hits the backdrop, verifying `mitsuba:shape:flip_normals = 1`.
+  assert np.mean(image_hd[0, -1, :3]) > 0.1

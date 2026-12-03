@@ -58,6 +58,7 @@ class HdMitsubaImplicitSurface final : public HdRprim {
 
   TfToken type_;
   PluginSpecNode mitsuba_emitter_spec_;
+  PluginSpecNode shape_spec_;
   bool in_scene_ = false;
   bool warned_tapered_ = false;
 };

@@ -48,6 +48,7 @@ import usd_render
         ('skel_deformation', Usd.TimeCode(20), True),
         ('gaussian_splats', Usd.TimeCode.Default(), True),
         ('implicit_surfaces', Usd.TimeCode.Default(), True),
+        ('mitsuba_shape_overrides', Usd.TimeCode.Default(), True),
         ('visibility', Usd.TimeCode.Default(), True),
         ('points', Usd.TimeCode.Default(), True),
     ],
@@ -403,4 +404,148 @@ def test_skel_deformation_time_change():
   )
   test_helpers.robust_assert_close(
       image_t20[..., :3], image_baked[..., :3], atol=0.05
+  )
+
+
+def test_mitsuba_shape_dynamic_updates():
+  stage = test_helpers.open_test_stage('shapes/mitsuba_shape_overrides.usda')
+  test_helpers.create_render_settings(stage, resolution=(48, 48), spp=32)
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(
+      hydra_delegate_id='HdMitsubaRendererPlugin', camera_path='/World/Camera'
+  )
+  image_initial = engine.render()['color']
+  assert np.max(image_initial[..., :3]) > 0.2
+
+  # Flip mesh normals, mutate BSDF/medium/emitter leaves, and translate the
+  # X-aligned cylinder.
+  quad = stage.GetPrimAtPath('/World/Quad')
+  quad.GetAttribute('mitsuba:shape:flip_normals').Set(True)
+  quad.GetAttribute('mitsuba:emitter:radiance:value').Set((0.1, 0.3, 0.9))
+  stage.GetPrimAtPath('/World/Cube').GetAttribute(
+      'mitsuba:shape:bsdf:reflectance'
+  ).Set((0.9, 0.5, 0.1))
+  sphere = stage.GetPrimAtPath('/World/MediumSphere')
+  sphere.GetAttribute('mitsuba:shape:interior:scale').Set(4.0)
+  sphere.GetAttribute('mitsuba:shape:interior:phase:g').Set(-0.4)
+  stage.GetPrimAtPath('/World/Cylinder').GetAttribute('xformOp:translate').Set(
+      (0.5, -0.6, 0.0)
+  )
+
+  image_updated, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_mitsuba_shape_dynamic_updates',
+      spp=32,
+      engine=engine,
+  )
+  assert np.mean(np.abs(image_updated - image_initial)) > 0.02
+
+  # Translate the mesh while `flip_normals` stays True (in-place update) and
+  # deactivate the custom-ID sphere.
+  quad.GetAttribute('xformOp:translate').Set((-0.9, 0.75, 0.0))
+  test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_mitsuba_shape_flip_normals_inplace',
+      spp=32,
+      engine=engine,
+  )
+
+  sphere.SetActive(False)
+  test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_mitsuba_shape_custom_id_deactivated',
+      spp=32,
+      engine=engine,
+  )
+
+
+def test_mesh_smooth_normals_recomputed_on_inplace_transform():
+  stage = Usd.Stage.CreateInMemory()
+  test_helpers.create_render_settings(stage, resolution=(48, 48), spp=32)
+  cam = UsdGeom.Camera.Define(stage, '/World/Camera')
+  cam.AddTranslateOp().Set((0.0, 0.0, 4.0))
+  light = stage.DefinePrim('/World/Light', 'SphereLight')
+  light.CreateAttribute('treatAsPoint', Sdf.ValueTypeNames.Bool).Set(True)
+  light.CreateAttribute('inputs:intensity', Sdf.ValueTypeNames.Float).Set(30.0)
+  UsdGeom.Xformable(light).AddTranslateOp().Set((2.0, 2.0, 3.0))
+
+  # Bent two-quad mesh with no authored USD `normals` and `face_normals = False`
+  # so Mitsuba generates smooth vertex normals and must recompute them when
+  # rotated in place.
+  mesh = UsdGeom.Mesh.Define(stage, '/World/BentMesh')
+  mesh.CreateSubdivisionSchemeAttr().Set(UsdGeom.Tokens.none)
+  mesh.CreatePointsAttr([
+      (-1.0, -0.8, 0.0),
+      (0.0, -0.8, 0.5),
+      (1.0, -0.8, 0.0),
+      (-1.0, 0.8, 0.0),
+      (0.0, 0.8, 0.5),
+      (1.0, 0.8, 0.0),
+  ])
+  mesh.CreateFaceVertexCountsAttr([4, 4])
+  mesh.CreateFaceVertexIndicesAttr([0, 1, 4, 3, 1, 2, 5, 4])
+  mesh.GetPrim().CreateAttribute(
+      'mitsuba:shape:face_normals', Sdf.ValueTypeNames.Bool
+  ).Set(False)
+  rot_op = mesh.AddRotateYOp()
+  rot_op.Set(0.0)
+
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(
+      hydra_delegate_id='HdMitsubaRendererPlugin', camera_path='/World/Camera'
+  )
+  test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_smooth_normals_initial',
+      spp=32,
+      engine=engine,
+  )
+  rot_op.Set(45.0)
+  test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_smooth_normals_rotated_inplace',
+      spp=32,
+      engine=engine,
+  )
+
+
+def test_basis_curves_mitsuba_shape_overrides():
+  stage = test_helpers.open_test_stage('shapes/curve.usda')
+  test_helpers.create_render_settings(stage, resolution=(40, 40), spp=32)
+  curve_prim = stage.GetPrimAtPath('/root/mycurve/curve')
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
+  image_initial = engine.render()['color']
+
+  curve_prim.CreateAttribute('mitsuba:shape:id', Sdf.ValueTypeNames.String).Set(
+      'hero_curves'
+  )
+  curve_prim.CreateAttribute(
+      'mitsuba:shape:bsdf:type', Sdf.ValueTypeNames.String
+  ).Set('diffuse')
+  curve_prim.CreateAttribute(
+      'mitsuba:shape:bsdf:reflectance', Sdf.ValueTypeNames.Color3f
+  ).Set((0.95, 0.1, 0.2))
+
+  image_updated, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_curves_mitsuba_overrides_updated',
+      spp=32,
+      engine=engine,
+  )
+  assert np.max(np.abs(image_updated - image_initial)) > 0.1
+
+  # Unsupported `mitsuba:shape:type` is warned and ignored without dropping the
+  # curve shape.
+  curve_prim.CreateAttribute(
+      'mitsuba:shape:type', Sdf.ValueTypeNames.String
+  ).Set('nonexistent_curve_shape')
+  image_ignored, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_curves_mitsuba_type_ignored',
+      spp=32,
+      engine=engine,
+  )
+  test_helpers.robust_assert_close(
+      image_ignored[..., :3], image_updated[..., :3], atol=0.05
   )

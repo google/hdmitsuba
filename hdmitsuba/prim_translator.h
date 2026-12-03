@@ -136,14 +136,16 @@ class PrimTranslator {
       const VertexPrimvarMap& primvars,
       const MeshAttributeRequests& mesh_attributes, mitsuba::Object* bsdf,
       mitsuba::Object* emitter_ptr, mitsuba::Object* sensor_ptr,
-      const std::string& visibility,
-      mitsuba::Object* interior_medium = nullptr);
+      const std::string& visibility, mitsuba::Object* interior_medium = nullptr,
+      mitsuba::Object* exterior_medium = nullptr,
+      const PluginSpecNode* shape_spec = nullptr);
 
   static void UpdateMeshInPlace(mitsuba::Object* mesh_obj,
                                 const VtIntArray& face_indices,
                                 const VertexPrimvarMap& primvars,
                                 const MeshAttributeRequests& mesh_attributes,
-                                HdDirtyBits dirty_bits);
+                                HdDirtyBits dirty_bits,
+                                bool flip_normals = false);
 
   // Adds the primvars in `mesh_attributes` that exist in the expanded
   // per-vertex `primvars` to the Mitsuba mesh `mesh_obj` as vertex attributes,
@@ -155,7 +157,10 @@ class PrimTranslator {
   static mitsuba::ref<mitsuba::Shape<Float, Spectrum>> BuildCurves(
       const CurveSpec& spec, mitsuba::Object* bsdf,
       mitsuba::Object* emitter_ptr = nullptr,
-      mitsuba::Object* sensor_ptr = nullptr);
+      mitsuba::Object* sensor_ptr = nullptr,
+      mitsuba::Object* interior_medium = nullptr,
+      mitsuba::Object* exterior_medium = nullptr,
+      const PluginSpecNode* shape_spec = nullptr);
 
   static mitsuba::ref<mitsuba::Shape<Float, Spectrum>> BuildParticleField(
       const ParticleFieldSpec& spec);
