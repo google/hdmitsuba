@@ -29,6 +29,7 @@
 #include "hdmitsuba/debug_codes.h"
 #include "hdmitsuba/instancer.h"
 #include "hdmitsuba/motion.h"
+#include "hdmitsuba/plugin_builder.h"
 #include "hdmitsuba/render_param.h"
 #include "hdmitsuba/scene_manager.h"
 #include "hdmitsuba/spec_types.h"
@@ -157,6 +158,17 @@ void HdMitsubaImplicitSurface::Sync(HdSceneDelegate* sceneDelegate,
   spec.geometry.material_ids = {sceneDelegate->GetMaterialId(id)};
   spec.double_sided = sceneDelegate->GetDoubleSided(id);
   spec.visibility = GetShapeVisibility(prim_source);
+  if (type_ != HdPrimTypeTokens->points) {
+    if (!in_scene_ || (*dirtyBits & kDirtyMitsubaParams) != 0) {
+      ScopedResolverCache resolver_cache(
+          static_cast<HdMitsubaRenderParam*>(renderParam)->ResolverCacheData());
+      mitsuba_emitter_spec_ =
+          SanitizeEmitterSpec(ParsePluginSpec(GetMitsubaDataSource(prim_source),
+                                              kMitsubaEmitterNamespace),
+                              id);
+    }
+    spec.mitsuba_emitter_spec = mitsuba_emitter_spec_;
+  }
   for (const HdPrimvarDescriptor& descriptor :
        GetPrimvarDescriptors(sceneDelegate, HdInterpolationConstant)) {
     spec.geometry.primvars[descriptor.name] = {
@@ -200,7 +212,7 @@ void HdMitsubaImplicitSurface::Sync(HdSceneDelegate* sceneDelegate,
   }
   spec.dirty_bits = *dirtyBits;
   // The `ellipsoids` shape of points bakes their geometry and transform.
-  spec.needs_rebuild =
+  spec.needs_rebuild |=
       type_ == HdPrimTypeTokens->points &&
       (*dirtyBits &
        (HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyWidths |

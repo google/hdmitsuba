@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <string>
@@ -284,6 +285,13 @@ CameraSpec FallbackCameraSpec(const CameraSpec& spec) {
   return fallback_spec;
 }
 
+void StripNestedIds(PluginSpecNode* spec) {
+  spec->id.clear();
+  for (auto& [_, child] : spec->children) {
+    StripNestedIds(&child);
+  }
+}
+
 }  // namespace
 
 template <typename Float, typename Spectrum>
@@ -300,7 +308,7 @@ class SceneModel final : public SceneManager {
   };
 
   struct MeshCommitWork {
-    const MeshSpec* spec;
+    MeshSpec* spec;
     // Backing storage of `spec` for motion-wrapped meshes, see
     // `ResolveMotionWrapped`.
     std::optional<MeshSpec> resolved_spec;
@@ -1345,25 +1353,49 @@ class SceneModel final : public SceneManager {
     mitsuba::ref<Sensor> mesh_sensor = nullptr;
   };
 
-  EmitterSensorPair ResolveEmitterAndSensor(
-      const std::optional<LightSpec>& emitter_spec, const SdfPath& material_id,
-      const SdfPath& shape_id, bool double_sided, bool attach_sensor = true) {
-    EmitterSensorPair pair;
-    if (emitter_spec.has_value()) {
-      pair.mesh_emitter = PrimTranslator::CreateAreaEmitter(*emitter_spec);
+  template <typename SpecType>
+  EmitterSensorPair ResolveEmitterAndSensor(const SpecType& spec,
+                                            const SdfPath& material_id,
+                                            bool attach_sensor = true,
+                                            bool strip_emitter_ids = false) {
+    PluginSpecNode stripped_emitter;
+    const PluginSpecNode* emitter_override = &spec.mitsuba_emitter_spec;
+    if (strip_emitter_ids && !spec.mitsuba_emitter_spec.Empty()) {
+      stripped_emitter = spec.mitsuba_emitter_spec;
+      StripNestedIds(&stripped_emitter);
+      emitter_override = &stripped_emitter;
     }
-    if (!pair.mesh_emitter) {
-      auto emitter_it = material_emitters_.find(material_id);
-      if (emitter_it != material_emitters_.end()) {
-        pair.mesh_emitter =
-            CreateMaterialEmitter(emitter_it->second, double_sided,
-                                  mitsuba::Emitter<Float, Spectrum>::Variant);
+    EmitterSensorPair pair;
+    try {
+      if constexpr (std::is_same_v<SpecType, MeshSpec>) {
+        if (spec.emitter_spec.has_value()) {
+          pair.mesh_emitter = PrimTranslator::CreateAreaEmitter(
+              *spec.emitter_spec, *emitter_override);
+        }
       }
+      if (!pair.mesh_emitter) {
+        if (auto emitter_it = material_emitters_.find(material_id);
+            emitter_it != material_emitters_.end()) {
+          bool double_sided = false;
+          if constexpr (std::is_same_v<SpecType, MeshSpec>) {
+            double_sided = spec.double_sided;
+          }
+          pair.mesh_emitter = CreateMaterialEmitter(
+              emitter_it->second, double_sided, Emitter::Variant,
+              *emitter_override, spec.id);
+        } else if (!emitter_override->plugin_type.empty()) {
+          pair.mesh_emitter = BuildPluginObject(
+              *emitter_override, Emitter::Variant, Emitter::Type);
+        }
+      }
+    } catch (const std::exception& e) {
+      TF_WARN("Failed to create emitter for '%s': %s", spec.id.GetText(),
+              e.what());
     }
     // A Mitsuba sensor can only be attached to one shape, so like the area
     // emitter above, every (re)built mesh gets a fresh one.
     if (attach_sensor) {
-      pair.mesh_sensor = ResolveShapeSensor(shape_id);
+      pair.mesh_sensor = ResolveShapeSensor(spec.id);
     }
     return pair;
   }
@@ -1374,16 +1406,22 @@ class SceneModel final : public SceneManager {
       HdChangeTracker::DirtyTopology;
 
   template <typename Map>
-  void UpdateSubMeshEmitterAndBsdf(Shape* shape, const MeshSpec& spec,
-                                   const SdfPath& material_id,
-                                   const Map& primvars,
-                                   std::string_view key_prefix) {
+  void UpdateShapeEmitterAndBsdfInPlace(Shape* shape, const MeshSpec& spec,
+                                        const SdfPath& material_id,
+                                        const Map& primvars,
+                                        bool is_prototype) {
     ref<BSDF> bsdf = ResolveBsdf(material_id, primvars, shape->is_emitter());
-    if (key_prefix.empty() && spec.dirty_bits != 0 && shape->is_emitter() &&
+    if (!is_prototype && spec.dirty_bits != 0 && shape->is_emitter() &&
         spec.emitter_spec.has_value()) {
-      // Update emissive mesh radiance (and IES light frame) in-place
-      PrimTranslator::UpdateAreaEmitterInPlace(shape->emitter(),
-                                               *spec.emitter_spec);
+      if (spec.mitsuba_emitter_spec.Empty()) {
+        // Update emissive mesh radiance (and IES light frame) in-place.
+        PrimTranslator::UpdateAreaEmitterInPlace(shape->emitter(),
+                                                 *spec.emitter_spec);
+      } else if (spec.emitter_spec->shaping.IsActive()) {
+        LightSpec frame_only = *spec.emitter_spec;
+        frame_only.emission_dirty = false;
+        PrimTranslator::UpdateAreaEmitterInPlace(shape->emitter(), frame_only);
+      }
     }
     shape->set_bsdf(bsdf.get());
   }
@@ -1391,7 +1429,6 @@ class SceneModel final : public SceneManager {
   void UpdateSubMeshesInPlace(const MeshSpec& spec,
                               const std::vector<SubMeshOutput>& sub_meshes,
                               std::string_view key_prefix) {
-    const bool geometry_dirty = (spec.dirty_bits & kMeshGeometryDirty) != 0;
     for (const auto& sub_mesh : sub_meshes) {
       std::string key = absl::StrCat(key_prefix, sub_mesh.id);
       auto it = shapes_.find(key);
@@ -1399,13 +1436,12 @@ class SceneModel final : public SceneManager {
                      key.c_str())) {
         continue;
       }
-      if (geometry_dirty) {
-        PrimTranslator::UpdateMeshInPlace(
-            it->second.get(), sub_mesh.triangles, sub_mesh.primvars,
-            ResolveMeshAttributes(sub_mesh.material_id), spec.dirty_bits);
-      }
-      UpdateSubMeshEmitterAndBsdf(it->second.get(), spec, sub_mesh.material_id,
-                                  sub_mesh.primvars, key_prefix);
+      UpdateShapeEmitterAndBsdfInPlace(it->second.get(), spec,
+                                       sub_mesh.material_id, sub_mesh.primvars,
+                                       !key_prefix.empty());
+      PrimTranslator::UpdateMeshInPlace(
+          it->second.get(), sub_mesh.triangles, sub_mesh.primvars,
+          ResolveMeshAttributes(sub_mesh.material_id), spec.dirty_bits);
     }
   }
 
@@ -1421,8 +1457,9 @@ class SceneModel final : public SceneManager {
       const SdfPath& mat_id = spec.geometry.material_ids.empty()
                                   ? SdfPath()
                                   : spec.geometry.material_ids[0];
-      UpdateSubMeshEmitterAndBsdf(it->second.get(), spec, mat_id,
-                                  spec.geometry.primvars, key_prefix);
+      UpdateShapeEmitterAndBsdfInPlace(it->second.get(), spec, mat_id,
+                                       spec.geometry.primvars,
+                                       !key_prefix.empty());
       return;
     }
     for (size_t i = 0; i < spec.geometry.material_ids.size(); ++i) {
@@ -1434,9 +1471,9 @@ class SceneModel final : public SceneManager {
         // Empty material subset was not emitted by SplitAndCompactMeshes.
         continue;
       }
-      UpdateSubMeshEmitterAndBsdf(it->second.get(), spec,
-                                  spec.geometry.material_ids[i],
-                                  spec.geometry.primvars, key_prefix);
+      UpdateShapeEmitterAndBsdfInPlace(
+          it->second.get(), spec, spec.geometry.material_ids[i],
+          spec.geometry.primvars, !key_prefix.empty());
     }
   }
 
@@ -1448,18 +1485,21 @@ class SceneModel final : public SceneManager {
   // Builds the native shapes of the implicit surface of `spec` into
   // `res.meshes`, or updates the existing ones in place. Instance prototypes
   // are identified by a non-empty `key_prefix` and carry no emitter or sensor.
-  void CommitImplicitSurfaceWork(const MeshSpec& spec,
-                                 std::string_view key_prefix,
+  void CommitImplicitSurfaceWork(MeshSpec& spec, std::string_view key_prefix,
                                  CommittedMesh& res) {
     const ImplicitSurface& surface = *spec.implicit_surface;
     const ScalarAffineTransform4f to_world =
         UsdToMitsubaTransform(spec.transform);
     const SdfPath& material_id = spec.geometry.material_ids[0];
-    ref<BSDF> bsdf = ResolveBsdf(material_id, spec.geometry.primvars);
+    const bool is_prototype = !key_prefix.empty();
+    const bool geometry_dirty = (spec.dirty_bits & kMeshGeometryDirty) != 0;
     const std::vector<ImplicitSurfacePart> parts =
         GetImplicitSurfaceParts(spec.id, surface, to_world);
+    if (geometry_dirty && !is_prototype &&
+        HasDirectionalAreaEmitterSpec(spec.mitsuba_emitter_spec)) {
+      spec.needs_rebuild = true;
+    }
     if (!spec.needs_rebuild) {
-      const bool geometry_dirty = (spec.dirty_bits & kMeshGeometryDirty) != 0;
       for (const ImplicitSurfacePart& part : parts) {
         std::string key = absl::StrCat(key_prefix, part.id);
         auto it = shapes_.find(key);
@@ -1467,16 +1507,16 @@ class SceneModel final : public SceneManager {
                        key.c_str())) {
           continue;
         }
+        UpdateShapeEmitterAndBsdfInPlace(it->second.get(), spec, material_id,
+                                         spec.geometry.primvars, is_prototype);
         if (geometry_dirty) {
           SetTransform(it->second.get(),
                        MotionTransform::Static(part.to_world));
         }
-        it->second->set_bsdf(bsdf.get());
       }
       return;
     }
 
-    const bool is_prototype = !key_prefix.empty();
     if (displacements_.contains(material_id)) {
       TF_WARN(
           "Displacement on %s is not supported. Set "
@@ -1501,16 +1541,19 @@ class SceneModel final : public SceneManager {
       props.set("flip_normals", parts[i].flip_normals);
       props.set("visibility", spec.visibility);
       if (interior_medium) props.set("interior", interior_medium);
-      if (bsdf) props.set("bsdf", bsdf.get());
       // Every part needs an emitter of its own, whereas the sensor can only be
       // attached to the first one.
+      EmitterSensorPair env;
       if (!is_prototype) {
-        auto env = ResolveEmitterAndSensor(spec.emitter_spec, material_id,
-                                           spec.id, spec.double_sided,
-                                           /*attach_sensor=*/i == 0);
+        env = ResolveEmitterAndSensor(spec, material_id,
+                                      /*attach_sensor=*/i == 0,
+                                      /*strip_emitter_ids=*/i > 0);
         if (env.mesh_emitter) props.set("emitter", env.mesh_emitter.get());
         if (env.mesh_sensor) props.set("sensor", env.mesh_sensor.get());
       }
+      ref<BSDF> bsdf = ResolveBsdf(material_id, spec.geometry.primvars,
+                                   env.mesh_emitter != nullptr);
+      if (bsdf) props.set("bsdf", bsdf.get());
       auto shape = PluginManager::instance()->create_object<Shape>(props);
       shape->set_id(parts[i].id);
       res.meshes.push_back(std::move(shape));
@@ -1554,7 +1597,7 @@ class SceneModel final : public SceneManager {
 
   void CommitNonInstancedMeshWork(MeshCommitWork* work, CommittedMesh& res,
                                   std::string_view key_prefix = "") {
-    const auto& spec = *(work->spec);
+    MeshSpec& spec = *(work->spec);
     if (spec.implicit_surface.has_value()) {
       if (spec.implicit_surface->type == HdPrimTypeTokens->points) {
         CommitPointsWork(spec, key_prefix, res);
@@ -1563,41 +1606,46 @@ class SceneModel final : public SceneManager {
       }
       return;
     }
-    if (spec.needs_rebuild) {
-      auto sub_meshes = ProcessGeometry(*work);
-      const bool is_prototype = !key_prefix.empty();
-      if (!is_prototype && sub_meshes.size() > 1 &&
-          shape_sensors_.contains(spec.id)) {
-        TF_WARN(
-            "The surface sensor of %s only measures its first material subset.",
-            spec.id.GetText());
-      }
-      res.meshes.reserve(sub_meshes.size());
-      for (size_t i = 0; i < sub_meshes.size(); ++i) {
-        const auto& sub_mesh = sub_meshes[i];
-        EmitterSensorPair env;
-        if (!is_prototype) {
-          env = ResolveEmitterAndSensor(spec.emitter_spec, sub_mesh.material_id,
-                                        spec.id, spec.double_sided,
-                                        /*attach_sensor=*/i == 0);
-        }
-        ref<BSDF> bsdf = ResolveBsdf(sub_mesh.material_id, sub_mesh.primvars,
-                                     env.mesh_emitter != nullptr);
-        Object* interior_medium = ResolveInteriorMedium(sub_mesh.material_id);
-        auto mesh = PrimTranslator::BuildMesh(
-            sub_mesh.id, sub_mesh.triangles, sub_mesh.primvars,
-            ResolveMeshAttributes(sub_mesh.material_id), bsdf.get(),
-            env.mesh_emitter.get(), env.mesh_sensor.get(), spec.visibility,
-            interior_medium);
-        if (mesh) {
-          res.meshes.push_back(mesh);
-        }
-      }
-    } else if ((spec.dirty_bits & kMeshGeometryDirty) != 0) {
-      auto sub_meshes = ProcessGeometry(*work);
-      UpdateSubMeshesInPlace(spec, sub_meshes, key_prefix);
-    } else {
+    const bool is_prototype = !key_prefix.empty();
+    if (!spec.needs_rebuild && (spec.dirty_bits & kMeshGeometryDirty) == 0) {
       UpdateSubMeshesMetadataOnly(spec, key_prefix);
+      return;
+    }
+    if (!is_prototype &&
+        HasDirectionalAreaEmitterSpec(spec.mitsuba_emitter_spec)) {
+      spec.needs_rebuild = true;
+    }
+    std::vector<SubMeshOutput> sub_meshes = ProcessGeometry(*work);
+    if (!spec.needs_rebuild) {
+      UpdateSubMeshesInPlace(spec, sub_meshes, key_prefix);
+      return;
+    }
+    if (!is_prototype && sub_meshes.size() > 1 &&
+        shape_sensors_.contains(spec.id)) {
+      TF_WARN(
+          "The surface sensor of %s only measures its first material subset.",
+          spec.id.GetText());
+    }
+    res.meshes.reserve(sub_meshes.size());
+    for (size_t i = 0; i < sub_meshes.size(); ++i) {
+      const auto& sub_mesh = sub_meshes[i];
+      EmitterSensorPair env;
+      if (!is_prototype) {
+        env = ResolveEmitterAndSensor(spec, sub_mesh.material_id,
+                                      /*attach_sensor=*/i == 0,
+                                      /*strip_emitter_ids=*/i > 0);
+      }
+      ref<BSDF> bsdf = ResolveBsdf(sub_mesh.material_id, sub_mesh.primvars,
+                                   env.mesh_emitter != nullptr);
+      Object* interior_medium = ResolveInteriorMedium(sub_mesh.material_id);
+      auto mesh = PrimTranslator::BuildMesh(
+          sub_mesh.id, sub_mesh.triangles, sub_mesh.primvars,
+          ResolveMeshAttributes(sub_mesh.material_id), bsdf.get(),
+          env.mesh_emitter.get(), env.mesh_sensor.get(), spec.visibility,
+          interior_medium);
+      if (mesh) {
+        res.meshes.push_back(mesh);
+      }
     }
   }
 
@@ -1681,6 +1729,7 @@ class SceneModel final : public SceneManager {
 
   bool HasEmitter(const MeshSpec& spec) const {
     return spec.emitter_spec.has_value() ||
+           !spec.mitsuba_emitter_spec.plugin_type.empty() ||
            std::any_of(spec.geometry.material_ids.begin(),
                        spec.geometry.material_ids.end(),
                        [&](const SdfPath& material_id) {
@@ -1702,8 +1751,8 @@ class SceneModel final : public SceneManager {
   // Returns the spec to commit for `spec`: `motion_wrapped` meshes are resolved
   // into either an instanced prototype in object space (transform updates then
   // apply to the wrapping instance) or a plain static mesh.
-  const MeshSpec& ResolveMotionWrapped(const MeshSpec& spec,
-                                       std::optional<MeshSpec>& storage) const {
+  MeshSpec& ResolveMotionWrapped(MeshSpec& spec,
+                                 std::optional<MeshSpec>& storage) const {
     if (!spec.motion_wrapped) return spec;
     MeshSpec& resolved = storage.emplace(spec);
     if (IsInstanced(spec)) {
@@ -1728,7 +1777,7 @@ class SceneModel final : public SceneManager {
     // displacement textures lock-free).
     std::vector<MeshCommitWork> work_items(pending_specs.size());
     for (size_t i = 0; i < pending_specs.size(); ++i) {
-      const MeshSpec* spec =
+      MeshSpec* spec =
           &ResolveMotionWrapped(*pending_specs[i], work_items[i].resolved_spec);
       work_items[i].spec = spec;
       work_items[i].displacements.reserve(spec->geometry.material_ids.size());
@@ -1780,22 +1829,21 @@ class SceneModel final : public SceneManager {
     return ParallelCommit<decltype(curve_specs_), mitsuba::ref<Shape>>(
         curve_specs_,
         [&](CurveSpec* spec, mitsuba::ref<Shape>& res) {
-          auto bsdf_it = bsdfs_.find(spec->material_id);
-          ref<BSDF> bsdf =
-              bsdf_it != bsdfs_.end() ? bsdf_it->second : default_bsdf_;
-
-          if (spec->needs_rebuild) {
-            mitsuba::ref<Sensor> curve_sensor = ResolveShapeSensor(spec->id);
-            res = PrimTranslator::BuildCurves(*spec, bsdf.get(),
-                                              curve_sensor.get());
-          } else {
+          if (!spec->needs_rebuild) {
             auto it = shapes_.find(spec->id.GetAsString());
-            if (!TF_VERIFY(it != shapes_.end(), "Curve not found: %s",
-                           spec->id.GetText())) {
-              return;
+            if (TF_VERIFY(it != shapes_.end(), "Curve not found: %s",
+                          spec->id.GetText())) {
+              ref<BSDF> bsdf = ResolveBsdf(spec->material_id, PrimvarMap{},
+                                           it->second->is_emitter());
+              it->second->set_bsdf(bsdf.get());
             }
-            it->second->set_bsdf(bsdf.get());
+            return;
           }
+          auto env = ResolveEmitterAndSensor(*spec, spec->material_id);
+          ref<BSDF> bsdf = ResolveBsdf(spec->material_id, PrimvarMap{},
+                                       env.mesh_emitter != nullptr);
+          res = PrimTranslator::BuildCurves(
+              *spec, bsdf.get(), env.mesh_emitter.get(), env.mesh_sensor.get());
         },
         [&](CurveSpec* spec, mitsuba::ref<Shape>& res) {
           if (res) {
@@ -1864,24 +1912,28 @@ class SceneModel final : public SceneManager {
                           typename PrimTranslator::TranslatedLight>(
         light_specs_,
         [&](LightSpec* spec, typename PrimTranslator::TranslatedLight& res) {
-          if (spec->needs_rebuild) {
-            res = PrimTranslator::BuildLight(*spec);
-          } else if (spec->dirty_bits != 0) {
+          if (!spec->needs_rebuild) {
+            Object* light_obj = nullptr;
             if (spec->IsAreaLight()) {
-              std::string id_str = spec->id.GetAsString();
-              auto it = shapes_.find(id_str);
-              if (TF_VERIFY(it != shapes_.end(), "Light shape not found: %s",
-                            id_str.c_str())) {
-                PrimTranslator::UpdateLightInPlace(it->second.get(), *spec);
+              if (auto it = shapes_.find(spec->id.GetAsString());
+                  it != shapes_.end()) {
+                light_obj = it->second.get();
               }
-            } else {
-              auto it = emitters_.find(spec->id);
-              if (TF_VERIFY(it != emitters_.end(),
-                            "Light emitter not found: %s",
-                            spec->id.GetText())) {
-                PrimTranslator::UpdateLightInPlace(it->second.get(), *spec);
-              }
+            } else if (auto it = emitters_.find(spec->id);
+                       it != emitters_.end()) {
+              light_obj = it->second.get();
             }
+            if (light_obj != nullptr &&
+                PrimTranslator::UpdateLightInPlace(light_obj, *spec)) {
+              return;
+            }
+            spec->needs_rebuild = true;
+          }
+          try {
+            res = PrimTranslator::BuildLight(*spec);
+          } catch (const std::exception& e) {
+            TF_WARN("Failed to create light '%s': %s", spec->id.GetText(),
+                    e.what());
           }
         },
         [&](LightSpec* spec, typename PrimTranslator::TranslatedLight& trans) {
@@ -1892,6 +1944,8 @@ class SceneModel final : public SceneManager {
           } else if (trans.emitter) {
             emitters_[spec->id] = trans.emitter;
             shapes_.erase(id_str);
+          } else {
+            return shapes_.erase(id_str) > 0 || emitters_.erase(spec->id) > 0;
           }
           return true;
         });
@@ -1941,19 +1995,28 @@ class SceneModel final : public SceneManager {
       scene_dirty_ = true;
       excluded_rprims_dirty_ = true;
     } else if (scene_ && (materials_changed || scene_objects.updated)) {
-      bool has_distant_sensor =
+      bool needs_bbox_refresh =
           scene_objects.updated &&
-          std::any_of(scene_->sensors().begin(), scene_->sensors().end(),
-                      [](const auto& sensor) {
-                        return absl::StartsWith(sensor->class_name(),
-                                                "DistantSensor");
-                      });
+          (std::any_of(scene_->sensors().begin(), scene_->sensors().end(),
+                       [](const auto& sensor) {
+                         return absl::StartsWith(sensor->class_name(),
+                                                 "DistantSensor");
+                       }) ||
+           std::any_of(scene_->emitters().begin(), scene_->emitters().end(),
+                       [](const auto& emitter) {
+                         return emitter->class_name() == "DirectionalEmitter";
+                       }));
       auto previous_bbox =
-          has_distant_sensor ? std::optional(scene_->bbox()) : std::nullopt;
+          needs_bbox_refresh ? std::optional(scene_->bbox()) : std::nullopt;
       scene_->parameters_changed();
-      if (has_distant_sensor && scene_->bbox() != *previous_bbox) {
+      if (needs_bbox_refresh && scene_->bbox() != *previous_bbox) {
         for (auto& sensor : scene_->sensors()) {
           sensor->set_scene(scene_.get());
+        }
+        for (auto& emitter : scene_->emitters()) {
+          if (!emitter->is_environment()) {
+            emitter->set_scene(scene_.get());
+          }
         }
         if (frozen_render_) frozen_render_->Clear();
       }
@@ -2156,7 +2219,7 @@ class SceneModel final : public SceneManager {
     const LightSpec* dome = nullptr;
     for (auto& [id, emitter] : emitters_) {
       const LightSpec& spec = light_specs_.at(id);
-      if (spec.prim_type != HdPrimTypeTokens->domeLight) {
+      if (!emitter->is_environment()) {
         props.set(id.GetAsString(), emitter.get());
       } else if (!dome ||
                  (spec.light_link_everything && !dome->light_link_everything)) {

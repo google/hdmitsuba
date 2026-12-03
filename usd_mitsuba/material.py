@@ -36,6 +36,7 @@ from pxr import Usd
 from pxr import UsdShade
 
 from hdmitsuba import hdmitsuba_ext
+from usd_mitsuba import util
 
 USD_TO_MI_PRINCIPLED_RENAMING = {
     'diffuseColor': 'base_color',
@@ -687,6 +688,23 @@ def usd_preview_surface_to_mitsuba(
   return bsdf_dict, res_emitter_dict
 
 
+def _merge_area_emitter_overrides(
+    base_dict: dict[str, Any], overrides: dict[str, Any] | None
+) -> dict[str, Any]:
+  """Merges `mitsuba:emitter:*` overrides onto an `'area'` emitter dict."""
+  if not overrides:
+    return base_dict
+  if (custom_type := overrides.get('type')) and custom_type != 'area':
+    return overrides
+  target = (
+      {k: v for k, v in base_dict.items() if k != 'radiance'}
+      if 'radiance' in overrides
+      else base_dict
+  )
+  util.deep_merge_dict(target, overrides)
+  return target
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class MeshMaterial:
   """Converted Mitsuba material objects and displacement/attribute metadata.
@@ -730,6 +748,7 @@ def convert_mesh_material(
     double_sided: bool = False,
     time: Usd.TimeCode = Usd.TimeCode.Default(),
     fallback_prim: Usd.Prim | None = None,
+    emitter_overrides: dict[str, Any] | None = None,
 ) -> MeshMaterial:
   """Parses a USD geometry or material prim and returns Mitsuba material properties.
 
@@ -745,6 +764,7 @@ def convert_mesh_material(
     time: The time code to evaluate the material at.
     fallback_prim: Optional geometry prim providing fallback `displayColor`
       (e.g. the parent `Mesh` when `prim` is a `GeomSubset`).
+    emitter_overrides: Optional `mitsuba:emitter:*` overrides from the shape.
 
   Returns:
     The converted material.
@@ -772,7 +792,12 @@ def convert_mesh_material(
           bsdf = mi.load_dict(bsdf_dict)
         if emitter_dict:
           # Like hdMitsuba, double-sided geometry emits from both sides.
-          emitter = mi.load_dict(emitter_dict | {'twosided': double_sided})
+          emitter = mi.load_dict(
+              _merge_area_emitter_overrides(
+                  emitter_dict | {'twosided': double_sided},
+                  emitter_overrides,
+              )
+          )
       elif surf_id.startswith(_MI_PREFIX):
         if bsdf_dict := usd_mitsuba_material_to_dict(
             surf_conn[0], mesh_attributes=mesh_attributes, time=time
@@ -782,12 +807,21 @@ def convert_mesh_material(
             bsdf = loaded
       else:
         mtlx_checked = True
-        if mtlx := hdmitsuba_ext.translate_materialx(
-            material.GetPrim(), time, double_sided
-        ):
+        if mtlx := hdmitsuba_ext.translate_materialx(material.GetPrim(), time):
           # Like hdMitsuba, a MaterialX surface that fails to translate does not
           # fall back to the surface shader of another render context.
-          bsdf, emitter, mesh_attributes, mtlx_disp = mtlx
+          bsdf, emitter_radiance, mesh_attributes, mtlx_disp = mtlx
+          if emitter_radiance is not None:
+            emitter = mi.load_dict(
+                _merge_area_emitter_overrides(
+                    {
+                        'type': 'area',
+                        'radiance': emitter_radiance,
+                        'twosided': double_sided,
+                    },
+                    emitter_overrides,
+                )
+            )
 
     if shader := _get_volume_shader(material):
       medium_dict = usd_mitsuba_material_to_dict(shader, 'volume', time=time)
@@ -818,9 +852,7 @@ def convert_mesh_material(
                 ' Mitsuba texture.'
             )
       elif not mtlx_checked and (
-          mtlx := hdmitsuba_ext.translate_materialx(
-              material.GetPrim(), time, double_sided
-          )
+          mtlx := hdmitsuba_ext.translate_materialx(material.GetPrim(), time)
       ):
         mtlx_disp = mtlx[3]
     if mtlx_disp is not None:
@@ -861,6 +893,7 @@ def convert_material(
     prim: Usd.Prim,
     double_sided: bool = False,
     time: Usd.TimeCode = Usd.TimeCode.Default(),
+    emitter_overrides: dict[str, Any] | None = None,
 ) -> tuple[
     mi.BSDF | None, mi.Emitter | None, mi.Texture | None, mi.Medium | None
 ]:
@@ -872,10 +905,13 @@ def convert_material(
     prim: The USD prim to extract the material from.
     double_sided: Whether the emitter of an emissive material is two-sided.
     time: The time code to evaluate the material at.
+    emitter_overrides: Optional `mitsuba:emitter:*` overrides from the shape.
 
   Returns:
     A tuple of the Mitsuba BSDF, emitter, displacement texture, and interior
     medium (each may be None if not found).
   """
-  mat = convert_mesh_material(prim, double_sided, time)
+  mat = convert_mesh_material(
+      prim, double_sided, time, emitter_overrides=emitter_overrides
+  )
   return mat.bsdf, mat.emitter, mat.displacement, mat.interior_medium

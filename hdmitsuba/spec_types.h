@@ -19,12 +19,14 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/base/gf/quatf.h>
 #include <pxr/base/gf/vec2f.h>
 #include <pxr/base/gf/vec3f.h>
+#include <pxr/base/tf/diagnostic.h>
 #include <pxr/base/tf/token.h>
 #include <pxr/base/vt/types.h>
 #include <pxr/imaging/hd/material.h>
@@ -105,10 +107,14 @@ struct LightSpec : public BaseSpec {
   ShapingSpec shaping;
   bool transform_dirty = true;
   bool emission_dirty = true;
+  PluginSpecNode emitter_spec;
 
   void FoldPendingFrom(const LightSpec& prev) {
     transform_dirty = (transform != prev.transform) || prev.transform_dirty;
     emission_dirty = (emission != prev.emission) || prev.emission_dirty;
+    if (emitter_spec != prev.emitter_spec) {
+      needs_rebuild = true;
+    }
     BaseSpec::FoldPendingFrom(prev);
   }
 
@@ -133,7 +139,11 @@ struct LightSpec : public BaseSpec {
   GfVec3f TexturedDomeTint() const {
     const float mean = (emission[0] + emission[1] + emission[2]) / 3.0f;
     if (prim_type != HdPrimTypeTokens->domeLight || texture_file_path.empty() ||
-        mean <= 0.0f) {
+        mean <= 0.0f ||
+        (!emitter_spec.plugin_type.empty() &&
+         emitter_spec.plugin_type != "envmap") ||
+        emitter_spec.HasProperty("filename") ||
+        emitter_spec.HasProperty("bitmap")) {
       return GfVec3f(1.0f);
     }
     return emission / mean;
@@ -181,10 +191,14 @@ struct ImplicitSurface {
 struct MeshSpec : public BaseSpec {
   MeshGeometry geometry;
   GfMatrix4d transform;
+  // USD `UsdLux.MeshLightAPI` emitter, if applied to this mesh.
   std::optional<LightSpec> emitter_spec = std::nullopt;
   // If set, the shape is rendered as this native Mitsuba shape with a single
   // material, and the topology is unused.
   std::optional<ImplicitSurface> implicit_surface = std::nullopt;
+  // Authored `mitsuba:emitter:*` overrides or standalone native emitter spec
+  // (independent of `MeshLightAPI`, also applies to emissive materials).
+  PluginSpecNode mitsuba_emitter_spec;
   // Instance-to-world transforms when rendered through Mitsuba instances. For a
   // non-instanced mesh with an animated transform (or an implicit surface whose
   // transform is not supported by its native shape) this holds a single entry
@@ -199,12 +213,16 @@ struct MeshSpec : public BaseSpec {
   void FoldPendingFrom(const MeshSpec& prev) {
     if (emitter_spec.has_value() != prev.emitter_spec.has_value() ||
         (emitter_spec && emitter_spec->shaping != prev.emitter_spec->shaping) ||
+        (emitter_spec && !mitsuba_emitter_spec.Empty() &&
+         emitter_spec->emission != prev.emitter_spec->emission) ||
         geometry.material_ids != prev.geometry.material_ids ||
         double_sided != prev.double_sided || visibility != prev.visibility ||
         geometry.left_handed != prev.geometry.left_handed ||
         // A mirroring transform flips the triangle winding.
         (transform.GetDeterminant() < 0.0) !=
             (prev.transform.GetDeterminant() < 0.0) ||
+        motion_wrapped != prev.motion_wrapped ||
+        mitsuba_emitter_spec != prev.mitsuba_emitter_spec ||
         !std::equal(instance_transforms.begin(), instance_transforms.end(),
                     prev.instance_transforms.begin(),
                     prev.instance_transforms.end(),
@@ -217,6 +235,57 @@ struct MeshSpec : public BaseSpec {
   }
 };
 
+inline void RejectUnsupportedSpecKey(PluginSpecNode& spec,
+                                     std::string_view namespace_prefix,
+                                     std::string_view key,
+                                     std::string_view alternative,
+                                     const SdfPath& prim_id) {
+  if (spec.HasProperty(key) || (key == "type" && !spec.plugin_type.empty())) {
+    TF_WARN("Ignoring unsupported %.*s%.*s on '%s'; use %.*s instead.",
+            static_cast<int>(namespace_prefix.size()), namespace_prefix.data(),
+            static_cast<int>(key.size()), key.data(), prim_id.GetText(),
+            static_cast<int>(alternative.size()), alternative.data());
+  }
+  spec.params.erase(key);
+  spec.children.erase(std::string(key));
+  if (key == "type") {
+    spec.plugin_type.clear();
+  }
+}
+
+// Strips explicit transform overrides (`to_world`, `direction`, `origin`,
+// `position`) from `mitsuba:emitter:*` (and `nested_emitter` of `ies`) with a
+// warning so USD `xformOp`s remain the single source of truth.
+inline PluginSpecNode SanitizeEmitterSpec(
+    PluginSpecNode spec, const SdfPath& prim_id,
+    std::string_view namespace_prefix = "mitsuba:emitter:") {
+  for (std::string_view key : {"to_world", "direction", "origin", "position"}) {
+    RejectUnsupportedSpecKey(spec, namespace_prefix, key, "USD xformOps",
+                             prim_id);
+  }
+  if (spec.plugin_type == "ies") {
+    if (auto it = spec.children.find("nested_emitter");
+        it != spec.children.end()) {
+      std::string nested_prefix(namespace_prefix);
+      nested_prefix.append("nested_emitter:");
+      it->second =
+          SanitizeEmitterSpec(std::move(it->second), prim_id, nested_prefix);
+    }
+  }
+  return spec;
+}
+
+// Returns true if `emitter_spec` selects `directionalarea` (directly or nested
+// inside `ies`), which caches surface area at construction.
+inline bool HasDirectionalAreaEmitterSpec(const PluginSpecNode& emitter_spec) {
+  return emitter_spec.plugin_type == "directionalarea" ||
+         (emitter_spec.plugin_type == "ies" &&
+          std::any_of(emitter_spec.children.begin(),
+                      emitter_spec.children.end(), [](const auto& entry) {
+                        return HasDirectionalAreaEmitterSpec(entry.second);
+                      }));
+}
+
 struct CurveSpec : public BaseSpec {
   SdfPath material_id;
   ScalarAffineTransform4f transform;
@@ -225,6 +294,7 @@ struct CurveSpec : public BaseSpec {
   std::vector<uint32_t> segment_indices;  // Precomputed segment indices
   // Mitsuba ray visibility of the shape (`mitsuba:visibility` primvar).
   std::string visibility = "all";
+  PluginSpecNode mitsuba_emitter_spec;
 };
 
 struct ParticleFieldSpec : public BaseSpec {

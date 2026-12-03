@@ -107,6 +107,7 @@ def test_dome_light_corrupt_texture_falls_back_to_constant():
         'ies_point',
         'ies_rect',
         'ies_sphere',
+        'mitsuba_emitter_overrides',
     ],
 )
 def test_render(scene_name: str):
@@ -512,3 +513,258 @@ def test_ies_matches_hdembree(
       atol=0.05,
       rtol=0.1,
   )
+
+
+def test_mitsuba_emitter_override_and_invalidation():
+  stage = test_helpers.open_test_stage('lights/spot.usda')
+  test_helpers.create_render_settings(stage, resolution=_RENDER_RESOLUTION)
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
+  image_before = engine.render()['color'][..., :3]
+
+  spot_prim = stage.GetPrimAtPath('/root/Area/Area')
+  cutoff_attr = spot_prim.CreateAttribute(
+      'mitsuba:emitter:cutoff_angle', Sdf.ValueTypeNames.Float
+  )
+  cutoff_attr.Set(8.0)
+  beam_attr = spot_prim.CreateAttribute(
+      'mitsuba:emitter:beam_width', Sdf.ValueTypeNames.Float
+  )
+  beam_attr.Set(8.0)
+  spot_prim.CreateAttribute(
+      'mitsuba:emitter:intensity:type', Sdf.ValueTypeNames.String
+  ).Set('rgb')
+  intensity_attr = spot_prim.CreateAttribute(
+      'mitsuba:emitter:intensity:value', Sdf.ValueTypeNames.Color3f
+  )
+  intensity_attr.Set((0.0, 15.0, 0.0))
+
+  image_after, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_mitsuba_emitter_override_spot',
+      atol=0.1,
+      engine=engine,
+  )
+  assert np.mean(np.abs(image_after[..., :3] - image_before)) > 0.02
+  assert np.mean(image_after[..., 1]) > np.mean(image_after[..., 0]) * 5.0
+
+  # Updating existing mitsuba:emitter:* attributes must match offline rendering.
+  cutoff_attr.Set(22.0)
+  beam_attr.Set(12.0)
+  intensity_attr.Set((0.0, 0.0, 18.0))
+  image_blue, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_mitsuba_emitter_override_spot_updated',
+      atol=0.1,
+      engine=engine,
+  )
+  assert np.mean(image_blue[..., 2]) > np.mean(image_blue[..., 1]) * 5.0
+
+  # Removing mitsuba:emitter:beam_width reverts to USD cone shaping.
+  spot_prim.RemoveProperty('mitsuba:emitter:beam_width')
+  test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_mitsuba_emitter_override_spot_beam_removed',
+      atol=0.1,
+      engine=engine,
+  )
+
+  # Editing USD light params on an overridden light rebuilds cleanly while
+  # preserving authored mitsuba:emitter:* overrides.
+  UsdLux.SphereLight(spot_prim).GetColorAttr().Set((1.0, 0.0, 0.0))
+  UsdLux.ShapingAPI(spot_prim).GetShapingConeSoftnessAttr().Set(0.8)
+  image_usd_edit, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_mitsuba_emitter_override_spot_usd_edit',
+      atol=0.1,
+      engine=engine,
+  )
+  assert np.mean(image_usd_edit[..., 2]) > np.mean(image_usd_edit[..., 0]) * 5.0
+
+
+def test_mitsuba_distant_direction_stripped_for_usd_xform():
+  stage = test_helpers.open_test_stage('lights/directional.usda')
+  test_helpers.create_render_settings(stage, resolution=_RENDER_RESOLUTION)
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
+  image_baseline = engine.render()['color'][..., :3]
+
+  light_prim = stage.GetPrimAtPath('/root/Area/Area')
+  light_prim.CreateAttribute(
+      'mitsuba:emitter:direction', Sdf.ValueTypeNames.Vector3f
+  ).Set((0.3, 0.2, 1.0))
+
+  image_distant, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_mitsuba_distant_direction_stripped',
+      engine=engine,
+  )
+  np.testing.assert_allclose(image_distant[..., :3], image_baseline, atol=0.05)
+
+  # Flipping the light xform by 180 degrees still controls the render.
+  parent_xform = UsdGeom.Xformable(stage.GetPrimAtPath('/root/Area'))
+  parent_xform.GetOrderedXformOps()[1].Set((180.0, 0.0, 0.0))
+  image_flipped, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_mitsuba_distant_direction_flipped',
+      engine=engine,
+  )
+  assert np.mean(np.abs(image_flipped[..., :3] - image_baseline)) > 0.05
+
+
+def test_mesh_mitsuba_emitter_dynamic_invalidation():
+  stage = test_helpers.open_test_stage('lights/mesh_light_api.usda')
+  test_helpers.create_render_settings(
+      stage, resolution=_RENDER_RESOLUTION, spp=32
+  )
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
+  image_before = engine.render()['color'][..., :3]
+
+  mesh_prim = stage.GetPrimAtPath('/root/MeshLight/MeshLight')
+  mesh_prim.CreateAttribute(
+      'mitsuba:emitter:radiance:type', Sdf.ValueTypeNames.String
+  ).Set('rgb')
+  mesh_prim.CreateAttribute(
+      'mitsuba:emitter:radiance:value', Sdf.ValueTypeNames.Color3f
+  ).Set((0.0, 20.0, 0.0))
+
+  image_green, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_mesh_mitsuba_emitter_green',
+      spp=None,
+      atol=0.1,
+      engine=engine,
+  )
+  assert np.mean(image_green[..., 1]) > np.mean(image_green[..., 0]) * 5.0
+
+  # Moving the mesh in place must not clobber the mitsuba:emitter:radiance override.
+  xformable = UsdGeom.Xformable(mesh_prim)
+  prev_ops, prev_reset = (
+      xformable.GetOrderedXformOps(),
+      xformable.GetResetXformStack(),
+  )
+  translate_op = xformable.AddTranslateOp(opSuffix='test')
+  translate_op.Set((0.05, 0.0, 0.0))
+  image_moved, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_mesh_mitsuba_emitter_moved',
+      spp=None,
+      atol=0.1,
+      engine=engine,
+  )
+  assert np.mean(image_moved[..., 1]) > np.mean(image_moved[..., 0]) * 5.0
+  # Editing MeshLightAPI intensity rebuilds while preserving the override.
+  intensity_attr = UsdLux.LightAPI(mesh_prim).GetIntensityAttr()
+  prev_intensity = intensity_attr.Get()
+  intensity_attr.Set(50.0)
+  image_intensity, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_mesh_mitsuba_emitter_intensity',
+      spp=None,
+      atol=0.1,
+      engine=engine,
+  )
+  assert (
+      np.mean(image_intensity[..., 1]) > np.mean(image_intensity[..., 0]) * 5.0
+  )
+  xformable.SetXformOpOrder(prev_ops, prev_reset)
+  mesh_prim.RemoveProperty(translate_op.GetName())
+  intensity_attr.Set(prev_intensity)
+
+  mesh_prim.RemoveProperty('mitsuba:emitter:radiance:type')
+  mesh_prim.RemoveProperty('mitsuba:emitter:radiance:value')
+  image_reverted, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_mesh_mitsuba_emitter_reverted',
+      spp=None,
+      atol=0.1,
+      engine=engine,
+  )
+  np.testing.assert_allclose(image_reverted[..., :3], image_before, atol=0.05)
+
+
+def test_directional_emitter_bbox_update():
+  stage = test_helpers.open_test_stage('lights/ies_base.usda')
+  test_helpers.create_render_settings(stage, resolution=(32, 32), spp=16)
+  sun = UsdLux.DistantLight.Define(stage, '/sun')
+  sun.CreateIntensityAttr(2.0)
+  sun.CreateAngleAttr(0.0)
+  occluder = UsdGeom.Sphere.Define(stage, '/occluder')
+  occluder.CreateRadiusAttr(0.6)
+  translate_op = UsdGeom.Xformable(occluder).AddTranslateOp()
+  translate_op.Set((0.0, 0.0, 0.5))
+
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
+  test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_directional_bbox_initial',
+      spp=None,
+      atol=0.05,
+      engine=engine,
+  )
+
+  # Move the occluder well outside the initial scene bounding sphere so a stale
+  # DirectionalEmitter shadow-ray distance would miss it.
+  translate_op.Set((0.0, 0.0, 10.0))
+  image_moved, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_directional_bbox_expanded',
+      spp=None,
+      atol=0.05,
+      engine=engine,
+  )
+  # The floor center must remain shadowed by the raised sphere.
+  assert np.mean(image_moved[14:18, 14:18, :3]) < 0.1
+  assert np.mean(image_moved[0:4, 0:4, :3]) > 0.5
+
+
+def test_directionalarea_emitter_scale_rebuild():
+  stage = test_helpers.open_test_stage('lights/ies_base.usda')
+  settings = test_helpers.create_render_settings(
+      stage, resolution=(32, 32), spp=64
+  )
+  settings.GetPrim().CreateAttribute(
+      'mitsuba:integrator:type', Sdf.ValueTypeNames.String
+  ).Set('ptracer')
+
+  rect = UsdLux.RectLight.Define(stage, '/light')
+  rect.CreateWidthAttr(0.4)
+  rect.CreateHeightAttr(0.4)
+  xform = UsdGeom.Xformable(rect)
+  xform.AddTranslateOp().Set((0.0, 0.0, 1.0))
+  scale_op = xform.AddScaleOp()
+  scale_op.Set((1.0, 1.0, 1.0))
+  light_prim = rect.GetPrim()
+  light_prim.CreateAttribute(
+      'mitsuba:emitter:type', Sdf.ValueTypeNames.String
+  ).Set('directionalarea')
+  light_prim.CreateAttribute(
+      'mitsuba:emitter:radiance:type', Sdf.ValueTypeNames.String
+  ).Set('rgb')
+  light_prim.CreateAttribute(
+      'mitsuba:emitter:radiance:value', Sdf.ValueTypeNames.Color3f
+  ).Set((2.0, 2.0, 2.0))
+
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
+  image_initial, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_directionalarea_initial',
+      spp=None,
+      atol=0.1,
+      engine=engine,
+  )
+
+  # Scaling the light in place increases surface area 4x, requiring a rebuild
+  # so `directionalarea` refreshes its cached `m_area`.
+  scale_op.Set((2.0, 2.0, 1.0))
+  image_scaled, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_directionalarea_scaled',
+      spp=None,
+      atol=0.1,
+      engine=engine,
+  )
+  assert np.mean(image_scaled[..., :3]) > np.mean(image_initial[..., :3]) * 2.5

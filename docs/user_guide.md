@@ -96,7 +96,7 @@ This document provides an overview of the USD features supported by `hdMitsuba`,
 *   **Fallback Shading (displayColor)**: If a mesh has no bound material (or its bound material yields neither a BSDF nor an emitter), the delegate automatically maps the USD `displayColor` attribute to a fallback `diffuse` BSDF with its `reflectance` bound to the color.
 
 ### Lights & Camera
-*   **Light Types**: Sphere lights, point lights, spot lights, rectangle lights, distant lights, and dome lights (for HDR environment map backgrounds). IES profiles (`UsdLuxShapingAPI` `inputs:shaping:ies:*`, Type C) are supported on sphere, point, rectangle, disk, and mesh lights. As OpenUSD doesn't define the profile orientation, it follows hdEmbree: `theta = 0` along the light's -Z axis (its emission direction), and `phi = 0` along its -X axis, increasing towards -Y. Standard USDLux area lights (`SphereLight` when not point, `RectLight`, `DiskLight`) default to `"secondary"` ray visibility (invisible to primary camera rays while still illuminating the scene and reflecting in secondary rays). Ray visibility on area lights and dome lights can be controlled by setting the `mitsuba:visibility` (string or token) attribute (`"all"`, `"primary"`, `"secondary"`, `"hidden"`).
+*   **Light Types**: Sphere lights, point lights, spot lights, rectangle lights, distant lights, and dome lights (for HDR environment map backgrounds). IES profiles (`UsdLuxShapingAPI` `inputs:shaping:ies:*`, Type C) are supported on sphere, point, rectangle, disk, and mesh lights. As OpenUSD doesn't define the profile orientation, it follows hdEmbree: `theta = 0` along the light's -Z axis (its emission direction), and `phi = 0` along its -X axis, increasing towards -Y. Standard USDLux area lights (`SphereLight` when not point, `RectLight`, `DiskLight`) default to `"secondary"` ray visibility (invisible to primary camera rays while still illuminating the scene and reflecting in secondary rays). Ray visibility on area lights and dome lights can be controlled by setting the `mitsuba:visibility` (string or token) attribute (`"all"`, `"primary"`, `"secondary"`, `"hidden"`). Supported USD lights and geometry prims (`Mesh`, `Sphere`, `Cylinder`, `Cube`, `Plane`, and `BasisCurves`) can also customize or attach native Mitsuba emitters via `mitsuba:emitter:*` attributes.
 *   **Cameras & Custom Sensors**:
     *   Supports standard perspective cameras with horizontal/vertical aperture
         offsets, and thin-lens depth of field (`thinlens`) whenever both `fStop`
@@ -175,11 +175,37 @@ namespace convention for configuring native Mitsuba plugins and nested child
 plugins:
 
 *   **Supported Namespaces**: `mitsuba:integrator:*` and `mitsuba:sampler:*` on
-    `RenderSettings` prims, and `mitsuba:sensor:*` on `Camera` prims.
+    `RenderSettings` prims; `mitsuba:sensor:*` on `Camera` prims; and
+    `mitsuba:emitter:*` on supported USD light and geometry prims (`Mesh`,
+    `Sphere`, `Cylinder`, `Cube`, `Plane`, and `BasisCurves`).
 *   **Hierarchy & Plugin Selection**: Colon-separated attribute names map to
     nested Mitsuba plugin properties. `:type` selects a plugin type, `:id`
     assigns a Mitsuba object ID, and nested `:child:type` / `:child:<param>`
     entries recursively instantiate child plugins.
+*   **Emitter Override Contract (`mitsuba:emitter:*`)**:
+    *   *Omitted or matching `:type`*: overrides matching properties on the
+        translated `UsdLux` (or emissive material) emitter, keeping unauthored
+        properties from USD (e.g., spectral emission or `sampling_weight`).
+    *   *Different `:type`*: replaces the emitter using only
+        `mitsuba:emitter:*` properties (e.g., `directionalarea` on a
+        `RectLight`, or a custom plugin).
+    *   *Transforms*: USD `xformOp`s are the single source of truth; `to_world`,
+        `direction`, `origin`, and `position` on `mitsuba:emitter:*` (and on
+        `nested_emitter` of an `ies` wrapper) are ignored with a warning.
+        Nested child plugins (such as volumes or custom plugins) may still author their
+        own `to_world`.
+    *   *`UsdLuxShapingAPI`*: when shaping wraps a light in an outer `ies`
+        emitter, `mitsuba:emitter:type = "ies"` targets the outer `ies` (with
+        inner overrides under `nested_emitter:*`); any other spec applies the
+        override/replacement rule to the inner emitter and keeps the `ies`
+        wrapper.
+    *   *Incremental Hydra Updates*: pure `UsdLux` lights update transform and
+        emission parameters in place. Lights carrying any `mitsuba:emitter:*`
+        attribute only update pure USD `xformOp` changes in place (except
+        `directionalarea` and `portal`, which rebuild because Mitsuba caches
+        area / packed portal data); editing any USD light parameter or
+        `mitsuba:emitter:*` attribute
+        triggers a rebuild.
 *   **Value Conversions**: `color3f` attributes convert to RGB spectra, spatial
     `point3f` / `vector3f` / `normal3f` attributes convert to Mitsuba 3-vectors,
     `matrix3d` / `matrix4d` convert to Mitsuba transforms, `float[]` arrays
