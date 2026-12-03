@@ -43,18 +43,55 @@ def _get_or(attr: Usd.Attribute, time: Usd.TimeCode, default: Any) -> Any:
   return default if value is None else value
 
 
-def _maybe_wrap_shaping(
-    prim: Usd.Prim,
-    time: Usd.TimeCode,
+def _merge_emitter_overrides(
     emitter_dict: dict[str, Any],
-    to_world: mi.ScalarTransform4f | mi.AnimatedTransform4f,
+    overrides: dict[str, Any],
+    default_to_world: (
+        mi.ScalarTransform4f | mi.AnimatedTransform4f | None
+    ) = None,
 ) -> dict[str, Any]:
-  """Wraps `emitter_dict` in an `'ies'` emitter if `prim` has active shaping.
+  """Merges `mitsuba:emitter:*` overrides onto `emitter_dict`.
 
-  Point lights realize the cone as `'spot'` emitters, so it only applies to
-  area emitters. `to_world` is the rigid light frame of the `'ies'` emitter,
-  whose +Z axis is the photometric axis (the light's -Z axis in USD).
+  Replaces `emitter_dict` when `overrides` specifies a different plugin `type`,
+  preserving `to_world` (except for `constant` or when `overrides` sets an
+  explicit frame).
+
+  Args:
+    emitter_dict: Base Mitsuba emitter dictionary to merge into.
+    overrides: Parsed `mitsuba:emitter:*` override dictionary.
+    default_to_world: Optional fallback `to_world` transform when replacing a
+      plugin that omits one (e.g., `constant`).
+
+  Returns:
+    The merged Mitsuba emitter dictionary.
   """
+  if not overrides:
+    return emitter_dict
+  custom_type = overrides.get('type')
+  has_explicit_frame = any(
+      key in overrides
+      for key in ('to_world', 'direction', 'origin', 'position')
+  )
+  if custom_type and custom_type != emitter_dict.get('type'):
+    result = {'type': custom_type}
+    if (
+        custom_type != 'constant'
+        and not has_explicit_frame
+        and (to_world := emitter_dict.get('to_world', default_to_world))
+        is not None
+    ):
+      result['to_world'] = to_world
+    emitter_dict = result
+  elif has_explicit_frame:
+    emitter_dict.pop('to_world', None)
+  util.deep_merge_dict(emitter_dict, overrides)
+  return emitter_dict
+
+
+def _extract_shaping_params(
+    prim: Usd.Prim, time: Usd.TimeCode, include_cone: bool
+) -> dict[str, Any]:
+  """Extracts active `UsdLux.ShapingAPI` parameters for an `'ies'` wrapper."""
   shaping_api = UsdLux.ShapingAPI(prim)
   shaping: dict[str, Any] = {}
   if ies_file := shaping_api.GetShapingIesFileAttr().Get(time):
@@ -76,7 +113,7 @@ def _maybe_wrap_shaping(
       max(_get_or(shaping_api.GetShapingConeSoftnessAttr(), time, 0.0), 0.0),
       1.0,
   )
-  if emitter_dict['type'] == 'area' and (cone_angle < 180.0 or softness > 0.0):
+  if include_cone and (cone_angle < 180.0 or softness > 0.0):
     shaping |= {'cone_angle': cone_angle, 'cone_softness': softness}
   if (focus := _get_or(shaping_api.GetShapingFocusAttr(), time, 0.0)) > 0.0:
     shaping |= {
@@ -88,14 +125,45 @@ def _maybe_wrap_shaping(
             ),
         },
     }
+  return shaping
+
+
+def _resolve_nested_overrides(
+    overrides: dict[str, Any], shaping_active: bool
+) -> dict[str, Any]:
+  if shaping_active and overrides.get('type') == 'ies':
+    nested = overrides.get('nested_emitter')
+    return nested if isinstance(nested, dict) else {}
+  return overrides
+
+
+def _apply_shaping_and_overrides(
+    base_emitter: dict[str, Any],
+    shaping: dict[str, Any],
+    light_frame: mi.ScalarTransform4f | mi.AnimatedTransform4f,
+    overrides: dict[str, Any],
+    default_to_world: (
+        mi.ScalarTransform4f | mi.AnimatedTransform4f | None
+    ) = None,
+) -> dict[str, Any]:
+  """Merges `overrides` onto `base_emitter` and wraps with `shaping` if active."""
   if not shaping:
-    return emitter_dict
-  return {
+    return _merge_emitter_overrides(base_emitter, overrides, default_to_world)
+  inner = _merge_emitter_overrides(
+      base_emitter,
+      _resolve_nested_overrides(overrides, shaping_active=True),
+      default_to_world,
+  )
+  wrapped: dict[str, Any] = {
       'type': 'ies',
-      'nested_emitter': emitter_dict,
-      'to_world': to_world,
+      'nested_emitter': inner,
+      'to_world': light_frame,
       **shaping,
   }
+  if overrides.get('type') == 'ies':
+    outer = {k: v for k, v in overrides.items() if k != 'nested_emitter'}
+    return _merge_emitter_overrides(wrapped, outer)
+  return wrapped
 
 
 def _area_emitter(
@@ -103,6 +171,7 @@ def _area_emitter(
     time: Usd.TimeCode,
     radiance: mi.ScalarColor3f,
     to_world: mi.ScalarTransform4f,
+    emitter_overrides: dict[str, Any],
     texture_file: Sdf.AssetPath | None = None,
 ) -> dict[str, Any]:
   """Returns an `'area'` emitter, wrapped in `'ies'` if `prim` has shaping.
@@ -110,8 +179,14 @@ def _area_emitter(
   `to_world` is the transform of the emitting shape, whose +Z axis is the
   photometric axis. A `texture_file` modulates `radiance`.
   """
+  shaping = _extract_shaping_params(prim, time, include_cone=True)
+  nested_overrides = _resolve_nested_overrides(emitter_overrides, bool(shaping))
   radiance_dict: dict[str, Any] = {'type': 'rgb', 'value': radiance}
-  if texture_file:
+  if (
+      texture_file
+      and nested_overrides.get('type', 'area') == 'area'
+      and 'radiance' not in nested_overrides
+  ):
     if not texture_file.resolvedPath:
       raise ValueError(
           f'Could not resolve texture {texture_file.path!r} of'
@@ -126,11 +201,11 @@ def _area_emitter(
         },
         'in1': {'type': 'srgb', 'color': radiance, 'unbounded': True},
     }
-  return _maybe_wrap_shaping(
-      prim,
-      time,
+  return _apply_shaping_and_overrides(
       {'type': 'area', 'radiance': radiance_dict},
+      shaping,
       util.remove_scale_from_transform(to_world),
+      emitter_overrides,
   )
 
 
@@ -140,30 +215,44 @@ def _convert_dome_light(
     color: mi.ScalarColor3f,
     intensity: float,
     time: Usd.TimeCode,
+    emitter_overrides: dict[str, Any],
 ) -> dict[str, Any]:
   dome_light = UsdLux.DomeLight(prim)
   texture_file_attr = dome_light.GetTextureFileAttr().Get(time)
-  if texture_file_attr:
-    bitmap = hdmitsuba_ext.read_bitmap(texture_file_attr.resolvedPath)
-    # Mitsuba's `envmap` only has a scalar `scale` (the mean of `color`), so
-    # the per-channel tint is baked into its texture.
+  has_custom_envmap_source = (
+      'filename' in emitter_overrides or 'bitmap' in emitter_overrides
+  )
+  if (texture_file_attr or has_custom_envmap_source) and emitter_overrides.get(
+      'type', 'envmap'
+  ) == 'envmap':
     mean = dr.mean(color)
-    if mean > 0.0 and not dr.allclose(color, mean):
-      linear = bitmap.convert(
-          mi.Bitmap.PixelFormat.RGB, mi.Struct.Type.Float32, srgb_gamma=False
-      )
-      bitmap = mi.Bitmap(np.array(linear) * np.array(color / mean))
-    return {
+    result: dict[str, Any] = {
         'type': 'envmap',
-        'bitmap': bitmap,
         'to_world': world_transform,
         'scale': intensity * mean,
     }
+    if not has_custom_envmap_source:
+      bitmap = hdmitsuba_ext.read_bitmap(texture_file_attr.resolvedPath)
+      # Mitsuba's `envmap` only has a scalar `scale` (the mean of `color`), so
+      # the per-channel tint is baked into its texture.
+      if mean > 0.0 and not dr.allclose(color, mean):
+        linear = bitmap.convert(
+            mi.Bitmap.PixelFormat.RGB, mi.Struct.Type.Float32, srgb_gamma=False
+        )
+        bitmap = mi.Bitmap(np.array(linear) * np.array(color / mean))
+      result['bitmap'] = bitmap
   else:
-    return {
+    result = {
         'type': 'constant',
         'radiance': {'type': 'rgb', 'value': color * intensity},
     }
+  if visibility := util.parse_ray_visibility(
+      prim.GetAttribute('mitsuba:visibility').Get(time), None
+  ):
+    result['visibility'] = visibility
+  return _merge_emitter_overrides(
+      result, emitter_overrides, default_to_world=world_transform
+  )
 
 
 def _is_point_light(
@@ -232,6 +321,7 @@ def _convert_sphere_light(
     color: mi.ScalarColor3f,
     intensity: float,
     time: Usd.TimeCode,
+    emitter_overrides: dict[str, Any],
 ) -> dict[str, Any]:
   color = color * intensity
   sphere_light = UsdLux.SphereLight(prim)
@@ -259,7 +349,13 @@ def _convert_sphere_light(
           'beam_width': cone_angle * (1.0 - softness),
           'cutoff_angle': cone_angle,
       }
-    return _maybe_wrap_shaping(prim, time, emitter_dict, world_transform)
+    return _apply_shaping_and_overrides(
+        emitter_dict,
+        _extract_shaping_params(prim, time, include_cone=False),
+        world_transform,
+        emitter_overrides,
+        default_to_world=world_transform,
+    )
 
   area = _sphere_area(world_transform, radius)
   # Mitsuba's `sphere` does not support non-uniform scale, so use the radius of
@@ -273,7 +369,13 @@ def _convert_sphere_light(
   return {
       'type': 'sphere',
       'to_world': world_transform,
-      'emitter': _area_emitter(prim, time, color, world_transform),
+      'emitter': _area_emitter(
+          prim,
+          time,
+          color,
+          world_transform,
+          emitter_overrides,
+      ),
   }
 
 
@@ -283,6 +385,7 @@ def _convert_distant_light(
     color: mi.ScalarColor3f,
     intensity: float,
     time: Usd.TimeCode,
+    emitter_overrides: dict[str, Any],
 ) -> dict[str, Any]:
   distant_light = UsdLux.DistantLight(prim)
   # Mitsuba's `directional` emitter requires angles below 180 deg.
@@ -293,12 +396,16 @@ def _convert_distant_light(
       intensity *= 2.0 / (1.0 + cos_theta)
     else:
       intensity *= 2.0 * math.pi * (1.0 - cos_theta)
-  return {
-      'type': 'directional',
-      'to_world': world_transform,
-      'irradiance': {'type': 'rgb', 'value': color * intensity},
-      'angle': angle,
-  }
+  return _merge_emitter_overrides(
+      {
+          'type': 'directional',
+          'to_world': world_transform,
+          'irradiance': {'type': 'rgb', 'value': color * intensity},
+          'angle': angle,
+      },
+      emitter_overrides,
+      default_to_world=world_transform,
+  )
 
 
 def _convert_rect_light(
@@ -307,6 +414,7 @@ def _convert_rect_light(
     color: mi.ScalarColor3f,
     intensity: float,
     time: Usd.TimeCode,
+    emitter_overrides: dict[str, Any],
 ) -> dict[str, Any]:
   rect_light = UsdLux.RectLight(prim)
   scale = mi.ScalarVector3f(
@@ -332,6 +440,7 @@ def _convert_rect_light(
           time,
           color * intensity,
           world_transform,
+          emitter_overrides,
           rect_light.GetTextureFileAttr().Get(time),
       ),
   }
@@ -343,6 +452,7 @@ def _convert_disk_light(
     color: mi.ScalarColor3f,
     intensity: float,
     time: Usd.TimeCode,
+    emitter_overrides: dict[str, Any],
 ) -> dict[str, Any]:
   disk_light = UsdLux.DiskLight(prim)
   radius = disk_light.GetRadiusAttr().Get(time)
@@ -353,7 +463,13 @@ def _convert_disk_light(
   return {
       'type': 'disk',
       'to_world': world_transform,
-      'emitter': _area_emitter(prim, time, color * intensity, world_transform),
+      'emitter': _area_emitter(
+          prim,
+          time,
+          color * intensity,
+          world_transform,
+          emitter_overrides,
+      ),
   }
 
 
@@ -376,6 +492,7 @@ def _convert_cylinder_light(
     color: mi.ScalarColor3f,
     intensity: float,
     time: Usd.TimeCode,
+    emitter_overrides: dict[str, Any],
 ) -> dict[str, Any]:
   cylinder_light = UsdLux.CylinderLight(prim)
   length = dr.norm(
@@ -401,7 +518,13 @@ def _convert_cylinder_light(
           .rotate([0, 1, 0], 90)
           .translate([0, 0, -0.5])
       ),
-      'emitter': _area_emitter(prim, time, color * intensity, light_frame),
+      'emitter': _area_emitter(
+          prim,
+          time,
+          color * intensity,
+          light_frame,
+          emitter_overrides,
+      ),
   }
 
 
@@ -430,6 +553,7 @@ def convert_mesh_light(
     prim: Usd.Prim,
     time: Usd.TimeCode,
     world_transform: Gf.Matrix4d,
+    emitter_overrides: dict[str, Any] | None = None,
 ) -> mi.Emitter | None:
   """Returns the emitter of a `MeshLightAPI` mesh.
 
@@ -437,6 +561,7 @@ def convert_mesh_light(
     prim: The USD mesh prim.
     time: The time code to evaluate attributes at.
     world_transform: The world transform of `prim`.
+    emitter_overrides: Optional `mitsuba:emitter:*` overrides from the shape.
 
   Returns:
     The `'area'` emitter, wrapped in an `'ies'` emitter if `prim` has active
@@ -453,18 +578,19 @@ def convert_mesh_light(
           time,
           color * intensity,
           util.to_mitsuba_transform(world_transform).rotate([1, 0, 0], 180),
+          emitter_overrides or {},
       )
   )
 
 
-_LIGHT_CONVERTERS = [
+_LIGHT_CONVERTERS = (
     (UsdLux.DomeLight, _convert_dome_light),
     (UsdLux.SphereLight, _convert_sphere_light),
     (UsdLux.DistantLight, _convert_distant_light),
     (UsdLux.RectLight, _convert_rect_light),
     (UsdLux.DiskLight, _convert_disk_light),
     (UsdLux.CylinderLight, _convert_cylinder_light),
-]
+)
 
 
 def _sample_light_transform(
@@ -514,6 +640,7 @@ def convert_light(
     The Mitsuba emitter dictionary.
   """
   is_area_light = _is_area_light(prim, time)
+  emitter_overrides = util.extract_nested_dict(prim, 'mitsuba:emitter:', time)
   world_transform = _sample_light_transform(
       prim, time, motion_interval, is_area_light
   )
@@ -521,14 +648,17 @@ def convert_light(
 
   for light_class, converter in _LIGHT_CONVERTERS:
     if prim.IsA(light_class):
-      emitter = converter(prim, world_transform, color, intensity, time)
-      vis = util.parse_ray_visibility(
-          prim.GetAttribute('mitsuba:visibility').Get(time), None
+      emitter_dict = converter(
+          prim, world_transform, color, intensity, time, emitter_overrides
       )
-      if is_area_light:
-        emitter['bsdf'] = {'type': 'null'}
-        emitter['visibility'] = vis or 'secondary'
-      elif prim.IsA(UsdLux.DomeLight) and vis:
-        emitter['visibility'] = vis
-      return emitter
-  raise ValueError(f'Unsupported light prim: {prim.GetPath()}.')
+      break
+  else:
+    raise ValueError(f'Unsupported light prim: {prim.GetPath()}.')
+
+  if is_area_light:
+    visibility = util.parse_ray_visibility(
+        prim.GetAttribute('mitsuba:visibility').Get(time), None
+    )
+    emitter_dict['bsdf'] = {'type': 'null'}
+    emitter_dict['visibility'] = visibility or 'secondary'
+  return emitter_dict

@@ -29,6 +29,7 @@
 
 #include "hdmitsuba/mesh/geometry_processor.h"
 #include "hdmitsuba/mesh/subdivision.h"
+#include "hdmitsuba/plugin_builder.h"
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -63,6 +64,7 @@ class HdMitsubaMesh final : public HdMesh {
 
   // Topology (after subdivision), face materials and (refined) primvars.
   MeshGeometry geometry_;
+  PluginSpecNode mitsuba_emitter_spec_;
 
   // Resolves the effective subdivision level from the display style and the
   // optional `mitsuba:subdivision_level` override.

@@ -84,7 +84,6 @@
 #include <pxr/usd/sdf/path.h>
 
 #include "hdmitsuba/debug_codes.h"
-#include "hdmitsuba/ies_emitter.h"
 #include "hdmitsuba/material.h"
 #include "hdmitsuba/materialx/compiler.h"
 #include "hdmitsuba/motion.h"
@@ -702,12 +701,34 @@ PrimTranslator<Float, Spectrum>::ParsePreviewSurface(
   return res;
 }
 
-mitsuba::ref<mitsuba::Object> CreateMaterialEmitter(mitsuba::Properties props,
-                                                    bool double_sided,
-                                                    std::string_view variant) {
-  if (double_sided) props.set("twosided", true, false);
-  return mitsuba::PluginManager::instance()->create_object(
-      props, variant, mitsuba::ObjectType::Emitter);
+namespace {
+
+void WarnUnqueriedEmitterProperties(const mitsuba::Properties& props,
+                                    const SdfPath& id) {
+  if (const std::vector<std::string> unqueried = props.unqueried();
+      !unqueried.empty()) {
+    TF_WARN("Unreferenced Mitsuba emitter properties on '%s': %s", id.GetText(),
+            absl::StrJoin(unqueried, ", ").c_str());
+  }
+}
+
+}  // namespace
+
+mitsuba::ref<mitsuba::Object> CreateMaterialEmitter(
+    mitsuba::Properties props, bool double_sided, std::string_view variant,
+    const PluginSpecNode& emitter_override, const SdfPath& id) {
+  if (!emitter_override.plugin_type.empty() &&
+      emitter_override.plugin_type != props.plugin_name()) {
+    props = mitsuba::Properties(emitter_override.plugin_type);
+  } else if (double_sided) {
+    props.set("twosided", true, false);
+  }
+  MergePluginProperties(props, emitter_override, variant);
+  mitsuba::ref<mitsuba::Object> emitter =
+      mitsuba::PluginManager::instance()->create_object(
+          props, variant, mitsuba::ObjectType::Emitter);
+  WarnUnqueriedEmitterProperties(props, id);
+  return emitter;
 }
 
 MI_VARIANT TranslatedMaterial PrimTranslator<Float, Spectrum>::BuildMaterial(
@@ -843,54 +864,43 @@ MI_VARIANT void PrimTranslator<Float, Spectrum>::SetSpectrumParameter(
   }
 }
 
-MI_VARIANT typename PrimTranslator<Float, Spectrum>::TranslatedLight
-PrimTranslator<Float, Spectrum>::BuildLight(const LightSpec& spec) {
-  mitsuba::Properties props = BuildLightProperties(spec);
-  std::string id_str = spec.id.GetAsString();
-  TranslatedLight res;
-  if (spec.IsAreaLight()) {
-    res.shape = mitsuba::PluginManager::instance()
-                    ->create_object<mitsuba::Shape<Float, Spectrum>>(props);
-    res.shape->set_id(id_str);
-    if constexpr (dr::is_jit_v<Float>) {
-      // Mitsuba's rectangle/disk constructors leave transforms or tangent
-      // vectors as JIT literals; make them opaque from Frame 1 to avoid
-      // recompilation and frozen-kernel re-recording on moves/resizes.
-      if ((spec.prim_type == HdPrimTypeTokens->rectLight ||
-           spec.prim_type == HdPrimTypeTokens->diskLight) &&
-          !spec.transform.IsAnimated()) {
-        TraversalCallback cb(/*recurse_objects=*/false);
-        res.shape->traverse(&cb);
-        SetTransformParameter(cb, spec.transform);
-        res.shape->parameters_changed({"to_world"});
-      }
-    }
-  } else {
-    res.emitter = mitsuba::PluginManager::instance()
-                      ->create_object<mitsuba::Emitter<Float, Spectrum>>(props);
-    res.emitter->set_id(id_str);
-  }
-  return res;
+namespace {
+
+bool HasExplicitEmitterFrame(const PluginSpecNode& spec) {
+  return spec.HasProperty("to_world") || spec.HasProperty("direction") ||
+         spec.HasProperty("origin") || spec.HasProperty("position");
 }
 
-namespace {
+const PluginSpecNode& ResolveNestedEmitterSpec(const PluginSpecNode& spec,
+                                               bool shaping_active) {
+  static const absl::NoDestructor<PluginSpecNode> kEmptySpec;
+  if (shaping_active && spec.plugin_type == "ies") {
+    if (auto it = spec.children.find("nested_emitter");
+        it != spec.children.end()) {
+      return it->second;
+    }
+    return *kEmptySpec;
+  }
+  return spec;
+}
 
 // Returns `nested_props` if `spec` has no active shaping, and otherwise the
 // properties of an `ies` emitter wrapping the emitter they describe. Its light
 // frame is `spec.transform` without scale.
 template <typename Float, typename Spectrum>
 mitsuba::Properties MaybeWrapIesProps(mitsuba::Properties nested_props,
-                                      const LightSpec& spec) {
+                                      const LightSpec& spec,
+                                      const PluginSpecNode& emitter_spec) {
   const ShapingSpec& shaping = spec.shaping;
   if (!shaping.IsActive()) {
     return nested_props;
   }
-  RegisterIesEmitter();
   using Emitter = mitsuba::Emitter<Float, Spectrum>;
   mitsuba::Properties props("ies");
   props.set("nested_emitter",
             mitsuba::PluginManager::instance()->create_object(
                 nested_props, Emitter::Variant, Emitter::Type));
+  WarnUnqueriedEmitterProperties(nested_props, spec.id);
   if (!shaping.ies_file_path.empty()) {
     props.set("filename", shaping.ies_file_path);
     props.set("angle_scale", shaping.ies_angle_scale);
@@ -902,8 +912,33 @@ mitsuba::Properties MaybeWrapIesProps(mitsuba::Properties nested_props,
   props.set("focus_tint", mitsuba::Color<float, 3>(shaping.focus_tint[0],
                                                    shaping.focus_tint[1],
                                                    shaping.focus_tint[2]));
-  PrimTranslator<Float, Spectrum>::SetTransformProperty(
-      props, spec.transform.Map(RemoveScaleFromTransform));
+  const bool override_outer = emitter_spec.plugin_type == "ies";
+  if (!override_outer || !HasExplicitEmitterFrame(emitter_spec)) {
+    PrimTranslator<Float, Spectrum>::SetTransformProperty(
+        props, spec.transform.Map(RemoveScaleFromTransform));
+  }
+  if (override_outer) {
+    PluginSpecNode outer_spec = emitter_spec;
+    outer_spec.children.erase("nested_emitter");
+    MergePluginProperties(props, outer_spec, Emitter::Variant);
+  }
+  return props;
+}
+
+template <typename Float, typename Spectrum>
+mitsuba::Properties MergeEmitterProperties(mitsuba::Properties props,
+                                           const MotionTransform& transform,
+                                           const PluginSpecNode& emitter_spec) {
+  if (!emitter_spec.plugin_type.empty() &&
+      emitter_spec.plugin_type != props.plugin_name()) {
+    props = mitsuba::Properties(emitter_spec.plugin_type);
+  }
+  if (props.plugin_name() != "constant" &&
+      !HasExplicitEmitterFrame(emitter_spec)) {
+    PrimTranslator<Float, Spectrum>::SetTransformProperty(props, transform);
+  }
+  MergePluginProperties(props, emitter_spec,
+                        mitsuba::Emitter<Float, Spectrum>::Variant);
   return props;
 }
 
@@ -912,14 +947,18 @@ mitsuba::Properties MaybeWrapIesProps(mitsuba::Properties nested_props,
 // The caller must still call `emitter->parameters_changed()`.
 template <typename Float, typename Spectrum>
 mitsuba::Emitter<Float, Spectrum>* UpdateIesFrameInPlace(
-    mitsuba::Emitter<Float, Spectrum>* emitter, const LightSpec& spec) {
+    mitsuba::Emitter<Float, Spectrum>* emitter, const LightSpec& spec,
+    const PluginSpecNode& emitter_spec) {
   if (!spec.shaping.IsActive()) {
     return emitter;
   }
   TraversalCallback cb;
   emitter->traverse(&cb);
-  PrimTranslator<Float, Spectrum>::SetTransformParameter(
-      cb, spec.transform.Map(RemoveScaleFromTransform));
+  if (!(emitter_spec.plugin_type == "ies" &&
+        HasExplicitEmitterFrame(emitter_spec))) {
+    PrimTranslator<Float, Spectrum>::SetTransformParameter(
+        cb, spec.transform.Map(RemoveScaleFromTransform));
+  }
   return static_cast<mitsuba::Emitter<Float, Spectrum>*>(
       cb.objects.at("nested_emitter"));
 }
@@ -985,29 +1024,82 @@ mitsuba::ref<mitsuba::Bitmap> TintBitmap(const mitsuba::Bitmap& bitmap,
 
 }  // namespace
 
-MI_VARIANT mitsuba::ref<mitsuba::Object>
-PrimTranslator<Float, Spectrum>::CreateAreaEmitter(const LightSpec& spec) {
-  mitsuba::Properties emitter_props("area");
-  const mitsuba::Color<float, 3> emission(spec.emission[0], spec.emission[1],
-                                          spec.emission[2]);
-  if (spec.texture_file_path.empty()) {
-    emitter_props.set("radiance", emission);
+MI_VARIANT typename PrimTranslator<Float, Spectrum>::TranslatedLight
+PrimTranslator<Float, Spectrum>::BuildLight(const LightSpec& spec) {
+  mitsuba::Properties props = BuildLightProperties(spec);
+  TranslatedLight res;
+  if (spec.IsAreaLight()) {
+    res.shape = mitsuba::PluginManager::instance()
+                    ->create_object<mitsuba::Shape<Float, Spectrum>>(props);
+    res.shape->set_id(spec.id.GetAsString());
+    if constexpr (dr::is_jit_v<Float>) {
+      // Mitsuba's rectangle/disk constructors leave transforms or tangent
+      // vectors as JIT literals; make them opaque from Frame 1 to avoid
+      // recompilation and frozen-kernel re-recording on moves/resizes.
+      if ((spec.prim_type == HdPrimTypeTokens->rectLight ||
+           spec.prim_type == HdPrimTypeTokens->diskLight) &&
+          !spec.transform.IsAnimated()) {
+        TraversalCallback cb(/*recurse_objects=*/false);
+        res.shape->traverse(&cb);
+        SetTransformParameter(cb, spec.transform);
+        res.shape->parameters_changed({"to_world"});
+      }
+    }
   } else {
-    emitter_props.set("radiance", CreateTexturedRadiance<Float, Spectrum>(
-                                      spec.texture_file_path, emission));
+    res.emitter = mitsuba::PluginManager::instance()
+                      ->create_object<mitsuba::Emitter<Float, Spectrum>>(props);
+    WarnUnqueriedEmitterProperties(props, spec.id);
+    if (props.id().empty()) {
+      res.emitter->set_id(spec.id.GetString());
+    }
   }
-  return mitsuba::PluginManager::instance()->create_object(
-      MaybeWrapIesProps<Float, Spectrum>(std::move(emitter_props), spec),
-      mitsuba::Emitter<Float, Spectrum>::Variant,
-      mitsuba::Emitter<Float, Spectrum>::Type);
+  return res;
+}
+
+MI_VARIANT mitsuba::ref<mitsuba::Object>
+PrimTranslator<Float, Spectrum>::CreateAreaEmitter(
+    const LightSpec& spec, const PluginSpecNode& emitter_spec) {
+  const PluginSpecNode& base_spec =
+      ResolveNestedEmitterSpec(emitter_spec, spec.shaping.IsActive());
+  const std::string_view emitter_type = base_spec.plugin_type.empty()
+                                            ? std::string_view("area")
+                                            : base_spec.plugin_type;
+  mitsuba::Properties emitter_props(emitter_type);
+  if (emitter_type == "area" && !base_spec.HasProperty("radiance")) {
+    const mitsuba::Color<float, 3> emission(spec.emission[0], spec.emission[1],
+                                            spec.emission[2]);
+    if (spec.texture_file_path.empty()) {
+      emitter_props.set("radiance", emission);
+    } else {
+      emitter_props.set("radiance", CreateTexturedRadiance<Float, Spectrum>(
+                                        spec.texture_file_path, emission));
+    }
+  }
+  MergePluginProperties(emitter_props, base_spec,
+                        mitsuba::Emitter<Float, Spectrum>::Variant);
+  emitter_props = MaybeWrapIesProps<Float, Spectrum>(std::move(emitter_props),
+                                                     spec, emitter_spec);
+  mitsuba::ref<mitsuba::Object> emitter =
+      mitsuba::PluginManager::instance()->create_object(
+          emitter_props, mitsuba::Emitter<Float, Spectrum>::Variant,
+          mitsuba::Emitter<Float, Spectrum>::Type);
+  WarnUnqueriedEmitterProperties(emitter_props, spec.id);
+  return emitter;
 }
 
 MI_VARIANT void PrimTranslator<Float, Spectrum>::UpdateAreaEmitterInPlace(
-    mitsuba::Emitter<Float, Spectrum>* emitter, const LightSpec& spec) {
-  auto* target = UpdateIesFrameInPlace<Float, Spectrum>(emitter, spec);
-  if (spec.emission_dirty) {
+    mitsuba::Emitter<Float, Spectrum>* emitter, const LightSpec& spec,
+    const PluginSpecNode& emitter_spec) {
+  mitsuba::Emitter<Float, Spectrum>* nested =
+      UpdateIesFrameInPlace<Float, Spectrum>(emitter, spec, emitter_spec);
+  const PluginSpecNode& nested_spec =
+      ResolveNestedEmitterSpec(emitter_spec, spec.shaping.IsActive());
+  const bool is_default_area =
+      nested_spec.plugin_type.empty() || nested_spec.plugin_type == "area";
+  if (spec.emission_dirty && is_default_area &&
+      !nested_spec.HasProperty("radiance")) {
     TraversalCallback cb;
-    target->traverse(&cb);
+    nested->traverse(&cb);
     SetSpectrumParameter(
         cb, spec.texture_file_path.empty() ? "radiance" : kTexturedEmissionKey,
         spec.emission);
@@ -1019,16 +1111,11 @@ MI_VARIANT mitsuba::Properties
 PrimTranslator<Float, Spectrum>::BuildLightProperties(const LightSpec& spec) {
   mitsuba::Color<float, 3> color(spec.emission[0], spec.emission[1],
                                  spec.emission[2]);
-  auto make_props = [&](std::string_view plugin) {
-    mitsuba::Properties props(plugin);
-    SetTransformProperty(props, spec.transform);
-    return props;
-  };
   auto make_area_shape_props = [&](std::string_view shape_plugin) {
     mitsuba::Properties props(shape_plugin);
     SetTransformProperty(props, AreaShapeTransform(spec));
     props.set("visibility", spec.visibility);
-    props.set("emitter", CreateAreaEmitter(spec));
+    props.set("emitter", CreateAreaEmitter(spec, spec.emitter_spec));
     props.set("bsdf", NullBsdf());
     return props;
   };
@@ -1036,45 +1123,65 @@ PrimTranslator<Float, Spectrum>::BuildLightProperties(const LightSpec& spec) {
   if (spec.prim_type == HdPrimTypeTokens->sphereLight) {
     if (!spec.treat_as_point) return make_area_shape_props("sphere");
     const bool is_spot = spec.shaping_cone_angle != 0.0f;
-    mitsuba::Properties props = make_props(is_spot ? "spot" : "point");
+    mitsuba::Properties props(is_spot ? "spot" : "point");
     props.set("intensity", color);
     if (is_spot) {
       props.set("beam_width", spec.shaping_cone_beam_width);
       props.set("cutoff_angle", spec.shaping_cone_angle);
     }
-    return MaybeWrapIesProps<Float, Spectrum>(std::move(props), spec);
+    const PluginSpecNode& nested_spec =
+        ResolveNestedEmitterSpec(spec.emitter_spec, spec.shaping.IsActive());
+    props = MergeEmitterProperties<Float, Spectrum>(
+        std::move(props), spec.transform, nested_spec);
+    return MaybeWrapIesProps<Float, Spectrum>(std::move(props), spec,
+                                              spec.emitter_spec);
   }
 
   if (spec.prim_type == HdPrimTypeTokens->domeLight) {
-    if (!spec.texture_file_path.empty()) {
-      try {
-        mitsuba::ref<mitsuba::Bitmap> bitmap =
-            ReadBitmap(spec.texture_file_path);
-        if (const GfVec3f tint = spec.TexturedDomeTint();
-            !GfIsClose(tint, GfVec3f(1.0f), 1e-6)) {
-          bitmap = TintBitmap(*bitmap, tint);
+    const bool has_custom_envmap_source =
+        spec.emitter_spec.HasProperty("filename") ||
+        spec.emitter_spec.HasProperty("bitmap");
+    if ((!spec.texture_file_path.empty() || has_custom_envmap_source) &&
+        (spec.emitter_spec.plugin_type.empty() ||
+         spec.emitter_spec.plugin_type == "envmap")) {
+      mitsuba::ref<mitsuba::Bitmap> bitmap;
+      if (!has_custom_envmap_source) {
+        try {
+          bitmap = ReadBitmap(spec.texture_file_path);
+          if (const GfVec3f tint = spec.TexturedDomeTint();
+              !GfIsClose(tint, GfVec3f(1.0f), 1e-6)) {
+            bitmap = TintBitmap(*bitmap, tint);
+          }
+        } catch (const std::exception& e) {
+          bitmap = nullptr;
+          TF_WARN("Failed to load environment texture '%s': %s",
+                  spec.texture_file_path.c_str(), e.what());
         }
-        mitsuba::Properties props = make_props("envmap");
+      }
+      if (has_custom_envmap_source || bitmap) {
+        mitsuba::Properties props("envmap");
         props.set("scale", (color[0] + color[1] + color[2]) / 3.f);
-        props.set("bitmap", bitmap.get());
+        if (bitmap) {
+          props.set("bitmap", bitmap.get());
+        }
         props.set("visibility", spec.visibility);
-        return props;
-      } catch (const std::exception& e) {
-        TF_WARN("Failed to load environment texture '%s': %s",
-                spec.texture_file_path.c_str(), e.what());
+        return MergeEmitterProperties<Float, Spectrum>(
+            std::move(props), spec.transform, spec.emitter_spec);
       }
     }
     mitsuba::Properties props("constant");
     props.set("radiance", color);
     props.set("visibility", spec.visibility);
-    return props;
+    return MergeEmitterProperties<Float, Spectrum>(
+        std::move(props), spec.transform, spec.emitter_spec);
   }
 
   if (spec.prim_type == HdPrimTypeTokens->distantLight) {
-    mitsuba::Properties props = make_props("directional");
+    mitsuba::Properties props("directional");
     props.set("irradiance", color);
     props.set("angle", spec.angle);
-    return props;
+    return MergeEmitterProperties<Float, Spectrum>(
+        std::move(props), spec.transform, spec.emitter_spec);
   }
 
   if (spec.prim_type == HdPrimTypeTokens->rectLight) {
@@ -1089,58 +1196,93 @@ PrimTranslator<Float, Spectrum>::BuildLightProperties(const LightSpec& spec) {
     return make_area_shape_props("cylinder");
   }
 
-  return mitsuba::Properties("constant");
+  return MergeEmitterProperties<Float, Spectrum>(
+      mitsuba::Properties("constant"), spec.transform, spec.emitter_spec);
 }
 
-MI_VARIANT void PrimTranslator<Float, Spectrum>::UpdateLightInPlace(
+MI_VARIANT bool PrimTranslator<Float, Spectrum>::UpdateLightInPlace(
     mitsuba::Object* light_obj, const LightSpec& spec) {
   if (auto* shape = dynamic_cast<mitsuba::Shape<Float, Spectrum>*>(light_obj)) {
     if (spec.transform_dirty) {
-      TraversalCallback cb_shape(
+      if (HasDirectionalAreaEmitterSpec(spec.emitter_spec)) {
+        return false;
+      }
+      TraversalCallback shape_callback(
           /*recurse_objects=*/spec.transform.IsAnimated());
-      shape->traverse(&cb_shape);
-      SetTransformParameter(cb_shape, AreaShapeTransform(spec));
+      shape->traverse(&shape_callback);
+      SetTransformParameter(shape_callback, AreaShapeTransform(spec));
       shape->parameters_changed({"to_world"});
     }
     if (shape->is_emitter() &&
         (spec.emission_dirty ||
          (spec.transform_dirty && spec.shaping.IsActive()))) {
-      UpdateAreaEmitterInPlace(shape->emitter(), spec);
+      UpdateAreaEmitterInPlace(shape->emitter(), spec, spec.emitter_spec);
     }
-  } else if (auto* emitter =
-                 dynamic_cast<mitsuba::Emitter<Float, Spectrum>*>(light_obj)) {
-    TraversalCallback cb;
-    UpdateIesFrameInPlace<Float, Spectrum>(emitter, spec)->traverse(&cb);
-
-    if (spec.prim_type == HdPrimTypeTokens->sphereLight &&
-        spec.treat_as_point) {
-      SetTransformParameter(cb, spec.transform);
-      SetSpectrumParameter(cb, "intensity", spec.emission);
-      if (spec.shaping_cone_angle != 0.0f) {
-        cb.set<Float>("beam_width", spec.shaping_cone_beam_width);
-        cb.set<Float>("cutoff_angle", spec.shaping_cone_angle);
-      }
-    } else if (spec.prim_type == HdPrimTypeTokens->domeLight) {
-      // A domeLight with a missing/corrupt texture falls back to a "constant"
-      // emitter in BuildLightProperties, which has "radiance.value" rather than
-      // "scale" and "to_world".
-      if (cb.data.contains("scale")) {
-        SetTransformParameter(cb, spec.transform);
-        cb.set<Float>(
-            "scale",
-            (spec.emission[0] + spec.emission[1] + spec.emission[2]) / 3.f);
-        emitter->parameters_changed({"scale", "to_world"});
-        return;
-      } else {
-        SetSpectrumParameter(cb, "radiance", spec.emission);
-      }
-    } else if (spec.prim_type == HdPrimTypeTokens->distantLight) {
-      SetTransformParameter(cb, spec.transform);
-      SetSpectrumParameter(cb, "irradiance", spec.emission);
-      cb.set<Float>("angle", spec.angle);
-    }
-    emitter->parameters_changed();
+    return true;
   }
+
+  auto* emitter = dynamic_cast<mitsuba::Emitter<Float, Spectrum>*>(light_obj);
+  if (emitter == nullptr) {
+    return false;
+  }
+  TraversalCallback cb;
+  UpdateIesFrameInPlace<Float, Spectrum>(emitter, spec, spec.emitter_spec)
+      ->traverse(&cb);
+  const PluginSpecNode& nested_spec =
+      ResolveNestedEmitterSpec(spec.emitter_spec, spec.shaping.IsActive());
+  if (!HasExplicitEmitterFrame(nested_spec) &&
+      (cb.data.contains("to_world") || cb.objects.contains("to_world"))) {
+    SetTransformParameter(cb, spec.transform);
+  }
+  const std::string_view nested_type = nested_spec.plugin_type;
+  if (spec.prim_type == HdPrimTypeTokens->sphereLight && spec.treat_as_point) {
+    if (nested_type.empty() ||
+        nested_type == (spec.shaping_cone_angle != 0.0f ? "spot" : "point")) {
+      if (!nested_spec.HasProperty("intensity")) {
+        SetSpectrumParameter(cb, "intensity", spec.emission);
+      }
+      if (spec.shaping_cone_angle != 0.0f) {
+        if (!nested_spec.HasProperty("beam_width")) {
+          cb.set<Float>("beam_width",
+                        dr::opaque<Float>(spec.shaping_cone_beam_width));
+        }
+        if (!nested_spec.HasProperty("cutoff_angle")) {
+          cb.set<Float>("cutoff_angle",
+                        dr::opaque<Float>(spec.shaping_cone_angle));
+        }
+      }
+    }
+  } else if (spec.prim_type == HdPrimTypeTokens->domeLight) {
+    // A domeLight with a missing/corrupt texture falls back to a "constant"
+    // emitter in BuildLightProperties, which has "radiance.value" rather than
+    // "scale".
+    if ((nested_type.empty() || nested_type == "envmap") &&
+        cb.data.contains("scale")) {
+      if (!nested_spec.HasProperty("scale")) {
+        cb.set<Float>("scale",
+                      dr::opaque<Float>((spec.emission[0] + spec.emission[1] +
+                                         spec.emission[2]) /
+                                        3.f));
+      }
+      emitter->parameters_changed({"scale", "to_world"});
+      return true;
+    }
+    if ((nested_type.empty() || nested_type == "constant") &&
+        !nested_spec.HasProperty("radiance")) {
+      SetSpectrumParameter(cb, "radiance", spec.emission);
+    }
+  } else if (spec.prim_type == HdPrimTypeTokens->distantLight) {
+    if (nested_type.empty() || nested_type == "directional") {
+      if (!nested_spec.HasProperty("irradiance")) {
+        SetSpectrumParameter(cb, "irradiance", spec.emission);
+      }
+      if (!nested_spec.HasProperty("angle")) {
+        cb.set<Float>("angle", dr::opaque<Float>(spec.angle));
+      }
+    }
+  }
+  emitter->parameters_changed();
+  return true;
 }
 
 namespace {
@@ -1789,6 +1931,7 @@ MI_VARIANT void PrimTranslator<Float, Spectrum>::AttachMeshAttributes(
 MI_VARIANT mitsuba::ref<mitsuba::Shape<Float, Spectrum>>
 PrimTranslator<Float, Spectrum>::BuildCurves(const CurveSpec& spec,
                                              mitsuba::Object* bsdf,
+                                             mitsuba::Object* emitter_ptr,
                                              mitsuba::Object* sensor_ptr) {
   static const absl::NoDestructor<std::string> kCurveResourcePath([]() {
     if (auto plugin =
@@ -1807,6 +1950,9 @@ PrimTranslator<Float, Spectrum>::BuildCurves(const CurveSpec& spec,
   }
   if (bsdf != nullptr) {
     props.set("bsdf", bsdf);
+  }
+  if (emitter_ptr != nullptr) {
+    props.set("emitter", emitter_ptr);
   }
   if (sensor_ptr != nullptr) {
     props.set("sensor", sensor_ptr);
