@@ -40,10 +40,12 @@
 #include <pxr/base/gf/vec4d.h>
 #include <pxr/base/gf/vec4f.h>
 #include <pxr/base/tf/diagnostic.h>
+#include <pxr/base/tf/token.h>
 #include <pxr/base/vt/array.h>
 #include <pxr/base/vt/dictionary.h>
 #include <pxr/base/vt/types.h>
 #include <pxr/base/vt/value.h>
+#include <pxr/imaging/hd/dataSource.h>
 #include <pxr/pxr.h>
 
 #include "hdmitsuba/utils.h"
@@ -163,15 +165,10 @@ bool TrySetSpecialChildProperty(mitsuba::Properties& props,
       if (auto value_it = child.params.find("value");
           value_it != child.params.end()) {
         const VtValue& value = value_it->second;
-        if (!value.IsHolding<bool>()) {
-          if (VtValue as_double = VtValue::Cast<double>(value);
-              !as_double.IsEmpty()) {
-            props.set(
-                child_name,
-                mitsuba::Properties::Spectrum(as_double.UncheckedGet<double>()),
-                /*raise_if_exists=*/false);
-            return true;
-          }
+        if (std::optional<double> scalar = ExtractDoubleValue(value)) {
+          props.set(child_name, mitsuba::Properties::Spectrum(*scalar),
+                    /*raise_if_exists=*/false);
+          return true;
         }
         if (VtValue as_pairs = VtValue::Cast<VtVec2dArray>(value);
             !as_pairs.IsEmpty()) {
@@ -288,6 +285,11 @@ void SetMitsubaPropertyFromValue(mitsuba::Properties& props,
     props.set(name, *transform3, raise_if_exists);
   } else if (auto transform4 = ExtractTransform4f(value)) {
     props.set(name, *transform4, raise_if_exists);
+  } else if (value.IsHolding<VtFloatArray>()) {
+    const VtFloatArray& arr = value.UncheckedGet<VtFloatArray>();
+    if (!arr.empty()) {
+      props.set(name, absl::StrJoin(arr, ","), raise_if_exists);
+    }
   } else if (VtValue as_doubles = VtValue::Cast<VtDoubleArray>(value);
              !as_doubles.IsEmpty()) {
     const VtDoubleArray& arr = as_doubles.UncheckedGet<VtDoubleArray>();
@@ -310,6 +312,49 @@ PluginSpecNode ParsePluginSpec(const VtDictionary& settings,
       InsertPropertyPath(&root, std::string_view(key).substr(prefix.size()),
                          value);
     }
+  }
+  if (root.plugin_type.empty() && !default_type.empty()) {
+    root.plugin_type = std::string(default_type);
+  }
+  return root;
+}
+
+PluginSpecNode ParsePluginSpec(const HdContainerDataSourceHandle& container,
+                               std::string_view prefix,
+                               std::string_view default_type) {
+  if (!container) {
+    return PluginSpecNode(std::string(default_type));
+  }
+  PluginSpecNode root;
+  for (const TfToken& token : container->GetNames()) {
+    std::string_view key = token.GetString();
+    if (!absl::StartsWith(key, prefix)) {
+      continue;
+    }
+    std::string_view relative_path = key.substr(prefix.size());
+    HdDataSourceBaseHandle child_source = container->Get(token);
+    if (auto sampled = HdSampledDataSource::Cast(child_source)) {
+      InsertPropertyPath(&root, relative_path, sampled->GetValue(0.0f));
+      continue;
+    }
+    auto typed_container = HdContainerDataSource::Cast(child_source);
+    if (!typed_container) {
+      continue;
+    }
+    auto type_source = HdSampledDataSource::Cast(
+        typed_container->Get(HdMitsubaUtilsTokens->type));
+    auto value_source = HdSampledDataSource::Cast(
+        typed_container->Get(HdMitsubaUtilsTokens->value));
+    if (!type_source || !value_source) {
+      continue;
+    }
+    VtValue value = value_source->GetValue(0.0f);
+    if (value.IsEmpty()) {
+      continue;
+    }
+    InsertPropertyPath(&root, absl::StrCat(relative_path, ":type"),
+                       type_source->GetValue(0.0f));
+    InsertPropertyPath(&root, absl::StrCat(relative_path, ":value"), value);
   }
   if (root.plugin_type.empty() && !default_type.empty()) {
     root.plugin_type = std::string(default_type);

@@ -270,8 +270,10 @@ class FrozenRender {
       }
 
       const auto* film = sensor->film();
-      CacheKey key = {film->size().x(), film->size().y(), film->crop_size().x(),
-                      film->crop_size().y(), samples_to_render};
+      CacheKey key = {film->size().x(),        film->size().y(),
+                      film->crop_offset().x(), film->crop_offset().y(),
+                      film->crop_size().x(),   film->crop_size().y(),
+                      samples_to_render};
 
       using UInt32 = dr::uint32_array_t<Float>;
       UInt32 seed_var = dr::opaque<UInt32>(sample_index);
@@ -335,7 +337,7 @@ class FrozenRender {
   // `spp_per_pass >= 4` coalescing branches into separate graphs.
   static constexpr size_t kMaxCachedRecordings = 16;
 
-  using CacheKey = std::array<uint32_t, 5>;
+  using CacheKey = std::array<uint32_t, 7>;
 
   struct Deleter {
     void operator()(Recording* handle) const { jit_freeze_destroy(handle); }

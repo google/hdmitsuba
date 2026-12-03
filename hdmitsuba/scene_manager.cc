@@ -159,16 +159,8 @@ std::optional<T> GetSetting(const VtDictionary& settings, const TfToken& key) {
     }
   } else if constexpr (std::is_integral_v<T>) {
     // Hosts such as Houdini Solaris send toggle settings as integer 0/1.
-    if (!it->second.IsHolding<bool>() && !it->second.IsHolding<float>() &&
-        !it->second.IsHolding<double>() && !it->second.IsHolding<GfHalf>()) {
-      if (VtValue casted = VtValue::Cast<int64_t>(it->second);
-          casted.IsHolding<int64_t>()) {
-        if constexpr (std::is_same_v<T, bool>) {
-          return casted.UncheckedGet<int64_t>() != 0;
-        } else {
-          return static_cast<T>(casted.UncheckedGet<int64_t>());
-        }
-      }
+    if (std::optional<int64_t> parsed = ExtractInt64Value(it->second)) {
+      return static_cast<T>(*parsed);
     }
   }
   TF_WARN("Type mismatch for render setting '%s': expected %s, got %s",
@@ -261,13 +253,44 @@ std::vector<ImplicitSurfacePart> GetImplicitSurfaceParts(
   };
 }
 
+std::optional<GfRect2i> ResolveCropWindow(
+    const std::optional<GfRect2i>& hydra_crop_window, const FilmCrop& film_crop,
+    unsigned int buffer_width, unsigned int buffer_height) {
+  GfRect2i full_rect(GfVec2i(0, 0), static_cast<int>(buffer_width),
+                     static_cast<int>(buffer_height));
+  if (hydra_crop_window.has_value() && *hydra_crop_window != full_rect) {
+    return hydra_crop_window;
+  }
+  if (film_crop.Empty() || buffer_width == 0 || buffer_height == 0) {
+    return std::nullopt;
+  }
+  int64_t width = buffer_width;
+  int64_t height = buffer_height;
+  int offset_x = static_cast<int>(
+      std::clamp<int64_t>(film_crop.offset_x.value_or(0), 0, width - 1));
+  int offset_y = static_cast<int>(
+      std::clamp<int64_t>(film_crop.offset_y.value_or(0), 0, height - 1));
+  int crop_width = static_cast<int>(std::clamp<int64_t>(
+      film_crop.width.value_or(width - offset_x), 1, width - offset_x));
+  int crop_height = static_cast<int>(std::clamp<int64_t>(
+      film_crop.height.value_or(height - offset_y), 1, height - offset_y));
+  GfRect2i rect(GfVec2i(offset_x, offset_y), crop_width, crop_height);
+  return rect != full_rect ? std::optional<GfRect2i>(rect) : std::nullopt;
+}
+
+CameraSpec FallbackCameraSpec(const CameraSpec& spec) {
+  CameraSpec fallback_spec = spec;
+  fallback_spec.sensor_spec = PluginSpecNode("perspective");
+  return fallback_spec;
+}
+
 }  // namespace
 
 template <typename Float, typename Spectrum>
 class SceneModel final : public SceneManager {
  public:
-  MI_IMPORT_TYPES(BSDF, Emitter, Film, Integrator, Mesh, ReconstructionFilter,
-                  Scene, Sensor, Shape, Texture);
+  MI_IMPORT_TYPES(BSDF, Emitter, Film, Integrator, Mesh, Scene, Sensor, Shape,
+                  Texture);
   using PrimTranslator = PrimTranslator<Float, Spectrum>;
 
   struct CommittedMesh {
@@ -406,16 +429,12 @@ class SceneModel final : public SceneManager {
     TF_DEBUG(HDMITSUBA_SYNC).Msg("SyncCamera: %s\n", spec.id.GetText());
     absl::MutexLock lock(state_mutex_);
     auto prev_it = camera_specs_.find(spec.id);
-    if (prev_it != camera_specs_.end() &&
-        prev_it->second.pixel_filter_type != spec.pixel_filter_type) {
-      spec.needs_rebuild = true;
-    }
-    std::optional<SdfPath> prev_target =
-        prev_it == camera_specs_.end() ? std::nullopt
-                                       : SurfaceSensorTarget(prev_it->second);
+    std::optional<SdfPath> prev_target = prev_it == camera_specs_.end()
+                                             ? std::nullopt
+                                             : prev_it->second.target_shape_id;
     const CameraSpec& stored = UpsertSpec(camera_specs_, std::move(spec));
     // Rebuild affected shapes if the surface sensor or its target changed.
-    std::optional<SdfPath> target = SurfaceSensorTarget(stored);
+    const std::optional<SdfPath>& target = stored.target_shape_id;
     if (prev_target != target || (target.has_value() && stored.needs_rebuild)) {
       if (prev_target.has_value()) {
         sensor_binding_dirty_.insert(*prev_target);
@@ -637,41 +656,98 @@ class SceneModel final : public SceneManager {
       }
     }
 
+    SdfPath sensor_id = camera != nullptr ? camera->GetId()
+                                          : SdfPath(std::string(sensor->id()));
+    const CameraSpec* active_camera = fallback_sensors_.contains(sensor_id)
+                                          ? nullptr
+                                          : &camera_specs_.at(sensor_id);
+    size_t previous_sample_count = EffectiveSampleCount();
+    auto sample_count_it = camera_sample_counts_.find(sensor_id);
+    active_camera_sample_count_ =
+        sample_count_it != camera_sample_counts_.end()
+            ? std::optional<size_t>(sample_count_it->second)
+            : std::nullopt;
+    if (EffectiveSampleCount() != previous_sample_count) {
+      reset_progressive_ = true;
+    }
+
+    bool is_single_pixel_sensor = IsSinglePixelSensor(*sensor);
+    const PluginSpecNode* film_spec = nullptr;
+    if (active_camera != nullptr) {
+      if (auto film_it = active_camera->sensor_spec.children.find("film");
+          film_it != active_camera->sensor_spec.children.end()) {
+        film_spec = &film_it->second;
+      }
+    }
     Film* film = sensor->film();
+    ScalarPoint2u previous_size = film->size();
+    // Single-pixel sensors (`radiancemeter`, `distant`) only support 1x1 films;
+    // keep their native 1x1 size and tile the output pixel across larger
+    // buffers.
+    ScalarPoint2u target_size =
+        is_single_pixel_sensor ? previous_size
+                               : ScalarPoint2u(buffer_width, buffer_height);
+    if (!is_single_pixel_sensor && film_spec != nullptr &&
+        dr::any(previous_size != target_size)) {
+      std::optional<int64_t> authored_width =
+          film_spec->params.contains("width")
+              ? ExtractInt64Value(film_spec->params.at("width"))
+              : std::nullopt;
+      std::optional<int64_t> authored_height =
+          film_spec->params.contains("height")
+              ? ExtractInt64Value(film_spec->params.at("height"))
+              : std::nullopt;
+      if ((authored_width.has_value() && *authored_width != buffer_width) ||
+          (authored_height.has_value() && *authored_height != buffer_height)) {
+        TF_WARN(
+            "Camera '%s' authored mitsuba:sensor:film:width/height, which "
+            "hdMitsuba overrides with the Hydra render buffer size (%ux%u).",
+            sensor_id.GetText(), buffer_width, buffer_height);
+      }
+    }
+
     bool film_changed = false;
     // Only output alpha if a 4-channel color buffer requests it, since the
     // extra film channel can make accumulation significantly more expensive.
     if constexpr (!mitsuba::is_monochromatic_v<Spectrum>) {
-      const bool want_alpha =
+      bool want_alpha =
           pass_state.color_buffer &&
           HdGetComponentCount(pass_state.color_buffer->GetFormat()) == 4;
-      if (want_alpha != (film->base_channels().size() == 4)) {
-        Properties film_props("hdrfilm");
-        film_props.set("pixel_format", want_alpha ? "rgba" : "rgb");
-        film_props.set("rfilter",
-                       static_cast<Object*>(
-                           const_cast<ReconstructionFilter*>(film->rfilter())));
-        sensor->set_film(
-            PluginManager::instance()->create_object<Film>(film_props).get());
+      if (ref<Film> rebuilt_film = PrimTranslator::RebuildHdrFilmWithAlpha(
+              *film, film_spec, want_alpha, target_size)) {
+        sensor->set_film(rebuilt_film.get());
         film = sensor->film();
         if (frozen_render_) frozen_render_->Clear();
         film_changed = true;
       }
     }
-    auto film_size = film->size();
-    // If necessary, resize film to match USD buffer size.
-    if (film_size.x() != buffer_width || film_size.y() != buffer_height) {
-      film->set_size(ScalarPoint2u(buffer_width, buffer_height));
+    if (!is_single_pixel_sensor && dr::any(film->size() != target_size)) {
+      film->set_size(target_size);
       film_changed = true;
     }
+    bool x_fov_changed = false;
+    if (!is_single_pixel_sensor && dr::any(previous_size != target_size) &&
+        active_camera != nullptr) {
+      x_fov_changed =
+          PrimTranslator::UpdateSensorAspectRatio(sensor, *active_camera);
+    }
+
+    std::optional<GfRect2i> effective_crop_window =
+        is_single_pixel_sensor
+            ? std::nullopt
+            : ResolveCropWindow(crop_window,
+                                active_camera != nullptr
+                                    ? active_camera->film_crop
+                                    : FilmCrop{},
+                                buffer_width, buffer_height);
 
     ScalarPoint2u new_crop_offset(0, 0);
     ScalarVector2u new_crop_size = film->size();
-    if (crop_window.has_value()) {
-      new_crop_offset =
-          ScalarPoint2u(crop_window->GetMinX(), crop_window->GetMinY());
-      new_crop_size =
-          ScalarVector2u(crop_window->GetWidth(), crop_window->GetHeight());
+    if (effective_crop_window.has_value()) {
+      new_crop_offset = ScalarPoint2u(effective_crop_window->GetMinX(),
+                                      effective_crop_window->GetMinY());
+      new_crop_size = ScalarVector2u(effective_crop_window->GetWidth(),
+                                     effective_crop_window->GetHeight());
     }
 
     if (dr::any(film->crop_offset() != new_crop_offset) ||
@@ -681,7 +757,11 @@ class SceneModel final : public SceneManager {
     }
 
     if (film_changed) {
-      sensor->parameters_changed({"film"});
+      if (x_fov_changed) {
+        sensor->parameters_changed({"film", "x_fov"});
+      } else {
+        sensor->parameters_changed({"film"});
+      }
       reset_progressive_ = true;
     }
 
@@ -718,10 +798,11 @@ class SceneModel final : public SceneManager {
       reset_progressive_ = false;
     }
 
-    int samples_to_render = sample_count_;
+    const size_t target_sample_count = EffectiveSampleCount();
+    int samples_to_render = static_cast<int>(target_sample_count);
     if (progressive_rendering_) {
       int remaining =
-          static_cast<int>(sample_count_) - current_progressive_sample_;
+          static_cast<int>(target_sample_count) - current_progressive_sample_;
       samples_to_render =
           std::max(0, std::min(interactive_samples_per_pass_, remaining));
     }
@@ -759,15 +840,11 @@ class SceneModel final : public SceneManager {
             scene_.get(), sensor, pass_seed,
             static_cast<uint32_t>(samples_to_render), true, true);
       }
-      size_t expected_width =
-          crop_window.has_value() ? crop_window->GetWidth() : buffer_width;
-      size_t expected_height =
-          crop_window.has_value() ? crop_window->GetHeight() : buffer_height;
-      if (expected_width != result.shape()[1] ||
-          expected_height != result.shape()[0]) {
-        TF_RUNTIME_ERROR("Buffer size mismatch: %lu x %lu vs %lu x %lu",
-                         expected_width, expected_height, result.shape()[1],
-                         result.shape()[0]);
+      if (new_crop_size.x() != result.shape()[1] ||
+          new_crop_size.y() != result.shape()[0]) {
+        TF_RUNTIME_ERROR("Buffer size mismatch: %u x %u vs %zu x %zu",
+                         new_crop_size.x(), new_crop_size.y(),
+                         result.shape()[1], result.shape()[0]);
         return;
       }
 
@@ -813,7 +890,8 @@ class SceneModel final : public SceneManager {
     size_t aov_start_channel =
         base_channels + integrator_->aov_names(sensor->film()).size();
     TensorXf denoised_rgb_tensor;
-    if (denoise_ && pass_state.color_buffer && base_channels >= 3) {
+    if (!is_single_pixel_sensor && denoise_ && pass_state.color_buffer &&
+        base_channels >= 3) {
       denoised_rgb_tensor =
           denoiser_.Denoise(display_result, sensor, pass_state.aov_requests,
                             base_channels, aov_start_channel);
@@ -821,6 +899,12 @@ class SceneModel final : public SceneManager {
     const TensorXf* denoised_rgb =
         denoised_rgb_tensor.empty() ? nullptr : &denoised_rgb_tensor;
     size_t total_channels = display_result.shape()[2];
+    if (is_single_pixel_sensor && (buffer_width != 1 || buffer_height != 1)) {
+      display_result =
+          TensorXf(dr::tile(display_result.array(),
+                            static_cast<size_t>(buffer_width) * buffer_height),
+                   {buffer_height, buffer_width, total_channels});
+    }
     destinations_.clear();
     destinations_.reserve(1 + pass_state.aov_requests.size());
 
@@ -845,28 +929,33 @@ class SceneModel final : public SceneManager {
                                req.channel_count, is_int});
       current_offset += req.channel_count;
     }
-    PerformBatchedCopy<Float>(display_result, destinations_, crop_window,
-                              denoised_rgb);
+    PerformBatchedCopy<Float>(display_result, destinations_,
+                              effective_crop_window, denoised_rgb);
 
     // 6. Set convergence status
     set_converged(!progressive_rendering_ ||
                   current_progressive_sample_ >=
-                      static_cast<int>(sample_count_));
+                      static_cast<int>(target_sample_count));
+  }
+
+  size_t EffectiveSampleCount() const {
+    return active_camera_sample_count_.value_or(sample_count_);
   }
 
   bool IsConverged() const override {
     return !progressive_rendering_ ||
-           (!denoise_dirty_ &&
-            (current_progressive_sample_ >= static_cast<int>(sample_count_)));
+           (!denoise_dirty_ && !reset_progressive_ &&
+            current_progressive_sample_ >=
+                static_cast<int>(EffectiveSampleCount()));
   }
 
   int GetCurrentSampleCount() const override {
     return progressive_rendering_ ? current_progressive_sample_
-                                  : static_cast<int>(sample_count_);
+                                  : static_cast<int>(EffectiveSampleCount());
   }
 
   int GetTargetSampleCount() const override {
-    return static_cast<int>(sample_count_);
+    return static_cast<int>(EffectiveSampleCount());
   }
 
   void UpdateNamespacedSettings(
@@ -1123,69 +1212,113 @@ class SceneModel final : public SceneManager {
         });
   }
 
-  static std::optional<SdfPath> SurfaceSensorTarget(const CameraSpec& spec) {
-    if (spec.sensor_type != "irradiancemeter") {
-      return std::nullopt;
-    }
-    return spec.target_shape_id;
-  }
-
   void RebuildShapeSensorMap() {
     shape_sensors_.clear();
     for (const auto& [camera_id, spec] : camera_specs_) {
-      std::optional<SdfPath> target = SurfaceSensorTarget(spec);
-      if (!target.has_value()) {
+      if (!spec.target_shape_id.has_value()) {
         continue;
       }
-      if (!shape_sensors_.try_emplace(*target, camera_id).second) {
+      if (!shape_sensors_.try_emplace(*spec.target_shape_id, camera_id)
+               .second) {
         TF_WARN(
             "Shape %s is already measured by another sensor; ignoring sensor "
             "%s.",
-            target->GetText(), camera_id.GetText());
+            spec.target_shape_id->GetText(), camera_id.GetText());
       }
     }
   }
 
-  mitsuba::ref<Sensor> BuildSensor(const CameraSpec& spec) const {
+  typename PrimTranslator::TranslatedSensor BuildSensor(
+      const CameraSpec& spec) const {
     // Denoisers require the uncorrelated pixel noise of the box filter, and
     // progressive multi-pass accumulation requires `independent` so structured
     // samplers (`stratified`, `multijitter`, `orthogonal`) do not collapse
     // per-pass small sample counts into biased grids.
-    const PluginSpecNode effective_sampler =
-        progressive_rendering_ ? PluginSpecNode("independent") : sampler_spec_;
-    return PrimTranslator::BuildSensor(spec, progressive_rendering_ || denoise_,
-                                       effective_sampler);
+    static const absl::NoDestructor<PluginSpecNode> kIndependentSampler(
+        "independent");
+    return PrimTranslator::BuildSensor(
+        spec, /*use_box_filter=*/progressive_rendering_ || denoise_,
+        progressive_rendering_ ? *kIndependentSampler : sampler_spec_,
+        /*force_independent_sampler=*/progressive_rendering_);
+  }
+
+  struct BuiltCamera {
+    typename PrimTranslator::TranslatedSensor translated;
+    bool is_fallback = false;
+  };
+
+  BuiltCamera CommitCameraWork(CameraSpec* spec) {
+    // Surface sensors are built together with their target shape.
+    if (spec->target_shape_id.has_value()) {
+      return {};
+    }
+    if (spec->sensor_spec.plugin_type == "irradiancemeter") {
+      if (spec->needs_rebuild) {
+        TF_WARN(
+            "Camera %s has mitsuba:sensor:type = 'irradiancemeter' "
+            "without mitsuba:sensor:shape; skipping.",
+            spec->id.GetText());
+      }
+      return {};
+    }
+    if (!spec->needs_rebuild) {
+      if (auto it = sensors_.find(spec->id); it != sensors_.end()) {
+        bool updated =
+            fallback_sensors_.contains(spec->id)
+                ? PrimTranslator::UpdateSensorInPlace(it->second.get(),
+                                                      FallbackCameraSpec(*spec))
+                : PrimTranslator::UpdateSensorInPlace(it->second.get(), *spec);
+        if (updated) {
+          return {};
+        }
+      }
+      spec->needs_rebuild = true;
+    }
+    BuiltCamera result;
+    result.translated = BuildSensor(*spec);
+    if (!result.translated.sensor &&
+        spec->sensor_spec != PluginSpecNode("perspective")) {
+      TF_WARN(
+          "Falling back to the default 'perspective' sensor for camera '%s'.",
+          spec->id.GetText());
+      result.translated = BuildSensor(FallbackCameraSpec(*spec));
+      result.is_fallback = result.translated.sensor != nullptr;
+    }
+    return result;
+  }
+
+  void RecordCameraSampleCount(
+      const SdfPath& camera_id,
+      const typename PrimTranslator::TranslatedSensor& translated) {
+    if (translated.sensor && translated.has_camera_sampler) {
+      camera_sample_counts_[camera_id] =
+          translated.sensor->sampler()->sample_count();
+    } else {
+      camera_sample_counts_.erase(camera_id);
+    }
   }
 
   bool CommitCameras() {
-    bool rebuild =
-        ParallelCommit<decltype(camera_specs_), mitsuba::ref<Sensor>>(
-            camera_specs_,
-            [&](CameraSpec* spec, mitsuba::ref<Sensor>& res) {
-              // Surface sensors are built together with their target mesh.
-              if (spec->sensor_type == "irradiancemeter") {
-                return;
-              }
-              if (spec->needs_rebuild) {
-                res = BuildSensor(*spec);
-              } else if (spec->dirty_bits != 0) {
-                auto it = sensors_.find(spec->id);
-                if (!TF_VERIFY(it != sensors_.end(),
-                               "Camera sensor not found: %s",
-                               spec->id.GetText())) {
-                  return;
-                }
-                PrimTranslator::UpdateSensorInPlace(it->second.get(), *spec);
-              }
-            },
-            [&](CameraSpec* spec, mitsuba::ref<Sensor>& res) {
-              if (spec->sensor_type == "irradiancemeter") {
-                return false;
-              }
-              sensors_[spec->id] = res;
-              return true;
-            })
-            .rebuild;
+    bool rebuild = ParallelCommit<decltype(camera_specs_), BuiltCamera>(
+                       camera_specs_,
+                       [&](CameraSpec* spec, BuiltCamera& res) {
+                         res = CommitCameraWork(spec);
+                       },
+                       [&](CameraSpec* spec, BuiltCamera& res) {
+                         RecordCameraSampleCount(spec->id, res.translated);
+                         if (!res.translated.sensor) {
+                           fallback_sensors_.erase(spec->id);
+                           return sensors_.erase(spec->id) > 0;
+                         }
+                         sensors_[spec->id] = std::move(res.translated.sensor);
+                         if (res.is_fallback) {
+                           fallback_sensors_.insert(spec->id);
+                         } else {
+                           fallback_sensors_.erase(spec->id);
+                         }
+                         return true;
+                       })
+                       .rebuild;
     if (shape_sensors_dirty_) {
       RebuildShapeSensorMap();
       shape_sensors_dirty_ = false;
@@ -1198,7 +1331,13 @@ class SceneModel final : public SceneManager {
     if (sens_it == shape_sensors_.end()) {
       return nullptr;
     }
-    return BuildSensor(camera_specs_.at(sens_it->second));
+    const SdfPath& camera_id = sens_it->second;
+    auto built = BuildSensor(camera_specs_.at(camera_id));
+    {
+      absl::MutexLock lock(camera_sampler_mutex_);
+      RecordCameraSampleCount(camera_id, built);
+    }
+    return std::move(built.sensor);
   }
 
   struct EmitterSensorPair {
@@ -1802,7 +1941,22 @@ class SceneModel final : public SceneManager {
       scene_dirty_ = true;
       excluded_rprims_dirty_ = true;
     } else if (scene_ && (materials_changed || scene_objects.updated)) {
+      bool has_distant_sensor =
+          scene_objects.updated &&
+          std::any_of(scene_->sensors().begin(), scene_->sensors().end(),
+                      [](const auto& sensor) {
+                        return absl::StartsWith(sensor->class_name(),
+                                                "DistantSensor");
+                      });
+      auto previous_bbox =
+          has_distant_sensor ? std::optional(scene_->bbox()) : std::nullopt;
       scene_->parameters_changed();
+      if (has_distant_sensor && scene_->bbox() != *previous_bbox) {
+        for (auto& sensor : scene_->sensors()) {
+          sensor->set_scene(scene_.get());
+        }
+        if (frozen_render_) frozen_render_->Clear();
+      }
     }
 
     // Run Garbage Collection after all resources are committed, ensuring
@@ -1863,6 +2017,7 @@ class SceneModel final : public SceneManager {
   PluginSpecNode sampler_spec_;
   absl::flat_hash_map<const HdRenderPass*, RenderPassState> pass_aov_states_;
   size_t sample_count_ = 0;
+  std::optional<size_t> active_camera_sample_count_;
   uint32_t seed_ = 0;
   int interactive_samples_per_pass_ = 0;
 
@@ -1887,6 +2042,9 @@ class SceneModel final : public SceneManager {
   // processes, e.g. the emitter order and thus the light sampling noise would
   // differ between runs.
   absl::btree_map<SdfPath, ref<Sensor>> sensors_;
+  absl::flat_hash_set<SdfPath, SdfPath::Hash> fallback_sensors_;
+  absl::flat_hash_map<SdfPath, size_t, SdfPath::Hash> camera_sample_counts_;
+  absl::Mutex camera_sampler_mutex_;
   absl::flat_hash_map<SdfPath, SdfPath, SdfPath::Hash>
       shape_sensors_;  // Shape -> camera
   absl::btree_map<std::string, ref<Shape>> shapes_;
@@ -2015,8 +2173,8 @@ class SceneModel final : public SceneManager {
   void MarkSensorsForRebuild() {
     for (auto& [_, camera_spec] : camera_specs_) {
       camera_spec.needs_rebuild = true;
-      if (auto target = SurfaceSensorTarget(camera_spec)) {
-        sensor_binding_dirty_.insert(*target);
+      if (camera_spec.target_shape_id.has_value()) {
+        sensor_binding_dirty_.insert(*camera_spec.target_shape_id);
         shape_sensors_dirty_ = true;
       }
     }

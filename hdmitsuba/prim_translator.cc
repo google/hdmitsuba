@@ -17,10 +17,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -32,6 +35,7 @@
 #include <absl/container/flat_hash_set.h>
 #include <absl/strings/match.h>
 #include <absl/strings/str_cat.h>
+#include <absl/strings/str_join.h>
 #include <absl/strings/strip.h>
 #include <drjit/matrix.h>
 #include <drjit/tensor.h>
@@ -44,7 +48,6 @@
 #include <mitsuba/core/object.h>
 #include <mitsuba/core/plugin.h>
 #include <mitsuba/core/properties.h>
-#include <mitsuba/core/rfilter.h>
 #include <mitsuba/core/spectrum.h>
 #include <mitsuba/core/transform.h>
 #include <mitsuba/core/vector.h>
@@ -61,6 +64,7 @@
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/base/gf/quatf.h>
 #include <pxr/base/gf/rotation.h>
+#include <pxr/base/gf/vec2f.h>
 #include <pxr/base/gf/vec3d.h>
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/base/gf/vec4f.h>
@@ -1139,62 +1143,258 @@ MI_VARIANT void PrimTranslator<Float, Spectrum>::UpdateLightInPlace(
   }
 }
 
-MI_VARIANT mitsuba::ref<mitsuba::Sensor<Float, Spectrum>> PrimTranslator<
-    Float, Spectrum>::BuildSensor(const CameraSpec& spec, bool is_interactive,
-                                  const PluginSpecNode& sampler_spec) {
-  mitsuba::Properties props;
-  if (spec.sensor_type == "irradiancemeter") {
-    props = mitsuba::Properties("irradiancemeter");
-  } else {
-    const bool use_thinlens =
-        spec.aperture_radius > 0.0f && spec.focus_distance > 0.0f;
-    props = mitsuba::Properties(use_thinlens ? "thinlens" : "perspective");
-    SetTransformProperty(props, spec.transform);
-    props.set("fov", spec.fov);
-    props.set("fov_axis", "x");
-    props.set("principal_point_offset_x", spec.horizontal_aperture_offset);
-    props.set("principal_point_offset_y", spec.vertical_aperture_offset);
-    if (use_thinlens) {
-      props.set("aperture_radius", spec.aperture_radius);
-      props.set("focus_distance", spec.focus_distance);
+namespace {
+
+bool UsesUsdCameraTransform(const CameraSpec& spec) {
+  return !spec.target_shape_id.has_value() &&
+         !spec.sensor_spec.HasProperty("to_world") &&
+         !spec.sensor_spec.HasProperty("direction") &&
+         !spec.sensor_spec.HasProperty("origin");
+}
+
+bool IsSinglePixelSensorType(std::string_view sensor_type) {
+  return sensor_type == "radiancemeter" || sensor_type == "distant";
+}
+
+void StripReconstructionFilters(PluginSpecNode* film_spec) {
+  auto* plugin_manager = mitsuba::PluginManager::instance();
+  for (auto it = film_spec->children.begin();
+       it != film_spec->children.end();) {
+    if (plugin_manager->plugin_type(it->second.plugin_type) ==
+        mitsuba::ObjectType::ReconstructionFilter) {
+      it = film_spec->children.erase(it);
+    } else {
+      ++it;
     }
   }
-  props.set("near_clip", spec.near_clip);
-  props.set("far_clip", spec.far_clip);
+}
+
+bool HasExplicitFilmFormat(const PluginSpecNode& film_spec) {
+  if (film_spec.HasProperty("pixel_format")) {
+    return true;
+  }
+  auto format_it = film_spec.params.find("file_format");
+  if (format_it == film_spec.params.end()) {
+    return false;
+  }
+  std::string file_format = ExtractStringOrToken(format_it->second);
+  return !file_format.empty() &&
+         !absl::EqualsIgnoreCase(file_format, "openexr") &&
+         !absl::EqualsIgnoreCase(file_format, "exr");
+}
+
+std::optional<double> ComputePerspectiveXFov(const CameraSpec& spec,
+                                             double aspect) {
+  mitsuba::Properties fov_props;
+  if (!spec.sensor_spec.HasProperty("focal_length")) {
+    fov_props.set("fov", spec.fov);
+  }
+  for (const char* key : {"fov", "focal_length", "fov_axis"}) {
+    if (auto it = spec.sensor_spec.params.find(key);
+        it != spec.sensor_spec.params.end()) {
+      SetMitsubaPropertyFromValue(fov_props, key, it->second,
+                                  /*invert_float=*/false,
+                                  /*raise_if_exists=*/false);
+    }
+  }
+  if (auto it = spec.sensor_spec.params.find("pixel_aspect_ratio");
+      it != spec.sensor_spec.params.end()) {
+    if (std::optional<double> pixel_aspect_ratio =
+            ExtractDoubleValue(it->second);
+        pixel_aspect_ratio.has_value() && *pixel_aspect_ratio > 0.0) {
+      aspect *= *pixel_aspect_ratio;
+    }
+  }
+  try {
+    return mitsuba::parse_fov(fov_props, aspect);
+  } catch (const std::exception& e) {
+    TF_WARN("Failed to parse FOV for sensor '%s': %s", spec.id.GetText(),
+            e.what());
+    return std::nullopt;
+  }
+}
+
+}  // namespace
+
+bool IsSinglePixelSensor(const mitsuba::Object& sensor) {
+  std::string_view class_name = sensor.class_name();
+  return class_name == "RadianceMeter" ||
+         absl::StartsWith(class_name, "DistantSensor");
+}
+
+MI_VARIANT typename PrimTranslator<Float, Spectrum>::TranslatedSensor
+PrimTranslator<Float, Spectrum>::BuildSensor(const CameraSpec& spec,
+                                             bool use_box_filter,
+                                             const PluginSpecNode& sampler_spec,
+                                             bool force_independent_sampler) {
+  const std::string& sensor_type = spec.sensor_spec.plugin_type;
+  mitsuba::Properties props(sensor_type);
+  if (UsesUsdCameraTransform(spec)) {
+    SetTransformProperty(props, spec.transform);
+  }
+  bool is_perspective =
+      sensor_type == "perspective" || sensor_type == "thinlens";
+  if (is_perspective) {
+    if (!spec.sensor_spec.HasProperty("focal_length")) {
+      props.set("fov", spec.fov);
+    }
+    props.set("principal_point_offset_x", spec.horizontal_aperture_offset);
+    props.set("principal_point_offset_y", spec.vertical_aperture_offset);
+    if (sensor_type == "thinlens") {
+      props.set("aperture_radius", spec.aperture_radius);
+      if (spec.aperture_radius > 0.0f && spec.focus_distance > 0.0f) {
+        props.set("focus_distance", spec.focus_distance);
+      }
+    }
+  }
+  if (is_perspective || sensor_type == "orthographic") {
+    props.set("near_clip", spec.near_clip);
+    props.set("far_clip", spec.far_clip);
+  }
   props.set("shutter_open", spec.shutter[0]);
   props.set("shutter_close", spec.shutter[1]);
 
-  std::string filter_type = is_interactive ? "box" : spec.pixel_filter_type;
-  if (!filter_type.empty()) {
-    using Filter = mitsuba::ReconstructionFilter<Float, Spectrum>;
-    using Film = mitsuba::Film<Float, Spectrum>;
-    mitsuba::Properties film_props("hdrfilm");
-    film_props.set(
-        "pixel_filter",
-        mitsuba::PluginManager::instance()->create_object(
-            mitsuba::Properties(filter_type), Filter::Variant, Filter::Type));
-    props.set("film", mitsuba::PluginManager::instance()->create_object(
-                          film_props, Film::Variant, Film::Type));
+  PluginSpecNode effective_spec = spec.sensor_spec;
+
+  bool is_single_pixel_sensor = IsSinglePixelSensorType(sensor_type);
+  if (effective_spec.children.count("film") > 0 || use_box_filter ||
+      is_single_pixel_sensor) {
+    PluginSpecNode& film_spec = effective_spec.children["film"];
+    if (film_spec.plugin_type.empty()) {
+      film_spec.plugin_type = "hdrfilm";
+    }
+    if (is_single_pixel_sensor) {
+      film_spec.params["width"] = VtValue(1);
+      film_spec.params["height"] = VtValue(1);
+    }
+    if (use_box_filter) {
+      StripReconstructionFilters(&film_spec);
+      film_spec.children["rfilter"] = PluginSpecNode("box");
+    }
   }
-  if (!sampler_spec.Empty()) {
+
+  if (auto sampler_it = effective_spec.children.find("sampler");
+      sampler_it != effective_spec.children.end()) {
+    if (force_independent_sampler) {
+      sampler_it->second.plugin_type = "independent";
+      absl::erase_if(sampler_it->second.params, [](const auto& entry) {
+        return entry.first != "sample_count" && entry.first != "seed";
+      });
+      sampler_it->second.children.clear();
+    } else if (sampler_it->second.plugin_type.empty()) {
+      sampler_it->second.plugin_type = "independent";
+    }
+  }
+
+  MergePluginProperties(props, effective_spec,
+                        mitsuba::Sensor<Float, Spectrum>::Variant);
+  const bool has_camera_sampler = props.has_property("sampler");
+
+  if (!sampler_spec.Empty() && !has_camera_sampler) {
     using Sampler = mitsuba::Sampler<Float, Spectrum>;
     if (mitsuba::ref<mitsuba::Object> sampler =
             BuildPluginObject(sampler_spec, Sampler::Variant, Sampler::Type)) {
       props.set("sampler", sampler);
     }
   }
-  mitsuba::ref<mitsuba::Sensor<Float, Spectrum>> sensor =
-      mitsuba::PluginManager::instance()
-          ->create_object<mitsuba::Sensor<Float, Spectrum>>(props);
+  mitsuba::ref<mitsuba::Object> expanded;
+  try {
+    expanded =
+        CreateExpandedObject(props, mitsuba::Sensor<Float, Spectrum>::Variant,
+                             mitsuba::ObjectType::Sensor);
+  } catch (const std::exception& e) {
+    TF_WARN("Failed to create sensor '%s' (type '%s'): %s", spec.id.GetText(),
+            sensor_type.c_str(), e.what());
+    return {};
+  }
+  if (auto unqueried = props.unqueried(); !unqueried.empty()) {
+    TF_WARN(
+        "Mitsuba sensor '%s' (type '%s') ignores unsupported properties: %s",
+        spec.id.GetText(), sensor_type.c_str(),
+        absl::StrJoin(unqueried, ", ").c_str());
+  }
+  mitsuba::ref<mitsuba::Sensor<Float, Spectrum>> sensor(
+      dynamic_cast<mitsuba::Sensor<Float, Spectrum>*>(expanded.get()));
+  if (!sensor) {
+    TF_WARN("Mitsuba plugin '%s' for camera '%s' is not a valid Sensor.",
+            sensor_type.c_str(), spec.id.GetText());
+    return {};
+  }
   sensor->set_id(spec.id.GetAsString());
-  return sensor;
+  return {std::move(sensor), has_camera_sampler};
 }
 
-MI_VARIANT void PrimTranslator<Float, Spectrum>::UpdateSensorInPlace(
-    mitsuba::Sensor<Float, Spectrum>* sensor, const CameraSpec& spec) {
-  using ScalarFloat = float;
+MI_VARIANT mitsuba::ref<mitsuba::Film<Float, Spectrum>>
+PrimTranslator<Float, Spectrum>::RebuildHdrFilmWithAlpha(
+    const mitsuba::Film<Float, Spectrum>& film, const PluginSpecNode* film_spec,
+    bool want_alpha, mitsuba::Point<uint32_t, 2> target_size) {
+  using Film = mitsuba::Film<Float, Spectrum>;
+  const auto& channels = film.base_channels();
+  if (want_alpha == (channels.size() == 4) || film.class_name() != "HDRFilm" ||
+      channels[0] != "R") {
+    return nullptr;
+  }
+  if (film_spec != nullptr && HasExplicitFilmFormat(*film_spec)) {
+    return nullptr;
+  }
+  mitsuba::Properties film_props("hdrfilm");
+  if (film_spec != nullptr) {
+    PluginSpecNode effective_film = *film_spec;
+    StripReconstructionFilters(&effective_film);
+    MergePluginProperties(film_props, effective_film, Film::Variant);
+  }
+  film_props.set("width", static_cast<int64_t>(target_size.x()),
+                 /*raise_if_exists=*/false);
+  film_props.set("height", static_cast<int64_t>(target_size.y()),
+                 /*raise_if_exists=*/false);
+  film_props.set("pixel_format", want_alpha ? "rgba" : "rgb",
+                 /*raise_if_exists=*/false);
+  film_props.set(
+      "rfilter",
+      static_cast<mitsuba::Object*>(
+          const_cast<mitsuba::ReconstructionFilter<Float, Spectrum>*>(
+              film.rfilter())),
+      /*raise_if_exists=*/false);
+  return mitsuba::PluginManager::instance()->create_object<Film>(film_props);
+}
 
-  if (spec.transform_dirty && !spec.transform.IsAnimated()) {
+MI_VARIANT bool PrimTranslator<Float, Spectrum>::UpdateSensorAspectRatio(
+    mitsuba::Sensor<Float, Spectrum>* sensor, const CameraSpec& spec) {
+  const std::string& sensor_type = spec.sensor_spec.plugin_type;
+  if (sensor_type != "perspective" && sensor_type != "thinlens") {
+    return false;
+  }
+  if (!spec.sensor_spec.HasProperty("focal_length") &&
+      !spec.sensor_spec.HasProperty("fov_axis")) {
+    return false;
+  }
+  mitsuba::Point<uint32_t, 2> size = sensor->film()->size();
+  if (!dr::all(size > 0)) {
+    return false;
+  }
+  std::optional<double> x_fov = ComputePerspectiveXFov(
+      spec, static_cast<double>(size.x()) / static_cast<double>(size.y()));
+  if (!x_fov.has_value()) {
+    return false;
+  }
+  TraversalCallback cb(/*recurse_objects=*/false);
+  sensor->traverse(&cb);
+  cb.set<Float>("x_fov", dr::opaque<Float>(*x_fov));
+  return true;
+}
+
+MI_VARIANT bool PrimTranslator<Float, Spectrum>::UpdateSensorInPlace(
+    mitsuba::Sensor<Float, Spectrum>* sensor, const CameraSpec& spec) {
+  using ScalarFloat = dr::scalar_t<Float>;
+  const std::string& sensor_type = spec.sensor_spec.plugin_type;
+  const bool update_transform =
+      spec.transform_dirty && UsesUsdCameraTransform(spec);
+  const bool is_perspective =
+      sensor_type == "perspective" || sensor_type == "thinlens";
+  const bool is_projective = is_perspective || sensor_type == "orthographic";
+  const bool fast_scalar_transform =
+      update_transform && !spec.transform.IsAnimated() && is_projective;
+  if (fast_scalar_transform) {
     // Update the camera transform directly from the host scalar matrix,
     // avoiding `Endpoint::parameters_changed()`'s device->host readback and
     // redundant `update_camera_transforms()` work.
@@ -1202,44 +1402,72 @@ MI_VARIANT void PrimTranslator<Float, Spectrum>::UpdateSensorInPlace(
     sensor->set_world_transform_scalar(spec.transform.First());
   }
 
-  const bool animated_transform_dirty =
-      spec.transform_dirty && spec.transform.IsAnimated();
-  if (!animated_transform_dirty && !spec.params_dirty) {
-    return;
+  const bool traverse_transform = update_transform && !fast_scalar_transform;
+  const bool update_params = spec.params_dirty && is_projective;
+  if (!traverse_transform && !update_params) {
+    return true;
   }
 
-  TraversalCallback cb(/*recurse_objects=*/animated_transform_dirty);
+  TraversalCallback cb(
+      /*recurse_objects=*/traverse_transform && spec.transform.IsAnimated());
   sensor->traverse(&cb);
-
   std::vector<std::string> changed_keys;
-  if (animated_transform_dirty) {
+
+  if (traverse_transform) {
+    if (!cb.data.contains("to_world") && !cb.objects.contains("to_world")) {
+      return false;
+    }
     SetTransformParameter(cb, spec.transform);
-    changed_keys.emplace_back("to_world");
+    changed_keys.push_back("to_world");
   }
-  if (spec.params_dirty) {
-    cb.set<ScalarFloat>("near_clip", spec.near_clip);
-    cb.set<ScalarFloat>("far_clip", spec.far_clip);
-    changed_keys.emplace_back("near_clip");
-    changed_keys.emplace_back("far_clip");
-    if (spec.sensor_type == "perspective" || spec.sensor_type.empty()) {
-      cb.set<Float>("x_fov", dr::opaque<Float>(spec.fov));
-      cb.set<Float>("principal_point_offset_x",
-                    dr::opaque<Float>(spec.horizontal_aperture_offset));
-      cb.set<Float>("principal_point_offset_y",
-                    dr::opaque<Float>(spec.vertical_aperture_offset));
-      changed_keys.emplace_back("x_fov");
-      changed_keys.emplace_back("principal_point_offset_x");
-      changed_keys.emplace_back("principal_point_offset_y");
-      if (spec.aperture_radius > 0.0f && spec.focus_distance > 0.0f) {
-        cb.set<Float>("aperture_radius",
-                      dr::opaque<Float>(spec.aperture_radius));
-        cb.set<Float>("focus_distance", dr::opaque<Float>(spec.focus_distance));
-        changed_keys.emplace_back("aperture_radius");
-        changed_keys.emplace_back("focus_distance");
+
+  if (update_params) {
+    auto update_clip = [&](const char* key, ScalarFloat value) {
+      if (!spec.sensor_spec.HasProperty(key)) {
+        cb.set<ScalarFloat>(key, value);
+        changed_keys.push_back(key);
+      }
+    };
+    update_clip("near_clip", spec.near_clip);
+    update_clip("far_clip", spec.far_clip);
+
+    if (is_perspective) {
+      // Make scalar sensor parameters opaque to avoid JIT recompilation.
+      auto update_float = [&](const char* key, float value) {
+        if (!spec.sensor_spec.HasProperty(key)) {
+          cb.set<Float>(key, dr::opaque<Float>(value));
+          changed_keys.push_back(key);
+        }
+      };
+      if (!spec.sensor_spec.HasProperty("fov") &&
+          !spec.sensor_spec.HasProperty("focal_length")) {
+        std::optional<double> x_fov = spec.fov;
+        if (spec.sensor_spec.HasProperty("fov_axis")) {
+          mitsuba::Point<uint32_t, 2> size = sensor->film()->size();
+          double aspect = dr::all(size > 0) ? static_cast<double>(size.x()) /
+                                                  static_cast<double>(size.y())
+                                            : 1.0;
+          x_fov = ComputePerspectiveXFov(spec, aspect);
+        }
+        if (x_fov.has_value()) {
+          cb.set<Float>("x_fov", dr::opaque<Float>(*x_fov));
+          changed_keys.push_back("x_fov");
+        }
+      }
+      update_float("principal_point_offset_x", spec.horizontal_aperture_offset);
+      update_float("principal_point_offset_y", spec.vertical_aperture_offset);
+      if (sensor_type == "thinlens") {
+        update_float("aperture_radius", spec.aperture_radius);
+        if (spec.aperture_radius > 0.0f && spec.focus_distance > 0.0f) {
+          update_float("focus_distance", spec.focus_distance);
+        }
       }
     }
   }
-  sensor->parameters_changed(changed_keys);
+  if (!changed_keys.empty()) {
+    sensor->parameters_changed(changed_keys);
+  }
+  return true;
 }
 
 namespace {
