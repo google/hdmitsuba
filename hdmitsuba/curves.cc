@@ -250,16 +250,19 @@ void HdMitsubaCurves::Sync(HdSceneDelegate* sceneDelegate,
   if (!in_scene_ || (*dirtyBits & kDirtyMitsubaParams) != 0) {
     ScopedResolverCache resolver_cache(
         static_cast<HdMitsubaRenderParam*>(renderParam)->ResolverCacheData());
-    mitsuba_emitter_spec_ =
-        SanitizeEmitterSpec(ParsePluginSpec(GetMitsubaDataSource(data_source),
-                                            kMitsubaEmitterNamespace),
-                            id);
+    const HdContainerDataSourceHandle mitsuba_ds =
+        GetMitsubaDataSource(data_source);
+    mitsuba_emitter_spec_ = SanitizeEmitterSpec(
+        ParsePluginSpec(mitsuba_ds, kMitsubaEmitterNamespace), id);
+    shape_spec_ = SanitizeShapeSpec(
+        ParsePluginSpec(mitsuba_ds, kMitsubaShapeNamespace), id);
   }
 
   // 6. Convert data to CurveSpec and pass it to the scene manager.
   CurveSpec spec;
   spec.id = id;
   spec.mitsuba_emitter_spec = mitsuba_emitter_spec_;
+  spec.shape_spec = shape_spec_;
   spec.transform = UsdToMitsubaTransform(transform);
   spec.material_id = std::move(material_id);
   spec.needs_rebuild = true;

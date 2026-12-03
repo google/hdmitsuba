@@ -655,4 +655,7 @@ def convert_light(
     )
     emitter_dict['bsdf'] = {'type': 'null'}
     emitter_dict['visibility'] = visibility or 'secondary'
+    emitter_dict.update(
+        util.extract_shape_overrides(prim, time, is_implicit_surface=True)
+    )
   return emitter_dict

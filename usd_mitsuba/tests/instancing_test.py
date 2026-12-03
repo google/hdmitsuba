@@ -193,3 +193,72 @@ def test_translate_animated_mesh_and_point_instancer():
         mi.AnimatedTransform4f,
     )
   mi.load_dict(scene_dict)
+
+
+def test_point_instancer_and_implicit_shape_overrides():
+  stage = Usd.Stage.CreateInMemory()
+
+  # Cylinder with shared BSDF ID, flip_normals, and rejected radius/type/to_world
+  # keys.
+  cyl = UsdGeom.Cylinder.Define(stage, "/root/Cylinder")
+  cyl_prim = cyl.GetPrim()
+  cyl_prim.CreateAttribute("mitsuba:shape:id", Sdf.ValueTypeNames.String).Set(
+      "ignored_multipart_id"
+  )
+  cyl_prim.CreateAttribute(
+      "mitsuba:shape:flip_normals", Sdf.ValueTypeNames.Bool
+  ).Set(True)
+  cyl_prim.CreateAttribute(
+      "mitsuba:shape:bsdf:type", Sdf.ValueTypeNames.String
+  ).Set("diffuse")
+  cyl_prim.CreateAttribute(
+      "mitsuba:shape:bsdf:id", Sdf.ValueTypeNames.String
+  ).Set("shared_cyl_bsdf")
+  cyl_prim.CreateAttribute(
+      "mitsuba:shape:radius", Sdf.ValueTypeNames.Float
+  ).Set(9.0)
+  cyl_prim.CreateAttribute("mitsuba:shape:type", Sdf.ValueTypeNames.String).Set(
+      "sphere"
+  )
+  cyl_prim.CreateAttribute(
+      "mitsuba:shape:to_world", Sdf.ValueTypeNames.Matrix4d
+  ).Set(Gf.Matrix4d(1.0).SetTranslate((9.0, 0.0, 0.0)))
+
+  # Prototype sphere with interior medium (should get `null` BSDF fallback) and
+  # stripped prototype ID.
+  proto_sphere = UsdGeom.Sphere.Define(stage, "/root/Prototypes/ProtoSphere")
+  ps_prim = proto_sphere.GetPrim()
+  ps_prim.CreateAttribute("mitsuba:shape:id", Sdf.ValueTypeNames.String).Set(
+      "ignored_proto_id"
+  )
+  ps_prim.CreateAttribute(
+      "mitsuba:shape:interior:type", Sdf.ValueTypeNames.String
+  ).Set("homogeneous")
+
+  instancer = UsdGeom.PointInstancer.Define(stage, "/root/Instancer")
+  instancer.GetPrototypesRel().SetTargets(["/root/Prototypes/ProtoSphere"])
+  instancer.GetProtoIndicesAttr().Set([0, 0])
+  instancer.GetPositionsAttr().Set([(-2.0, 0.0, 0.0), (2.0, 0.0, 0.0)])
+
+  scene_dict = translator.convert_to_mitsuba(stage)
+
+  # Cylinder parts share one pre-instantiated BSDF and XOR `flip_normals`.
+  body = scene_dict["_root_Cylinder_body"]
+  cap_top = scene_dict["_root_Cylinder_cap_top"]
+  cap_bottom = scene_dict["_root_Cylinder_cap_bottom"]
+  assert body["type"] == "cylinder"
+  assert body["flip_normals"]
+  assert cap_top["flip_normals"]
+  assert not cap_bottom["flip_normals"]
+  assert body["bsdf"] is cap_top["bsdf"]
+  assert body["bsdf"] is cap_bottom["bsdf"]
+  assert body["bsdf"].id() == "shared_cyl_bsdf"
+  assert "radius" not in body
+  assert "id" not in body
+  assert float(body["to_world"].translation()[0]) == 0.0
+
+  # Prototype sphere gets `null` BSDF fallback and strips `id`.
+  proto_shape = scene_dict["proto_group__root_Instancer_0"]["shape_0"]
+  assert proto_shape["bsdf"] == {"type": "null"}
+  assert "id" not in proto_shape
+  mi.load_dict(scene_dict)

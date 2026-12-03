@@ -423,3 +423,98 @@ def sanitize_emitter_overrides(
         namespace_prefix=f'{namespace_prefix}nested_emitter:',
     )
   return sanitized
+
+
+_UNSUPPORTED_SHAPE_KEYS = (
+    ('type', 'native UsdGeom schemas'),
+    ('to_world', 'USD xformOps'),
+    ('emitter', 'mitsuba:emitter:*'),
+    ('sensor', 'UsdGeomCamera with mitsuba:sensor:shape'),
+)
+_IMPLICIT_SURFACE_SHAPE_KEYS = _UNSUPPORTED_SHAPE_KEYS + tuple(
+    (key, 'native UsdGeomSphere/UsdGeomCylinder attributes')
+    for key in ('radius', 'center', 'p0', 'p1')
+)
+
+
+def extract_shape_overrides(
+    prim: Usd.Prim,
+    time: Usd.TimeCode,
+    *,
+    is_prototype: bool = False,
+    is_multipart: bool = False,
+    is_implicit_surface: bool = False,
+) -> dict[str, Any]:
+  """Extracts and sanitizes `mitsuba:shape:*` overrides from `prim`."""
+  rejected = (
+      _IMPLICIT_SURFACE_SHAPE_KEYS
+      if is_implicit_surface
+      else _UNSUPPORTED_SHAPE_KEYS
+  )
+  sanitized = reject_unsupported_spec_keys(
+      extract_nested_dict(prim, 'mitsuba:shape:', time),
+      'mitsuba:shape:',
+      rejected,
+      prim.GetPath(),
+  )
+  if is_prototype or is_multipart:
+    sanitized.pop('id', None)
+  for key in list(sanitized):
+    value = sanitized[key]
+    if isinstance(value, dict) and not value.get('type'):
+      Tf.Warn(
+          f"Missing 'type' attribute for nested Mitsuba plugin '{key}';"
+          ' skipping.'
+      )
+      del sanitized[key]
+  return sanitized
+
+
+def preinstantiate_shared_shape_children(
+    shape_overrides: dict[str, Any],
+) -> None:
+  """Pre-instantiates shareable `bsdf`/`interior`/`exterior` plugins in place."""
+  for key in ('bsdf', 'interior', 'exterior'):
+    child = shape_overrides.get(key)
+    if isinstance(child, dict):
+      shape_overrides[key] = mi.load_dict(child)
+
+
+def apply_implicit_surface_overrides(
+    prim: Usd.Prim,
+    parts: dict[str, dict[str, Any]],
+    time: Usd.TimeCode,
+    bsdf: mi.BSDF | None,
+    interior_medium: mi.Medium | None,
+    *,
+    is_prototype: bool = False,
+) -> str | None:
+  """Applies `mitsuba:shape:*` overrides, visibility, and BSDF defaults; returns custom `id`."""
+  overrides = extract_shape_overrides(
+      prim,
+      time,
+      is_prototype=is_prototype,
+      is_multipart=len(parts) > 1,
+      is_implicit_surface=True,
+  )
+  custom_id = overrides.pop('id', None)
+  extra_flip_normals = bool(overrides.pop('flip_normals', False))
+  if len(parts) > 1:
+    preinstantiate_shared_shape_children(overrides)
+  visibility = get_ray_visibility(prim, time)
+  part_overrides = overrides
+  for part_index, part in enumerate(parts.values()):
+    if part_index == 1:
+      part_overrides = strip_nested_ids(overrides)
+    part['visibility'] = visibility
+    if extra_flip_normals:
+      part['flip_normals'] = not part.get('flip_normals', False)
+    if interior_medium is not None:
+      part['interior'] = interior_medium
+    part.update(part_overrides)
+    if 'bsdf' not in part:
+      if bsdf is not None:
+        part['bsdf'] = bsdf
+      elif 'interior' in part or 'exterior' in part:
+        part['bsdf'] = {'type': 'null'}
+  return custom_id

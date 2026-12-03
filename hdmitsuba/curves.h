@@ -49,6 +49,7 @@ class HdMitsubaCurves final : public HdBasisCurves {
   VtVec3fArray points_;
   VtFloatArray widths_;
   PluginSpecNode mitsuba_emitter_spec_;
+  PluginSpecNode shape_spec_;
   bool in_scene_ = false;
 };
 
