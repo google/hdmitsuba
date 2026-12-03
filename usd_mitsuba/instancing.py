@@ -150,14 +150,16 @@ def convert_point_instancer(
         bsdf, _, _, interior_medium = material.convert_material(
             child_prim, time=time
         )
-        visibility = util.get_ray_visibility(child_prim, time)
+        util.apply_implicit_surface_overrides(
+            child_prim,
+            parts,
+            time,
+            bsdf,
+            interior_medium,
+            is_prototype=True,
+        )
         for part in parts.values():
           part['to_world'] = child_to_prototype @ part['to_world']
-          part['visibility'] = visibility
-          if bsdf is not None:
-            part['bsdf'] = bsdf
-          if interior_medium is not None:
-            part['interior'] = interior_medium
           group_dict[f'shape_{shape_idx}'] = part
           shape_idx += 1
       elif child_prim.IsA(UsdGeom.Points):

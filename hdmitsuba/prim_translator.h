@@ -55,6 +55,26 @@ mitsuba::ref<mitsuba::Object> CreateMaterialEmitter(
 // (`radiancemeter` or `distant`).
 bool IsSinglePixelSensor(const mitsuba::Object& sensor);
 
+// Warns about any properties in `props` left unqueried after plugin creation.
+void WarnUnqueriedProperties(const mitsuba::Properties& props,
+                             std::string_view kind, std::string_view id);
+
+// Non-owning attachments and `mitsuba:shape:*` overrides for a Mitsuba shape.
+struct ShapeAttachments {
+  mitsuba::Object* bsdf = nullptr;
+  mitsuba::Object* emitter = nullptr;
+  mitsuba::Object* sensor = nullptr;
+  mitsuba::Object* interior = nullptr;
+  mitsuba::Object* exterior = nullptr;
+  std::string_view visibility = "all";
+  const PluginSpecNode* shape_spec = nullptr;
+};
+
+// Sets `attachments` fields and merges `attachments.shape_spec` into `props`.
+void ApplyShapeAttachments(mitsuba::Properties& props,
+                           const ShapeAttachments& attachments,
+                           std::string_view variant);
+
 MI_VARIANT
 class PrimTranslator {
  public:
@@ -129,14 +149,12 @@ class PrimTranslator {
 
   // Builds a mesh from expanded per-vertex `primvars`. The primvars listed in
   // `mesh_attributes` are uploaded as vertex attributes named by
-  // `MeshAttributeName`. `visibility` is the Mitsuba ray visibility.
+  // `MeshAttributeName`.
   static mitsuba::ref<mitsuba::Shape<Float, Spectrum>> BuildMesh(
       const std::string& id, const VtIntArray& face_indices,
       const VertexPrimvarMap& primvars,
-      const MeshAttributeRequests& mesh_attributes, mitsuba::Object* bsdf,
-      mitsuba::Object* emitter_ptr, mitsuba::Object* sensor_ptr,
-      const std::string& visibility,
-      mitsuba::Object* interior_medium = nullptr);
+      const MeshAttributeRequests& mesh_attributes,
+      const ShapeAttachments& attachments);
 
   static void UpdateMeshInPlace(mitsuba::Object* mesh_obj,
                                 const VtIntArray& face_indices,
@@ -152,9 +170,7 @@ class PrimTranslator {
       const MeshAttributeRequests& mesh_attributes);
 
   static mitsuba::ref<mitsuba::Shape<Float, Spectrum>> BuildCurves(
-      const CurveSpec& spec, mitsuba::Object* bsdf,
-      mitsuba::Object* emitter_ptr = nullptr,
-      mitsuba::Object* sensor_ptr = nullptr);
+      const CurveSpec& spec, const ShapeAttachments& attachments);
 
   static mitsuba::ref<mitsuba::Shape<Float, Spectrum>> BuildParticleField(
       const ParticleFieldSpec& spec);

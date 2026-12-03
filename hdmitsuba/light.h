@@ -91,6 +91,7 @@ class HdMitsubaLight final : public HdLight {
   TfToken type_id_;
   std::optional<RebuildKey> rebuild_key_;
   PluginSpecNode emitter_spec_;
+  PluginSpecNode shape_spec_;
   bool warned_unsupported_motion_ = false;
 };
 

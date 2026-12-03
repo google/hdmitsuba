@@ -108,11 +108,12 @@ struct LightSpec : public BaseSpec {
   bool transform_dirty = true;
   bool emission_dirty = true;
   PluginSpecNode emitter_spec;
+  PluginSpecNode shape_spec;
 
   void FoldPendingFrom(const LightSpec& prev) {
     transform_dirty = (transform != prev.transform) || prev.transform_dirty;
     emission_dirty = (emission != prev.emission) || prev.emission_dirty;
-    if (emitter_spec != prev.emitter_spec) {
+    if (emitter_spec != prev.emitter_spec || shape_spec != prev.shape_spec) {
       needs_rebuild = true;
     }
     BaseSpec::FoldPendingFrom(prev);
@@ -199,6 +200,7 @@ struct MeshSpec : public BaseSpec {
   // Authored `mitsuba:emitter:*` overrides or standalone native emitter spec
   // (independent of `MeshLightAPI`, also applies to emissive materials).
   PluginSpecNode mitsuba_emitter_spec;
+  PluginSpecNode shape_spec;
   // Instance-to-world transforms when rendered through Mitsuba instances. For a
   // non-instanced mesh with an animated transform (or an implicit surface whose
   // transform is not supported by its native shape) this holds a single entry
@@ -223,6 +225,7 @@ struct MeshSpec : public BaseSpec {
             (prev.transform.GetDeterminant() < 0.0) ||
         motion_wrapped != prev.motion_wrapped ||
         mitsuba_emitter_spec != prev.mitsuba_emitter_spec ||
+        shape_spec != prev.shape_spec ||
         !std::equal(instance_transforms.begin(), instance_transforms.end(),
                     prev.instance_transforms.begin(),
                     prev.instance_transforms.end(),
@@ -275,6 +278,31 @@ inline PluginSpecNode SanitizeEmitterSpec(
   return spec;
 }
 
+// Strips unsupported or overlapping `mitsuba:shape:*` keys (`type`,
+// `to_world`, `emitter`, `sensor`, and implicit-surface geometry overrides)
+// with a warning.
+inline PluginSpecNode SanitizeShapeSpec(PluginSpecNode spec,
+                                        const SdfPath& prim_id,
+                                        bool is_implicit_surface = false) {
+  if (spec.Empty()) {
+    return spec;
+  }
+  auto reject = [&](std::string_view key, std::string_view alternative) {
+    RejectUnsupportedSpecKey(spec, kMitsubaShapeNamespace, key, alternative,
+                             prim_id);
+  };
+  reject("type", "native UsdGeom schemas");
+  reject("to_world", "USD xformOps");
+  reject("emitter", "mitsuba:emitter:*");
+  reject("sensor", "UsdGeomCamera with mitsuba:sensor:shape");
+  if (is_implicit_surface) {
+    for (std::string_view key : {"radius", "center", "p0", "p1"}) {
+      reject(key, "native UsdGeomSphere/UsdGeomCylinder attributes");
+    }
+  }
+  return spec;
+}
+
 // Returns true if `emitter_spec` selects `directionalarea` (directly or nested
 // inside `ies`), which caches surface area at construction.
 inline bool HasDirectionalAreaEmitterSpec(const PluginSpecNode& emitter_spec) {
@@ -295,6 +323,7 @@ struct CurveSpec : public BaseSpec {
   // Mitsuba ray visibility of the shape (`mitsuba:visibility` primvar).
   std::string visibility = "all";
   PluginSpecNode mitsuba_emitter_spec;
+  PluginSpecNode shape_spec;
 };
 
 struct ParticleFieldSpec : public BaseSpec {

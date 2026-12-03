@@ -90,16 +90,11 @@ def _convert_implicit_surface(
         'Displacement is not supported for implicit surfaces. Please use a'
         ' mesh.'
     )
-  visibility = util.get_ray_visibility(prim, time)
   part_emitter_overrides = emitter_overrides
   for i, part in enumerate(parts.values()):
     if i == 1:
       part_emitter_overrides = util.strip_nested_ids(emitter_overrides)
-    part['visibility'] = visibility
-    if bsdf is not None:
-      part['bsdf'] = bsdf
-    if interior_medium is not None:
-      part['interior'] = interior_medium
+
     if emitter is not None:
       part['emitter'] = (
           emitter
@@ -110,6 +105,10 @@ def _convert_implicit_surface(
       )
     elif part_emitter_overrides.get('type'):
       part['emitter'] = dict(part_emitter_overrides)
+
+  custom_id = util.apply_implicit_surface_overrides(
+      prim, parts, time, bsdf, interior_medium
+  )
 
   first_part = next(iter(parts.values()))
   if sensor_prim := sensor_bindings.get(prim.GetPath()):
@@ -122,7 +121,7 @@ def _convert_implicit_surface(
         UsdGeom.Camera(sensor_prim), time=time
     )
 
-  prim_id = util.get_mitsuba_id(prim)
+  shape_id = custom_id or util.get_mitsuba_id(prim)
   if 'emitter' in first_part or sensor_prim is not None:
     to_world = util.get_world_transform(prim, time)
     if not _supports_transform(first_part, to_world):
@@ -139,9 +138,9 @@ def _convert_implicit_surface(
     if isinstance(to_world, mi.AnimatedTransform4f) or not _supports_transform(
         first_part, to_world
     ):
-      return motion.wrap_in_instance(prim_id, parts.values(), to_world)
+      return motion.wrap_in_instance(shape_id, parts.values(), to_world)
   return {
-      (f'{prim_id}_{s}' if s else prim_id): {
+      (f'{shape_id}_{s}' if s else shape_id): {
           **part,
           'to_world': to_world @ part['to_world'],
       }
@@ -227,8 +226,8 @@ def _convert_curves(
     prim: Usd.Prim,
     time: Usd.TimeCode,
     sensor_bindings: Mapping[Sdf.Path, Usd.Prim],
-) -> mi.Object:
-  """Handles a curves prim and returns the Mitsuba curve object."""
+) -> dict[str, mi.Object]:
+  """Handles a curves prim and returns a `{id: curve_obj}` mapping."""
   curve_prim = UsdGeom.Curves(prim)
   widths = curve_prim.GetWidthsAttr().Get(time)
   if widths is None or len(widths) == 0:
@@ -246,7 +245,7 @@ def _convert_curves(
   emitter_overrides = util.sanitize_emitter_overrides(
       util.extract_nested_dict(prim, 'mitsuba:emitter:', time), prim.GetPath()
   )
-  bsdf, emitter, _, _ = material.convert_material(
+  bsdf, emitter, _, interior_medium = material.convert_material(
       prim, time=time, emitter_overrides=emitter_overrides
   )
 
@@ -303,27 +302,37 @@ def _convert_curves(
       np.cumsum(skipped) - skipped, repeats
   )
 
+  shape_overrides = util.extract_shape_overrides(prim, time)
+  custom_id = shape_overrides.pop('id', None)
+  prim_id = custom_id or util.get_mitsuba_id(prim)
   curve_dict: dict[str, Any] = {
       'type': curve_type,
+      'id': prim_id,
       'visibility': util.get_ray_visibility(prim, time),
   }
+  if interior_medium is not None:
+    curve_dict['interior'] = interior_medium
   if emitter is not None:
     curve_dict['emitter'] = emitter
   elif emitter_overrides.get('type'):
     curve_dict['emitter'] = emitter_overrides
-  if bsdf is not None:
-    curve_dict['bsdf'] = bsdf
   if sensor_prim := sensor_bindings.get(prim.GetPath()):
     curve_dict['sensor'] = camera.usd_to_mitsuba(
         UsdGeom.Camera(sensor_prim), time=time
     )
+  curve_dict.update(shape_overrides)
+  if 'bsdf' not in curve_dict:
+    if bsdf is not None:
+      curve_dict['bsdf'] = bsdf
+    elif 'interior' in curve_dict or 'exterior' in curve_dict:
+      curve_dict['bsdf'] = {'type': 'null'}
   curve_obj = _create_empty_mitsuba_curve(curve_dict)
   params = mi.traverse(curve_obj)
   params['control_point_count'] = len(curve_points) // 4
   params['segment_indices'] = mi.Int32(curve_indices)
   params['control_points'] = curve_points
   params.update()
-  return curve_obj
+  return {prim_id: curve_obj}
 
 
 def _strip_deprecated_hide_emitters(spec: dict[str, Any]) -> bool:
@@ -492,9 +501,7 @@ def convert_to_mitsuba(
           prim, time, motion_interval
       )
     elif prim.IsA(UsdGeom.Curves):
-      mi_scene_dict[util.get_mitsuba_id(prim)] = _convert_curves(
-          prim, time, sensor_bindings
-      )
+      mi_scene_dict.update(_convert_curves(prim, time, sensor_bindings))
     elif prim.IsA(UsdVol.ParticleField3DGaussianSplat):
       mi_scene_dict.update(
           gaussian_splatting.convert_gaussian_splats(prim, time)
