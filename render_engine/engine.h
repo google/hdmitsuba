@@ -109,6 +109,9 @@ class RenderEngine {
   // total samples).
   pxr::VtDictionary GetRenderStats() const;
 
+  // Returns active AOV infos in `orderedVars` order.
+  const std::vector<AovInfo>& GetAovInfos() const { return aov_ids_; }
+
  private:
   void UpdateAovsAndBuffers();
   void CreateRenderBuffers();

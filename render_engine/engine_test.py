@@ -58,10 +58,12 @@ def _create_stage() -> Usd.Stage:
 def test_basic_render(delegate_id: str):
   stage = _create_stage()
   engine = usd_render.RenderEngine(stage)
+  assert engine.get_aov_sources() == {}
   engine.configure(
       hydra_delegate_id=delegate_id,
       width=100,
   )
+  assert engine.get_aov_sources() == {'color': 'color'}
   images = engine.render()
   assert images is not None
   assert 'color' in images
