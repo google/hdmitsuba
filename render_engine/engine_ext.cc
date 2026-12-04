@@ -207,5 +207,19 @@ NB_MODULE(usd_render, m) {
             return result;
           },
           "Returns render stats dictionary from the underlying Hydra "
-          "delegate.");
+          "delegate.")
+      .def(
+          "get_aov_sources",
+          [](const hdmitsuba::RenderEngine& engine) {
+            nb::dict result;
+            for (const auto& aov : engine.GetAovInfos()) {
+              result[nb::str(aov.channel_name.data(),
+                             aov.channel_name.size())] =
+                  nb::str(aov.render_var.sourceName.data(),
+                          aov.render_var.sourceName.size());
+            }
+            return result;
+          },
+          "Returns a dictionary mapping active AOV output names to their "
+          "resolved source names in orderedVars order.");
 }

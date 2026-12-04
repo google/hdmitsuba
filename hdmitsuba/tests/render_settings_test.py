@@ -92,6 +92,12 @@ def test_aovs():
 
   engine = usd_render.RenderEngine(stage)
   engine.configure(hydra_delegate_id="HdMitsubaRendererPlugin")
+  assert list(engine.get_aov_sources().items()) == [
+      ("color", "raw"),
+      ("albedo", "albedo"),
+      ("normal", "normal"),
+      ("depth", "depth"),
+  ]
   results_hd = engine.render()
   scene_dict = usd_mitsuba.convert_to_mitsuba(stage)
 
@@ -113,6 +119,12 @@ def test_aovs_multiple_products():
 
   engine = usd_render.RenderEngine(stage)
   engine.configure(hydra_delegate_id="HdMitsubaRendererPlugin")
+  assert list(engine.get_aov_sources().items()) == [
+      ("color", "raw"),
+      ("albedo", "albedo"),
+      ("normal", "normal"),
+      ("depth", "depth"),
+  ]
   results_hd = engine.render()
   scene_dict = usd_mitsuba.convert_to_mitsuba(stage)
   assert scene_dict["integrator"]["type"] == "path"
@@ -162,7 +174,28 @@ def test_aovs_dynamic_update():
 
   stage.GetPrimAtPath("/root/Render/Vars/normal").SetActive(False)
   assert set(engine.render().keys()) == {"color"}
+  assert engine.get_aov_sources() == {"color": "raw"}
   assert usd_mitsuba.convert_to_mitsuba(stage)["integrator"]["type"] == "path"
+
+  # Renamed beauty var, unsupported AOV filtering, and missing sourceName
+  # fallback to the RenderVar prim name.
+  beauty = UsdRender.Var.Define(stage, "/root/Render/Vars/beauty")
+  beauty.CreateSourceNameAttr("raw")
+  invalid = UsdRender.Var.Define(stage, "/root/Render/Vars/invalid")
+  invalid.CreateSourceNameAttr("unsupported_aov")
+  stage.GetPrimAtPath("/root/Render/Vars/albedo").GetAttribute(
+      "sourceName"
+  ).Clear()
+  render_product.GetOrderedVarsRel().SetTargets([
+      Sdf.Path("/root/Render/Vars/depth"),
+      invalid.GetPath(),
+      beauty.GetPath(),
+      Sdf.Path("/root/Render/Vars/albedo"),
+  ])
+  results_renamed = engine.render()
+  expected = [("depth", "depth"), ("beauty", "raw"), ("albedo", "albedo")]
+  assert list(engine.get_aov_sources().items()) == expected
+  assert set(results_renamed.keys()) == {name for name, _ in expected}
 
 
 def test_aovs_camera_from_configure():
