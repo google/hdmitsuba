@@ -109,6 +109,10 @@ class RenderEngine {
   // total samples).
   pxr::VtDictionary GetRenderStats() const;
 
+  // Returns active AOV `(channel_name, source_name)` pairs in `orderedVars`
+  // order.
+  std::vector<std::pair<std::string, std::string>> GetAovSources() const;
+
  private:
   void UpdateAovsAndBuffers();
   void CreateRenderBuffers();

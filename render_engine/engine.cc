@@ -137,19 +137,19 @@ std::vector<RenderEngine::AovInfo> GetAovInfos(
     HdRenderDelegate* delegate, std::vector<UsdRenderSpec::RenderVar> vars) {
   std::vector<RenderEngine::AovInfo> ret;
   for (auto& var : vars) {
-    std::string source_name = var.sourceName;
-    if (source_name.empty()) {
-      source_name = var.renderVarPath.GetName();
+    if (var.sourceName.empty()) {
+      var.sourceName = var.renderVarPath.GetName();
       TF_WARN(
           "Invalid AOV: Missing source name for %s, attempting to use Var name "
           "instead.",
           var.renderVarPath.GetText());
     }
-    auto descriptor = delegate->GetDefaultAovDescriptor(TfToken{source_name});
+    auto descriptor =
+        delegate->GetDefaultAovDescriptor(TfToken{var.sourceName});
     if (descriptor.format == HdFormat::HdFormatInvalid) {
       TF_WARN(
           "Render delegate does not support given AOV source. Ignoring aov %s",
-          source_name.c_str());
+          var.sourceName.c_str());
       continue;
     }
     std::string name = var.renderVarPath.GetName();
@@ -671,6 +671,16 @@ pxr::VtDictionary RenderEngine::GetRenderStats() const {
     return {};
   }
   return render_delegate_->GetRenderStats();
+}
+
+std::vector<std::pair<std::string, std::string>> RenderEngine::GetAovSources()
+    const {
+  std::vector<std::pair<std::string, std::string>> result;
+  result.reserve(aov_ids_.size());
+  for (const auto& aov : aov_ids_) {
+    result.emplace_back(aov.channel_name, aov.render_var.sourceName);
+  }
+  return result;
 }
 HdRenderBuffer* RenderEngine::GetRenderBuffer(size_t idx) const {
   return static_cast<HdRenderBuffer*>(render_index_->GetBprim(

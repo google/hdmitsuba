@@ -189,3 +189,51 @@ def test_render_purposes(delegate_id: str):
 
   assert visible() == [True, True, False]
   assert visible(purposes=['default', 'proxy']) == [True, False, True]
+
+
+def test_get_aov_sources(delegate_id: str):
+  stage = _create_stage()
+  engine = usd_render.RenderEngine(stage)
+  assert engine.get_aov_sources() == {}
+
+  engine.configure(
+      hydra_delegate_id=delegate_id,
+      render_settings_path=_RENDER_SETTINGS_PATH,
+      width=32,
+  )
+  assert engine.get_aov_sources() == {'color': 'color'}
+
+  beauty_source = 'raw' if delegate_id == 'HdMitsubaRendererPlugin' else 'color'
+  depth_var = UsdRender.Var.Define(stage, '/Render/Vars/z')
+  depth_var.CreateSourceNameAttr('depth')
+  depth_var.CreateDataTypeAttr('float')
+  beauty_var = UsdRender.Var.Define(stage, '/Render/Vars/beauty')
+  beauty_var.CreateSourceNameAttr(beauty_source)
+  beauty_var.CreateDataTypeAttr('color3f')
+  invalid_var = UsdRender.Var.Define(stage, '/Render/Vars/invalid')
+  invalid_var.CreateSourceNameAttr('unsupported_aov')
+  fallback_var = UsdRender.Var.Define(stage, '/Render/Vars/color')
+  fallback_var.CreateDataTypeAttr('color3f')
+
+  product = UsdRender.Product.Define(stage, '/Render/Products/Main')
+  product.CreateOrderedVarsRel().SetTargets([
+      depth_var.GetPath(),
+      invalid_var.GetPath(),
+      beauty_var.GetPath(),
+      fallback_var.GetPath(),
+  ])
+  settings = UsdRender.Settings.Get(stage, _RENDER_SETTINGS_PATH)
+  settings.CreateProductsRel().SetTargets([product.GetPath()])
+
+  engine.configure(
+      hydra_delegate_id=delegate_id,
+      render_settings_path=_RENDER_SETTINGS_PATH,
+      width=32,
+  )
+  expected = [
+      ('z', 'depth'),
+      ('beauty', beauty_source),
+      ('color', 'color'),
+  ]
+  assert list(engine.get_aov_sources().items()) == expected
+  assert set(engine.render().keys()) == {name for name, _ in expected}
