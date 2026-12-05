@@ -79,8 +79,9 @@ def _convert_implicit_surface(
       if prim.IsA(UsdGeom.Plane)
       else False
   )
+  emitter_overrides = util.extract_nested_dict(prim, 'mitsuba:emitter:', time)
   bsdf, emitter, displacement, interior_medium = material.convert_material(
-      prim, double_sided, time
+      prim, double_sided, time, emitter_overrides=emitter_overrides
   )
   if displacement is not None:
     raise ValueError(
@@ -88,7 +89,10 @@ def _convert_implicit_surface(
         ' mesh.'
     )
   visibility = util.get_ray_visibility(prim, time)
+  part_emitter_overrides = emitter_overrides
   for i, part in enumerate(parts.values()):
+    if i == 1:
+      part_emitter_overrides = util.strip_nested_ids(emitter_overrides)
     part['visibility'] = visibility
     if bsdf is not None:
       part['bsdf'] = bsdf
@@ -98,8 +102,12 @@ def _convert_implicit_surface(
       part['emitter'] = (
           emitter
           if i == 0
-          else material.convert_material(prim, double_sided, time)[1]
+          else material.convert_material(
+              prim, double_sided, time, emitter_overrides=part_emitter_overrides
+          )[1]
       )
+    elif part_emitter_overrides.get('type'):
+      part['emitter'] = dict(part_emitter_overrides)
 
   first_part = next(iter(parts.values()))
   if sensor_prim := sensor_bindings.get(prim.GetPath()):
@@ -113,7 +121,7 @@ def _convert_implicit_surface(
     )
 
   prim_id = util.get_mitsuba_id(prim)
-  if emitter is not None or sensor_prim is not None:
+  if 'emitter' in first_part or sensor_prim is not None:
     to_world = util.get_world_transform(prim, time)
     if not _supports_transform(first_part, to_world):
       Tf.Warn(
@@ -233,7 +241,10 @@ def _convert_curves(
       curve_prim.ComputeLocalToWorldTransform(time), dtype=np.float32
   )
   curve_points = curve_points @ world_mat[:3, :3] + world_mat[3, :3]
-  bsdf, _, _, _ = material.convert_material(prim, time=time)
+  emitter_overrides = util.extract_nested_dict(prim, 'mitsuba:emitter:', time)
+  bsdf, emitter, _, _ = material.convert_material(
+      prim, time=time, emitter_overrides=emitter_overrides
+  )
 
   world_scale = float(np.mean(np.linalg.norm(world_mat[:3, :3], axis=1)))
   widths = np.array(widths, dtype=np.float32) * world_scale
@@ -292,6 +303,10 @@ def _convert_curves(
       'type': curve_type,
       'visibility': util.get_ray_visibility(prim, time),
   }
+  if emitter is not None:
+    curve_dict['emitter'] = emitter
+  elif emitter_overrides.get('type'):
+    curve_dict['emitter'] = emitter_overrides
   if bsdf is not None:
     curve_dict['bsdf'] = bsdf
   if sensor_prim := sensor_bindings.get(prim.GetPath()):

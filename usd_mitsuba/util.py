@@ -354,3 +354,19 @@ def get_implicit_surface_parts(
           'flip_normals': True,
       },
   }
+
+
+def strip_nested_ids(spec: dict[str, Any]) -> dict[str, Any]:
+  """Returns a copy of `spec` with all nested `'id'` keys removed.
+
+  Args:
+    spec: Nested Mitsuba plugin dictionary.
+
+  Returns:
+    A copy of `spec` with `'id'` keys stripped recursively.
+  """
+  return {
+      key: strip_nested_ids(child) if isinstance(child, dict) else child
+      for key, child in spec.items()
+      if key != 'id'
+  }

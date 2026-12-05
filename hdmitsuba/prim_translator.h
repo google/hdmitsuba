@@ -46,10 +46,10 @@ std::optional<LoweredMaterialX> DiscoverTextures(
     absl::flat_hash_set<TextureKey>& texture_keys);
 
 // Instantiates a shape emitter from `props`
-// (`TranslatedMaterial::shape_emitter_props`).
-mitsuba::ref<mitsuba::Object> CreateMaterialEmitter(mitsuba::Properties props,
-                                                    bool double_sided,
-                                                    std::string_view variant);
+// (`TranslatedMaterial::shape_emitter_props`) with optional `emitter_override`.
+mitsuba::ref<mitsuba::Object> CreateMaterialEmitter(
+    mitsuba::Properties props, bool double_sided, std::string_view variant,
+    const PluginSpecNode& emitter_override = {}, const SdfPath& id = {});
 
 // Returns whether a Mitsuba sensor object requires a 1x1 film
 // (`radiancemeter` or `distant`).
@@ -80,16 +80,22 @@ class PrimTranslator {
 
   static TranslatedLight BuildLight(const LightSpec& spec);
 
-  // Creates the `area` emitter of `spec`, wrapped in an `ies` emitter if `spec`
-  // has an IES profile.
-  static mitsuba::ref<mitsuba::Object> CreateAreaEmitter(const LightSpec& spec);
+  // Creates the `area` emitter of `spec` with `emitter_spec` overrides,
+  // wrapped in an `ies` emitter if `spec` has active shaping.
+  static mitsuba::ref<mitsuba::Object> CreateAreaEmitter(
+      const LightSpec& spec, const PluginSpecNode& emitter_spec);
 
   // Updates the radiance and IES light frame of an emitter created by
-  // `CreateAreaEmitter`.
+  // `CreateAreaEmitter`, skipping properties explicitly authored in
+  // `emitter_spec`.
   static void UpdateAreaEmitterInPlace(
-      mitsuba::Emitter<Float, Spectrum>* emitter, const LightSpec& spec);
+      mitsuba::Emitter<Float, Spectrum>* emitter, const LightSpec& spec,
+      const PluginSpecNode& emitter_spec);
 
-  static void UpdateLightInPlace(mitsuba::Object* light_obj,
+  // Updates `light_obj` in place for standard USD light transform and emission
+  // changes, skipping properties explicitly authored in `spec`. Returns false
+  // if the light must be rebuilt instead.
+  static bool UpdateLightInPlace(mitsuba::Object* light_obj,
                                  const LightSpec& spec);
 
   struct TranslatedSensor {
@@ -148,6 +154,7 @@ class PrimTranslator {
 
   static mitsuba::ref<mitsuba::Shape<Float, Spectrum>> BuildCurves(
       const CurveSpec& spec, mitsuba::Object* bsdf,
+      mitsuba::Object* emitter_ptr = nullptr,
       mitsuba::Object* sensor_ptr = nullptr);
 
   static mitsuba::ref<mitsuba::Shape<Float, Spectrum>> BuildParticleField(
