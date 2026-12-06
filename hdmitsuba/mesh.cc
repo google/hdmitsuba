@@ -53,6 +53,7 @@
 #include "hdmitsuba/mesh/geometry_processor.h"
 #include "hdmitsuba/mesh/subdivision.h"
 #include "hdmitsuba/motion.h"
+#include "hdmitsuba/plugin_builder.h"
 #include "hdmitsuba/render_param.h"
 #include "hdmitsuba/scene_manager.h"
 #include "hdmitsuba/spec_types.h"
@@ -173,7 +174,8 @@ void HdMitsubaMesh::Sync(HdSceneDelegate* sceneDelegate,
       (*dirtyBits &
        (HdChangeTracker::DirtyTransform | HdChangeTracker::DirtyInstancer |
         HdChangeTracker::DirtyInstanceIndex |
-        HdChangeTracker::DirtyDoubleSided | HdMitsubaMesh::DirtyLight)) != 0;
+        HdChangeTracker::DirtyDoubleSided | HdMitsubaMesh::DirtyLight |
+        kDirtyMitsubaParams)) != 0;
 
   if (topology_dirty) {
     *dirtyBits |= HdChangeTracker::DirtyTopology |
@@ -327,16 +329,30 @@ void HdMitsubaMesh::UpdateScene(HdSceneDelegate* sceneDelegate,
   const uint8_t layout = (has_primvar(HdTokens->normals, GfVec3f()) ? 1 : 0) |
                          (has_primvar(kSt, GfVec2f()) ? 2 : 0);
 
+  bool needs_rebuild = (dirtyBits & HdChangeTracker::DirtyTopology) != 0 ||
+                       layout != primvar_layout_;
+  primvar_layout_ = layout;
+
+  if (!in_scene_ || (dirtyBits & kDirtyMitsubaParams) != 0) {
+    ScopedResolverCache resolver_cache(
+        mitsuba_render_param->ResolverCacheData());
+    const HdContainerDataSourceHandle mitsuba_ds =
+        GetMitsubaDataSource(prim_source);
+    mitsuba_emitter_spec_ =
+        ParsePluginSpec(mitsuba_ds, kMitsubaEmitterNamespace);
+    shape_spec_ = ParsePluginSpec(mitsuba_ds, kMitsubaShapeNamespace);
+  }
+
   MeshSpec spec;
   spec.id = id;
   spec.geometry = geometry_;
   spec.transform = transform;
   spec.emitter_spec = std::move(emitter_spec);
+  spec.mitsuba_emitter_spec = mitsuba_emitter_spec_;
+  spec.shape_spec = shape_spec_;
   spec.instance_transforms = std::move(instance_transforms);
   spec.motion_wrapped = motion_wrapped;
-  spec.needs_rebuild =
-      (dirtyBits & HdChangeTracker::DirtyTopology) || layout != primvar_layout_;
-  primvar_layout_ = layout;
+  spec.needs_rebuild = needs_rebuild;
   spec.dirty_bits = dirtyBits;
   spec.double_sided = IsDoubleSided(sceneDelegate);
   spec.visibility = GetShapeVisibility(prim_source);

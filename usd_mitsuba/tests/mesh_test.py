@@ -246,3 +246,78 @@ def test_points_shared_by_displaced_subsets_are_displaced_once():
     on_edge = np.isclose(points[:, 0], 1.0)
     np.testing.assert_allclose(points[on_edge, 2], 1.0)
     np.testing.assert_allclose(points[~on_edge, 2], offset)
+
+
+def test_mesh_custom_id():
+  stage = Usd.Stage.CreateInMemory()
+  mesh = UsdGeom.Mesh.Define(stage, '/Mesh')
+  mesh.CreatePointsAttr(_POINTS)
+  mesh.CreateFaceVertexCountsAttr(_COUNTS)
+  mesh.CreateFaceVertexIndicesAttr(_INDICES)
+  mesh.GetPrim().CreateAttribute(
+      'mitsuba:shape:id', Sdf.ValueTypeNames.String
+  ).Set('hero_mesh')
+  converted = mesh_lib.convert_mesh(
+      mesh.GetPrim(), 0, Usd.TimeCode.Default(), {}
+  )
+  assert list(converted) == ['hero_mesh']
+  assert converted['hero_mesh'].id() == 'hero_mesh'
+
+
+def test_mesh_motion_wrapped_custom_id_on_instance():
+  stage = Usd.Stage.CreateInMemory()
+  cam = UsdGeom.Camera.Define(stage, '/Camera')
+  cam.GetShutterOpenAttr().Set(-0.5)
+  cam.GetShutterCloseAttr().Set(0.5)
+
+  mesh = UsdGeom.Mesh.Define(stage, '/AnimatedMesh')
+  mesh.CreatePointsAttr(_POINTS)
+  mesh.CreateFaceVertexCountsAttr(_COUNTS)
+  mesh.CreateFaceVertexIndicesAttr(_INDICES)
+  op = mesh.AddTranslateOp()
+  op.Set((0.0, 0.0, 0.0), 0.0)
+  op.Set((1.0, 0.0, 0.0), 1.0)
+  mesh.GetPrim().CreateAttribute(
+      'mitsuba:shape:id', Sdf.ValueTypeNames.String
+  ).Set('hero_motion_mesh')
+
+  converted = mesh_lib.convert_mesh(
+      mesh.GetPrim(), 0, Usd.TimeCode(0.5), {}, motion_interval=(-0.5, 0.5)
+  )
+  assert 'hero_motion_mesh' in converted
+  assert converted['hero_motion_mesh']['type'] == 'instance'
+  proto = converted['proto_group_hero_motion_mesh']['shape_0']
+  assert proto.id() != 'hero_motion_mesh'
+  scene = mi.load_dict({'type': 'scene', **converted})
+  assert [s.id() for s in scene.shapes()] == ['hero_motion_mesh']
+
+
+def test_mesh_shape_overrides_face_normals_and_rejected_keys():
+  stage = Usd.Stage.CreateInMemory()
+  mesh = UsdGeom.Mesh.Define(stage, '/Mesh')
+  mesh.CreatePointsAttr(_POINTS)
+  mesh.CreateFaceVertexCountsAttr(_COUNTS)
+  mesh.CreateFaceVertexIndicesAttr(_INDICES)
+  prim = mesh.GetPrim()
+  prim.CreateAttribute(
+      'mitsuba:shape:face_normals', Sdf.ValueTypeNames.Bool
+  ).Set(False)
+  prim.CreateAttribute('mitsuba:shape:type', Sdf.ValueTypeNames.String).Set(
+      'sphere'
+  )
+  prim.CreateAttribute(
+      'mitsuba:shape:to_world', Sdf.ValueTypeNames.Matrix4d
+  ).Set(Gf.Matrix4d(1.0).SetTranslate((5.0, 0.0, 0.0)))
+  prim.CreateAttribute(
+      'mitsuba:shape:emitter:type', Sdf.ValueTypeNames.String
+  ).Set('area')
+  prim.CreateAttribute(
+      'mitsuba:shape:sensor:type', Sdf.ValueTypeNames.String
+  ).Set('irradiancemeter')
+
+  converted = mesh_lib.convert_mesh(prim, 0, Usd.TimeCode.Default(), {})
+  mi_mesh = converted['_Mesh']
+  assert isinstance(mi_mesh, mi.Mesh)
+  assert not mi_mesh.has_face_normals()
+  assert not mi_mesh.is_emitter()
+  assert not mi_mesh.is_sensor()
