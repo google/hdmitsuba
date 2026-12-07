@@ -17,8 +17,10 @@
 #include <utility>
 
 #include <pxr/base/gf/matrix4d.h>
+#include <pxr/base/gf/quath.h>
 #include <pxr/base/tf/token.h>
 #include <pxr/base/vt/types.h>
+#include <pxr/base/vt/value.h>
 #include <pxr/imaging/hd/changeTracker.h>
 #include <pxr/imaging/hd/primvarSchema.h>
 #include <pxr/imaging/hd/primvarsSchema.h>
@@ -110,11 +112,19 @@ void HdMitsubaParticleField::Sync(HdSceneDelegate* sceneDelegate,
       if (!pv || !pv.GetPrimvarValue()) {
         return;
       }
-      T value = pv.GetPrimvarValue()->GetValue(0.0f).Get<T>();
-      if (!refetch_all && value == target) {
+      // UsdImaging serves the half `*h` attributes under the float primvar
+      // names. Vt casts half arrays to float, except for quaternions.
+      VtValue value = pv.GetPrimvarValue()->GetValue(0.0f);
+      if (value.IsHolding<VtQuathArray>()) {
+        const auto& quats = value.UncheckedGet<VtQuathArray>();
+        value = VtQuatfArray(quats.cbegin(), quats.cend());
+      }
+      value.Cast<T>();
+      T typed = value.Get<T>();
+      if (!refetch_all && typed == target) {
         return;
       }
-      target = std::move(value);
+      target = std::move(typed);
       dirty_flag = true;
     };
 

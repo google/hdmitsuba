@@ -28,6 +28,16 @@ from pxr import UsdVol
 from usd_mitsuba import util
 
 
+def _get_float_or_half(prim: Usd.Prim, name: str, time: Usd.TimeCode) -> Any:
+  # Mirrors `UsdVolParticleField3DGaussianSplat::UsesFloat*` (not wrapped in
+  # Python), which UsdImaging uses: fall back to the half-precision `<name>h`
+  # attribute if the float one is unset or empty at the earliest time.
+  attr = prim.GetAttribute(name)
+  if not attr.Get(Usd.TimeCode.EarliestTime()):
+    attr = prim.GetAttribute(name + 'h')
+  return attr.Get(time)
+
+
 def convert_gaussian_splats(
     prim: Usd.Prim,
     time: Usd.TimeCode,
@@ -43,10 +53,10 @@ def convert_gaussian_splats(
   """
   usd_splats = UsdVol.ParticleField3DGaussianSplat(prim)
 
-  points = usd_splats.GetPositionsAttr().Get(time)
-  scales = usd_splats.GetScalesAttr().Get(time)
-  orientations = usd_splats.GetOrientationsAttr().Get(time)
-  opacities = usd_splats.GetOpacitiesAttr().Get(time)
+  points = _get_float_or_half(prim, UsdVol.Tokens.positions, time)
+  scales = _get_float_or_half(prim, UsdVol.Tokens.scales, time)
+  orientations = _get_float_or_half(prim, UsdVol.Tokens.orientations, time)
+  opacities = _get_float_or_half(prim, UsdVol.Tokens.opacities, time)
 
   if points is None or len(points) == 0:
     return {}
@@ -121,8 +131,8 @@ def convert_gaussian_splats(
   }
 
   # SH coeffs (optional, uniform white degree-0 fallback if missing or invalid)
-  sh_coeffs = usd_splats.GetRadianceSphericalHarmonicsCoefficientsAttr().Get(
-      time
+  sh_coeffs = _get_float_or_half(
+      prim, UsdVol.Tokens.radianceSphericalHarmonicsCoefficients, time
   )
   sh_degree = usd_splats.GetRadianceSphericalHarmonicsDegreeAttr().Get(time)
   if sh_coeffs is not None and sh_degree is not None:
