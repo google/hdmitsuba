@@ -21,10 +21,13 @@ from typing import Any
 import drjit as dr
 import mitsuba as mi
 import numpy as np
+from pxr import Gf
 from pxr import Tf
 from pxr import Usd
 from pxr import UsdVol
+from pxr import Vt
 
+from hdmitsuba import hdmitsuba_ext
 from usd_mitsuba import util
 
 
@@ -138,10 +141,15 @@ def convert_gaussian_splats(
   if sh_coeffs is not None and sh_degree is not None:
     num_coeffs = (sh_degree + 1) * (sh_degree + 1)
     if len(sh_coeffs) == num_splats * num_coeffs:
-      sh_np = np.asarray(sh_coeffs, dtype=np.float32).reshape(
-          (num_splats, num_coeffs * 3)
+      sh = hdmitsuba_ext.rotate_sh_coefficients(
+          Vt.Vec3fArray.FromNumpy(np.asarray(sh_coeffs, dtype=np.float32)),
+          sh_degree,
+          Gf.Quatf(rotation.w, rotation.x, rotation.y, rotation.z),
+          scale_factor < 0,
       )
-      mi_splats['sh_coeffs'] = mi.TensorXf(sh_np)
+      mi_splats['sh_coeffs'] = mi.TensorXf(
+          np.asarray(sh).reshape((num_splats, num_coeffs * 3))
+      )
     else:
       Tf.Warn(
           f'SH coefficients size mismatch: {len(sh_coeffs)} vs expected'

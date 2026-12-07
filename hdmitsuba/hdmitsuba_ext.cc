@@ -32,6 +32,7 @@
 #include <nanobind/stl/unordered_map.h>
 #include <nanobind/stl/vector.h>
 #include <pxr/base/gf/matrix4d.h>
+#include <pxr/base/gf/quatf.h>
 #include <pxr/base/tf/token.h>
 #include <pxr/base/vt/types.h>
 #include <pxr/base/vt/value.h>
@@ -68,6 +69,7 @@
 #include "hdmitsuba/mesh/subdivision.h"
 #include "hdmitsuba/motion.h"
 #include "hdmitsuba/prim_translator.h"
+#include "hdmitsuba/spherical_harmonics.h"
 #include "hdmitsuba/texture_cache.h"
 #include "hdmitsuba/utils.h"
 #include "nanobind/usd.h"
@@ -76,6 +78,7 @@ NANOBIND_BOOST_CASTER(pxr::VtIntArray, "Vt.IntArray");
 NANOBIND_BOOST_CASTER(pxr::VtVec3fArray, "Vt.Vec3fArray");
 NANOBIND_BOOST_CASTER(pxr::VtVec2fArray, "Vt.Vec2fArray");
 NANOBIND_BOOST_CASTER(pxr::GfMatrix4d, "Gf.Matrix4d");
+NANOBIND_BOOST_CASTER(pxr::GfQuatf, "Gf.Quatf");
 
 namespace nb = nanobind;
 PXR_NAMESPACE_USING_DIRECTIVE
@@ -498,6 +501,11 @@ NB_MODULE(hdmitsuba_ext, m) {
           }
           return out;
         });
+  m.def("rotate_sh_coefficients", &RotateShCoefficients, nb::arg("sh_coeffs"),
+        nb::arg("degree"), nb::arg("rotation"), nb::arg("reflect"),
+        "Rotates real SH coefficients (`count * (degree + 1)^2` entries) by "
+        "`rotation` in Dr.Jit's Condon-Shortley `dr::sh_eval` basis, followed "
+        "by the point reflection `d -> -d` if `reflect`.");
   m.def("translate_materialx", &TranslateMaterialX, nb::arg("prim"),
         nb::arg("time"),
         "Translates a MaterialX UsdShadeMaterial prim into a "

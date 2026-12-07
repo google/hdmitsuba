@@ -90,6 +90,7 @@
 #include "hdmitsuba/motion.h"
 #include "hdmitsuba/plugin_builder.h"
 #include "hdmitsuba/spec_types.h"
+#include "hdmitsuba/spherical_harmonics.h"
 #include "hdmitsuba/traversal.h"
 #include "hdmitsuba/utils.h"
 
@@ -2081,10 +2082,7 @@ std::pair<GfQuatf, float> DecomposeParticleFieldTransform(
 // file, so the transform has to be applied on this side.
 template <typename Storage>
 Storage PackParticleField(const ParticleFieldSpec& spec,
-                          const std::string& id_str) {
-  const auto [rotation, scale_factor] =
-      DecomposeParticleFieldTransform(spec.transform, id_str);
-
+                          const GfQuatf& rotation, float scale_factor) {
   const size_t count = spec.points.size();
   std::vector<float> packed(count * kEllipsoidStride);
   for (size_t i = 0; i < count; ++i) {
@@ -2112,17 +2110,22 @@ Storage PackParticleField(const ParticleFieldSpec& spec,
   return dr::load<Storage>(packed.data(), packed.size());
 }
 
-// SH coefficients in the plugin's flat (count, num_coeffs * 3) layout. GfVec3f
-// is three packed floats, so the prim's array is already that layout and loads
-// as-is. Without coefficients, or with a size that disagrees with the declared
+// SH coefficients in the plugin's flat (count, num_coeffs * 3) layout,
+// transformed by the prim's rotation (and reflection for a negative scale).
+// Without coefficients, or with a size that disagrees with the declared
 // degree, fall back to a uniform white DC term.
 template <typename Storage>
-Storage LoadShCoefficients(const ParticleFieldSpec& spec) {
+Storage LoadShCoefficients(const ParticleFieldSpec& spec,
+                           const GfQuatf& rotation, float scale_factor) {
   const size_t count = spec.points.size();
   if (!spec.sh_coeffs.empty()) {
     const size_t num_coeffs = (spec.sh_degree + 1) * (spec.sh_degree + 1);
     if (spec.sh_coeffs.size() == count * num_coeffs) {
-      return dr::load<Storage>(spec.sh_coeffs.cdata(), count * num_coeffs * 3);
+      return dr::load<Storage>(
+          RotateShCoefficients(spec.sh_coeffs, spec.sh_degree, rotation,
+                               scale_factor < 0.0f)
+              .cdata(),
+          count * num_coeffs * 3);
     }
     TF_WARN(
         "SH coefficients size mismatch: %zu vs expected %zu. Defaulting to "
@@ -2159,15 +2162,19 @@ MI_VARIANT mitsuba::ref<mitsuba::Shape<Float, Spectrum>> PrimTranslator<
   using FloatStorage = mitsuba::DynamicBuffer<dr::float32_array_t<Float>>;
   using TensorXf32 = dr::Tensor<FloatStorage>;
 
+  const auto [rotation, scale_factor] =
+      DecomposeParticleFieldTransform(spec.transform, id_str);
+
   mitsuba::Properties props("ellipsoidsmesh");
   props.set("extent_adaptive_clamping", true);
-  props.set("data", mitsuba::Any(TensorXf32(
-                        PackParticleField<FloatStorage>(spec, id_str),
-                        {count, kEllipsoidStride})));
+  props.set("data", mitsuba::Any(TensorXf32(PackParticleField<FloatStorage>(
+                                                spec, rotation, scale_factor),
+                                            {count, kEllipsoidStride})));
   props.set("opacities", mitsuba::Any(TensorXf32(
                              LoadOpacities<FloatStorage>(spec), {count, 1})));
 
-  FloatStorage sh_coeffs = LoadShCoefficients<FloatStorage>(spec);
+  FloatStorage sh_coeffs =
+      LoadShCoefficients<FloatStorage>(spec, rotation, scale_factor);
   const size_t sh_width = dr::width(sh_coeffs) / count;
   props.set("sh_coeffs",
             mitsuba::Any(TensorXf32(std::move(sh_coeffs), {count, sh_width})));
@@ -2195,9 +2202,13 @@ MI_VARIANT void PrimTranslator<Float, Spectrum>::UpdateParticleFieldInPlace(
   TraversalCallback cb;
   shape->traverse(&cb);
 
+  const auto [rotation, scale_factor] =
+      DecomposeParticleFieldTransform(spec.transform, id_str);
+
   std::vector<std::string> changed;
   if (spec.geometry_dirty) {
-    cb.set<FloatStorage>("data", PackParticleField<FloatStorage>(spec, id_str));
+    cb.set<FloatStorage>(
+        "data", PackParticleField<FloatStorage>(spec, rotation, scale_factor));
     changed.emplace_back("data");
   }
   if (spec.opacities_dirty) {
@@ -2211,7 +2222,8 @@ MI_VARIANT void PrimTranslator<Float, Spectrum>::UpdateParticleFieldInPlace(
     }
   }
   if (spec.sh_dirty) {
-    cb.set<FloatStorage>("sh_coeffs", LoadShCoefficients<FloatStorage>(spec));
+    cb.set<FloatStorage>("sh_coeffs", LoadShCoefficients<FloatStorage>(
+                                          spec, rotation, scale_factor));
     changed.emplace_back("sh_coeffs");
   }
 
