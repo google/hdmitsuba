@@ -195,6 +195,11 @@ void HdMitsubaImplicitSurface::Sync(HdSceneDelegate* sceneDelegate,
             return m * prototype_transform;
           }));
     }
+    if (spec.instance_transforms.empty()) {
+      RemoveFromScene(scene);
+      *dirtyBits = HdChangeTracker::Clean;
+      return;
+    }
     spec.transform = GfMatrix4d(1.0);
     if (*dirtyBits & HdChangeTracker::DirtyTransform) {
       *dirtyBits = (*dirtyBits & ~HdChangeTracker::DirtyTransform) |

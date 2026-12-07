@@ -1,0 +1,30 @@
+#usda 1.0
+(
+    subLayers = [@./implicit_surfaces.usda@]
+)
+
+# Masks the first of two instances that use different prototypes, so the
+# visible instance has to keep its own (second) prototype.
+over "root"
+{
+    over "Instancer"
+    {
+        int64[] invisibleIds = [0]
+        int[] protoIndices = [0, 1]
+        rel prototypes = [
+            </root/Instancer/Prototypes/Post>,
+            </root/Instancer/Prototypes/Ball>,
+        ]
+
+        over "Prototypes"
+        {
+            def Sphere "Ball"
+            {
+                color3f[] primvars:displayColor = [(0.1, 0.6, 0.8)]
+                double radius = 0.4
+                double3 xformOp:translate = (0, 0, 0.4)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+        }
+    }
+}

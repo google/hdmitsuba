@@ -481,3 +481,18 @@ def test_parent_edit_preserves_nested_prims():
       _render_after_parent_edit('/child'),
       atol=1e-4,
   )
+
+
+def test_nested_instancer_masked_parent_is_empty():
+  """Masking out all parent instances must hide nested child instances."""
+  stage = _create_nested_instanced_stage()
+  UsdGeom.Sphere.Define(
+      stage, '/root/ParentInstancer/ChildInstancer/ProtoCube/Sphere'
+  )
+  test_helpers.create_render_settings(stage, resolution=(64, 64))
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
+  assert engine.render()['color'][..., :3].max() > 0.1
+  parent_instancer = UsdGeom.PointInstancer.Get(stage, '/root/ParentInstancer')
+  parent_instancer.GetInvisibleIdsAttr().Set(Vt.Int64Array([0, 1]))
+  np.testing.assert_allclose(engine.render()['color'][..., :3], 0.0, atol=1e-5)
