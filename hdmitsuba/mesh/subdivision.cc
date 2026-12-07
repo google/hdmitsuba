@@ -119,6 +119,31 @@ VtArray<T> EvalSubdivisionStencil(const VtArray<T>& coarse_primvar,
   return refined_primvar;
 }
 
+template <typename T>
+std::pair<VtIntArray, VtValue> WeldFaceVaryingImpl(
+    const VtArray<T>& src, const VtIntArray& face_vertex_indices,
+    size_t num_points) {
+  const size_t n = face_vertex_indices.size();
+  VtIntArray welded(n);
+  int* out = welded.data();
+  VtArray<T> compacted;
+  // head[pt]/next[u]: per-point chains of welded value ids.
+  std::vector<int> head(num_points, -1), next;
+  for (size_t c = 0; c < n; ++c) {
+    const int pt = face_vertex_indices[c];
+    int u = head[pt];
+    while (u >= 0 && std::as_const(compacted)[u] != src[c]) u = next[u];
+    if (u < 0) {
+      u = static_cast<int>(compacted.size());
+      compacted.push_back(src[c]);
+      next.push_back(head[pt]);
+      head[pt] = u;
+    }
+    out[c] = u;
+  }
+  return {std::move(welded), VtValue(std::move(compacted))};
+}
+
 }  // namespace
 
 void SubdivisionEvaluator::Initialize(const PxOsdMeshTopology& topology,
@@ -283,6 +308,15 @@ VtValue SubdivisionEvaluator::RefinePrimvarImpl(
 
 bool SubdivisionEvaluator::CanRefine(const VtValue& value) {
   return VisitRefinableArray(value, [](const auto&) { return true; });
+}
+
+std::pair<VtIntArray, VtValue> SubdivisionEvaluator::WeldFaceVarying(
+    const VtValue& value, const VtIntArray& face_vertex_indices,
+    size_t num_points) {
+  if (value.GetArraySize() < face_vertex_indices.size()) return {{}, value};
+  return VisitRefinableArray(value, [&](const auto& src) {
+    return WeldFaceVaryingImpl(src, face_vertex_indices, num_points);
+  });
 }
 
 VtValue SubdivisionEvaluator::RefinePrimvar(const VtValue& value,

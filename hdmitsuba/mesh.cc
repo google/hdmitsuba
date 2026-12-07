@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -158,14 +159,18 @@ void HdMitsubaMesh::Sync(HdSceneDelegate* sceneDelegate,
         HdChangeTracker::DirtyTopology)) != 0) {
     refine_level = ResolveRefineLevel(sceneDelegate);
   }
-  const bool topology_dirty =
+  bool topology_dirty =
       (*dirtyBits &
        (HdChangeTracker::DirtyTopology | HdChangeTracker::DirtySubdivTags |
         HdChangeTracker::DirtyMaterialId)) != 0 ||
-      refine_level != refine_level_ ||
-      (subdiv_evaluator_.IsSubdivided() &&
-       (*dirtyBits & HdChangeTracker::DirtyPrimvar) != 0 &&
-       GetFVarIndices(sceneDelegate) != subdiv_evaluator_.FVarIndices());
+      refine_level != refine_level_;
+  SubdivisionEvaluator::FVarValuesMap fvar_values;
+  if (!topology_dirty && subdiv_evaluator_.IsSubdivided() &&
+      (*dirtyBits & HdChangeTracker::DirtyPrimvar) != 0) {
+    SubdivisionEvaluator::FVarIndicesMap indices;
+    std::tie(indices, fvar_values) = GetFVarData(sceneDelegate);
+    topology_dirty = indices != subdiv_evaluator_.FVarIndices();
+  }
   const bool primvars_dirty =
       (*dirtyBits &
        (HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyPoints |
@@ -181,7 +186,7 @@ void HdMitsubaMesh::Sync(HdSceneDelegate* sceneDelegate,
     *dirtyBits |= HdChangeTracker::DirtyTopology |
                   HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyNormals |
                   HdChangeTracker::DirtyPrimvar;
-    SyncTopology(sceneDelegate, refine_level);
+    fvar_values = SyncTopology(sceneDelegate, refine_level);
   }
 
   if (topology_dirty || primvars_dirty || scene_update_dirty) {
@@ -191,7 +196,7 @@ void HdMitsubaMesh::Sync(HdSceneDelegate* sceneDelegate,
     // refined by a stale subdivision evaluator), the (possibly animated)
     // points in O(1).
     if (num_referenced_points_ && (topology_dirty || primvars_dirty)) {
-      SyncPrimvars(sceneDelegate, *dirtyBits);
+      SyncPrimvars(sceneDelegate, *dirtyBits, fvar_values);
     }
     if (!num_referenced_points_ ||
         !GeometryProcessor::ValidatePointCount(GetId(), *num_referenced_points_,
@@ -229,18 +234,19 @@ int HdMitsubaMesh::ResolveRefineLevel(HdSceneDelegate* sceneDelegate) const {
   return GetDisplayStyle(sceneDelegate).refineLevel;
 }
 
-void HdMitsubaMesh::SyncTopology(HdSceneDelegate* sceneDelegate,
-                                 int refine_level) {
+SubdivisionEvaluator::FVarValuesMap HdMitsubaMesh::SyncTopology(
+    HdSceneDelegate* sceneDelegate, int refine_level) {
   TRACE_FUNCTION();
   refine_level_ = refine_level;
   HdMeshTopology topology =
       HdMeshTopology(GetMeshTopology(sceneDelegate), refine_level);
   num_referenced_points_ = GeometryProcessor::ValidateTopology(
       GetId(), topology.GetFaceVertexCounts(), topology.GetFaceVertexIndices());
-  if (!num_referenced_points_) return;
+  if (!num_referenced_points_) return {};
 
   geometry_.face_vertex_counts = topology.GetFaceVertexCounts();
   geometry_.face_vertex_indices = topology.GetFaceVertexIndices();
+  coarse_face_vertex_indices_ = geometry_.face_vertex_indices;
   geometry_.left_handed =
       topology.GetOrientation() == PxOsdOpenSubdivTokens->leftHanded;
   geometry_.is_smooth_surface = IsSmoothScheme(topology.GetScheme());
@@ -256,8 +262,9 @@ void HdMitsubaMesh::SyncTopology(HdSceneDelegate* sceneDelegate,
       subsets, sceneDelegate->GetMaterialId(GetId()), geometry_);
 
   SubdivisionEvaluator::FVarIndicesMap fvar_indices;
+  SubdivisionEvaluator::FVarValuesMap fvar_values;
   if (refine_level > 0 && geometry_.is_smooth_surface) {
-    fvar_indices = GetFVarIndices(sceneDelegate);
+    std::tie(fvar_indices, fvar_values) = GetFVarData(sceneDelegate);
   }
 
   topology.SetSubdivTags(GetSubdivTags(sceneDelegate));
@@ -265,6 +272,7 @@ void HdMitsubaMesh::SyncTopology(HdSceneDelegate* sceneDelegate,
   subdiv_evaluator_.Initialize(topology.GetPxOsdMeshTopology(), refine_level,
                                fvar_indices, TfToken(GetId().GetText()));
   subdiv_evaluator_.RefineTopology(geometry_);
+  return fvar_values;
 }
 
 void HdMitsubaMesh::UpdateScene(HdSceneDelegate* sceneDelegate,
@@ -386,25 +394,34 @@ HdMitsubaMesh::GetAllPrimvarDescriptors(HdSceneDelegate* sceneDelegate) {
   return primvar_descriptors;
 }
 
-SubdivisionEvaluator::FVarIndicesMap HdMitsubaMesh::GetFVarIndices(
-    HdSceneDelegate* sceneDelegate) {
+std::pair<SubdivisionEvaluator::FVarIndicesMap,
+          SubdivisionEvaluator::FVarValuesMap>
+HdMitsubaMesh::GetFVarData(HdSceneDelegate* sceneDelegate) {
   SubdivisionEvaluator::FVarIndicesMap fvar_indices;
+  SubdivisionEvaluator::FVarValuesMap fvar_values;
   for (const auto& primvar :
        GetPrimvarDescriptors(sceneDelegate, HdInterpolationFaceVarying)) {
+    // Subdivided meshes recompute their normals.
+    if (primvar.name == HdTokens->normals) continue;
     VtIntArray indices;
-    const VtValue value =
-        primvar.indexed
-            ? GetIndexedPrimvar(sceneDelegate, primvar.name, &indices)
-            : GetPrimvar(sceneDelegate, primvar.name);
+    VtValue value = primvar.indexed ? GetIndexedPrimvar(sceneDelegate,
+                                                        primvar.name, &indices)
+                                    : GetPrimvar(sceneDelegate, primvar.name);
     if (SubdivisionEvaluator::CanRefine(value)) {
+      if (indices.empty()) {
+        std::tie(indices, value) = SubdivisionEvaluator::WeldFaceVarying(
+            value, coarse_face_vertex_indices_, *num_referenced_points_);
+      }
       fvar_indices[primvar.name] = std::move(indices);
+      fvar_values[primvar.name] = std::move(value);
     }
   }
-  return fvar_indices;
+  return {std::move(fvar_indices), std::move(fvar_values)};
 }
 
-void HdMitsubaMesh::SyncPrimvars(HdSceneDelegate* sceneDelegate,
-                                 HdDirtyBits dirtyBits) {
+void HdMitsubaMesh::SyncPrimvars(
+    HdSceneDelegate* sceneDelegate, HdDirtyBits dirtyBits,
+    const SubdivisionEvaluator::FVarValuesMap& fvar_values) {
   TRACE_FUNCTION();
   TF_DEBUG(HDMITSUBA_SYNC)
       .Msg("SyncPrimvars for %s dirtyBits: %d subdivided: %d\n",
@@ -463,8 +480,7 @@ void HdMitsubaMesh::SyncPrimvars(HdSceneDelegate* sceneDelegate,
       return it->second;
     }
     if (unflattened) {
-      VtIntArray unused_indices;
-      return GetIndexedPrimvar(sceneDelegate, name, &unused_indices);
+      return fvar_values.at(name);
     }
     return GetPrimvar(sceneDelegate, name);
   };

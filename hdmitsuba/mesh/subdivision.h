@@ -15,6 +15,7 @@
 #pragma once
 
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include <absl/container/flat_hash_map.h>
@@ -45,6 +46,8 @@ class SubdivisionEvaluator {
  public:
   using FVarIndicesMap =
       absl::flat_hash_map<TfToken, VtIntArray, TfToken::HashFunctor>;
+  using FVarValuesMap =
+      absl::flat_hash_map<TfToken, VtValue, TfToken::HashFunctor>;
 
   SubdivisionEvaluator() = default;
   ~SubdivisionEvaluator() = default;
@@ -72,6 +75,15 @@ class SubdivisionEvaluator {
 
   // Returns true if `value` holds an array type that can be refined.
   static bool CanRefine(const VtValue& value);
+
+  // Welds a refinable (`CanRefine`) non-indexed face-varying primvar across
+  // corners sharing the same mesh vertex and value, returning per-corner
+  // indices and compacted values (or empty indices and `value` unchanged if
+  // `value` has fewer elements than face corners). `face_vertex_indices` must
+  // be in [0, `num_points`).
+  static std::pair<VtIntArray, VtValue> WeldFaceVarying(
+      const VtValue& value, const VtIntArray& face_vertex_indices,
+      size_t num_points);
 
   // Refines a primvar using the evaluated subdivision stencils. Returns an
   // empty value for non-constant primvars of types that cannot be refined

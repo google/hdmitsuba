@@ -795,25 +795,17 @@ def test_uv_v_flip_only_applies_to_mesh_texcoords():
   _assert_close(aovs['albedo'], np.stack([x, y, np.zeros_like(x)], axis=-1))
 
 
-# Under subdivision, indexed and flattened `faceVarying` primvars only match
-# with linear `'all'` interpolation, because smooth `faceVarying` subdivision
-# uses the index buffer to detect shared seam topology.
-@pytest.mark.parametrize(
-    'subdivision_level, fvar_interpolation',
-    [(0, 'cornersPlus1'), (2, 'all')],
-)
-def test_indexed_primvars_match_unindexed(
-    subdivision_level: int, fvar_interpolation: str
-):
+@pytest.mark.parametrize('subdivision_level', [0, 2])
+def test_indexed_primvars_match_unindexed(subdivision_level: int):
   stage = _create_stage()
   mesh = _create_grid(
       stage, resolution=2, subdivision_level=subdivision_level, bumpy=True
   )
-  mesh.CreateFaceVaryingLinearInterpolationAttr(fvar_interpolation)
 
   points = mesh.GetPointsAttr().Get()
   face_vertex_indices = list(mesh.GetFaceVertexIndicesAttr().Get())
-  vertex_uvs = [(p[0], p[1]) for p in points]
+  # Non-linear UVs so smooth subdivision differs unless corners are welded.
+  vertex_uvs = [(p[0] ** 2, p[1] ** 2) for p in points]
 
   # Left faces (0, 2) and right faces (1, 3) use distinct palette entries.
   color_palette = [(0.8, 0.2, 0.1), (0.1, 0.5, 0.8)]
@@ -822,13 +814,15 @@ def test_indexed_primvars_match_unindexed(
   _bind_material(mesh, _create_primvar_material(stage, '/Material', 'color'))
   _assert_close(_render_aovs(stage)['albedo'], (0.0, 0.0, 0.0))
 
-  # 1. Unindexed (one value per face corner).
+  # 1. Unindexed (one value per face corner), with -0.0 at a shared corner.
+  unindexed_uvs = [vertex_uvs[i] for i in face_vertex_indices]
+  unindexed_uvs[4] = (unindexed_uvs[4][0], -0.0)
   _set_primvar(
       mesh,
       'st',
       Sdf.ValueTypeNames.TexCoord2fArray,
       UsdGeom.Tokens.faceVarying,
-      [vertex_uvs[i] for i in face_vertex_indices],
+      unindexed_uvs,
   )
   _set_primvar(
       mesh,
