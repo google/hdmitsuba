@@ -16,10 +16,12 @@
 
 #include <cstddef>
 #include <optional>
+#include <utility>
 
 #include <absl/container/flat_hash_map.h>
 #include <pxr/base/tf/staticTokens.h>
 #include <pxr/base/tf/token.h>
+#include <pxr/base/vt/types.h>
 #include <pxr/imaging/hd/changeTracker.h>
 #include <pxr/imaging/hd/mesh.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
@@ -71,8 +73,11 @@ class HdMitsubaMesh final : public HdMesh {
   // optional `mitsuba:subdivision_level` override.
   int ResolveRefineLevel(HdSceneDelegate* sceneDelegate) const;
 
-  void SyncTopology(HdSceneDelegate* sceneDelegate, int refine_level);
-  void SyncPrimvars(HdSceneDelegate* sceneDelegate, HdDirtyBits dirtyBits);
+  // Returns the (welded) faceVarying values if the mesh is subdivided.
+  SubdivisionEvaluator::FVarValuesMap SyncTopology(
+      HdSceneDelegate* sceneDelegate, int refine_level);
+  void SyncPrimvars(HdSceneDelegate* sceneDelegate, HdDirtyBits dirtyBits,
+                    const SubdivisionEvaluator::FVarValuesMap& fvar_values);
   void UpdateScene(HdSceneDelegate* sceneDelegate, HdRenderParam* renderParam,
                    HdDirtyBits dirtyBits);
 
@@ -80,11 +85,15 @@ class HdMitsubaMesh final : public HdMesh {
 
   absl::flat_hash_map<TfToken, HdPrimvarDescriptor, TfToken::HashFunctor>
   GetAllPrimvarDescriptors(HdSceneDelegate* sceneDelegate);
-  SubdivisionEvaluator::FVarIndicesMap GetFVarIndices(
-      HdSceneDelegate* sceneDelegate);
+  std::pair<SubdivisionEvaluator::FVarIndicesMap,
+            SubdivisionEvaluator::FVarValuesMap>
+  GetFVarData(HdSceneDelegate* sceneDelegate);
 
   bool in_scene_ = false;
   int refine_level_ = -1;  // -1 means "not yet synced"
+  // Face vertex indices before subdivision, used to weld non-indexed
+  // faceVarying primvars.
+  VtIntArray coarse_face_vertex_indices_;
   // Number of points referenced by the face vertex indices, or std::nullopt
   // if the topology is inconsistent.
   std::optional<size_t> num_referenced_points_;

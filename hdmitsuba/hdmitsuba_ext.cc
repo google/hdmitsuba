@@ -275,8 +275,9 @@ MeshExtractionData ExtractMeshData(UsdStagePtr stage, const SdfPath& path,
         UsdInterpolationToHdInterpolation(primvar.GetInterpolation());
     VtValue value;
     if (primvar.ComputeFlattened(&value, time) && !value.IsEmpty()) {
+      // Subdivided meshes recompute their normals.
       if (interpolation == HdInterpolationFaceVarying &&
-          SubdivisionEvaluator::CanRefine(value)) {
+          name != HdTokens->normals && SubdivisionEvaluator::CanRefine(value)) {
         primvar.Get(&data.unflattened_fvar_values[name], time);
         primvar.GetIndices(&data.fvar_indices[name], time);
       }
@@ -344,9 +345,21 @@ std::vector<SubMeshOutput> ProcessMesh(
               : points_it->second.value.GetArraySize())) {
     return {};
   }
+  SubdivisionEvaluator::FVarIndicesMap fvar_indices;
+  SubdivisionEvaluator::FVarValuesMap fvar_values;
+  if (refine_level > 0 && mesh_data.is_smooth_surface) {
+    for (const auto& [token, indices] : mesh_data.fvar_indices) {
+      const VtValue& value = mesh_data.unflattened_fvar_values.at(token);
+      std::tie(fvar_indices[token], fvar_values[token]) =
+          indices.empty() ? SubdivisionEvaluator::WeldFaceVarying(
+                                value, mesh_data.face_vertex_indices,
+                                *num_referenced_points)
+                          : std::pair{indices, value};
+    }
+  }
   SubdivisionEvaluator subdiv;
-  subdiv.Initialize(mesh_data.GetTopology(), refine_level,
-                    mesh_data.fvar_indices, mesh_data.id.GetNameToken());
+  subdiv.Initialize(mesh_data.GetTopology(), refine_level, fvar_indices,
+                    mesh_data.id.GetNameToken());
   MeshGeometry geometry = mesh_data;
   if (subdiv.IsSubdivided()) {
     // Normals will be recomputed after subdivision, skip refining them here.
@@ -354,9 +367,7 @@ std::vector<SubMeshOutput> ProcessMesh(
     for (auto it = geometry.primvars.begin(); it != geometry.primvars.end();) {
       auto& [token, state] = *it;
       // FaceVarying primvars are refined on their unflattened values.
-      if (subdiv.HasFVarChannel(token)) {
-        state.value = mesh_data.unflattened_fvar_values.at(token);
-      }
+      if (subdiv.HasFVarChannel(token)) state.value = fvar_values.at(token);
       state.value =
           subdiv.RefinePrimvar(state.value, state.interpolation, token);
       if (state.value.IsEmpty()) {
