@@ -872,6 +872,24 @@ def test_eval_features() -> None:
       atol=1e-5,
   )
 
+  # Fully transparent cutout lanes report the pass-through shading frame.
+  bsdf_cutout = _compile_bsdf(
+      'ND_conductor_bsdf',
+      **_CONDUCTOR_KW,
+      normal=n_tilt,
+      opacity=(
+          'ND_extract_vector2',
+          {'in_': ('ND_texcoord_vector2', {}), 'index': 0},
+      ),
+  )
+  si_cut = mtlx.make_test_si(wi=(0.0, 0.0, 1.0), uv=([1.0, 0.0], [0.5, 0.5]))
+  feat_cut = bsdf_cutout.eval_features(si_cut)
+  assert dr.allclose(
+      feat_cut.sh_frame.n,
+      mi.Vector3f([n_tilt[0], 0.0], [n_tilt[1], 0.0], [n_tilt[2], 1.0]),
+      atol=1e-5,
+  )
+
   # Translucent reports diffuse transmission in diffuse_albedo and roughness=1.
   bsdf_tr = _compile_bsdf('ND_translucent_bsdf', color=(0.5, 0.3, 0.2))
   feat_tr = bsdf_tr.eval_features(si)

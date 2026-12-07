@@ -246,8 +246,9 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
         best_wt_w = dr::select(pick_wt, tw, best_wt_w);
       };
       auto update_rough = [&](const Float& sw, const Float& rough) {
-        spec_roughness = dr::select(sw > best_spec_w, rough, spec_roughness);
-        best_spec_w = dr::maximum(best_spec_w, sw);
+        Mask pick_spec = s.surf_active && (sw > best_spec_w);
+        spec_roughness = dr::select(pick_spec, rough, spec_roughness);
+        best_spec_w = dr::select(pick_spec, sw, best_spec_w);
       };
       for (size_t k = 0; k < leaves_.size(); ++k) {
         const Leaf& leaf = leaves_[k];
@@ -308,8 +309,11 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
             best_w = dr::maximum(best_w, sw);
           }
         }
-        sh_frame = Frame3f(si.sh_frame.to_world(f.s), si.sh_frame.to_world(f.t),
-                           si.sh_frame.to_world(f.n));
+        sh_frame = dr::select(
+            s.surf_active,
+            Frame3f(si.sh_frame.to_world(f.s), si.sh_frame.to_world(f.t),
+                    si.sh_frame.to_world(f.n)),
+            sh_frame);
       }
     }
     return {diffuse_albedo, specular_reflectance, specular_transmittance,
@@ -646,7 +650,7 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
     s.has_surface = HasSurfaceEnabled(ctx) && dr::any_or<true>(s.surf_active);
     if (!s.has_surface) return s;
 
-    eval_.EvalSurface(si, active, s.eval);
+    eval_.EvalSurface(si, s.surf_active, s.eval);
 
     // Restrict geometric-normal clamping and side checks to perturbed normals
     // so unperturbed BSDFs match built-in Mitsuba BSDFs and avoid reading
@@ -797,12 +801,6 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
     detail::LobeSample<Float> out;
     if (!s.has_surface || dr::none_or<false>(active)) return out;
     Float u1 = dr::clip(sample1, 0.0f, dr::OneMinusEpsilon<Float>);
-    if (leaves_.size() == 1) {
-      out = SampleLeaf(0, u1, sample2, s);
-      out.valid = out.valid && active;
-      out.eta = dr::select(out.valid, out.eta, 1.0f);
-      return out;
-    }
     Mask remaining = active;
     Float total_p(0.0f);
     for (const Float& p : s.leaf_prob) total_p += p;
