@@ -47,6 +47,7 @@ import usd_render
         ('skinned_mesh', Usd.TimeCode(20), True),
         ('skel_deformation', Usd.TimeCode(20), True),
         ('gaussian_splats', Usd.TimeCode.Default(), True),
+        ('gaussian_splats_half', Usd.TimeCode.Default(), True),
         ('implicit_surfaces', Usd.TimeCode.Default(), True),
         ('mitsuba_shape_overrides', Usd.TimeCode.Default(), True),
         ('visibility', Usd.TimeCode.Default(), True),
