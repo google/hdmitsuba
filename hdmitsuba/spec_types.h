@@ -99,6 +99,9 @@ struct LightSpec : public BaseSpec {
   float angle = 0.0f;
   float shaping_cone_angle = 0.0f;
   float shaping_cone_beam_width = 0.0f;
+  // Mesh lights only: whether the SceneManager divides `emission` by the
+  // world-space mesh area (other lights fold `normalize` into `emission`).
+  bool normalize = false;
   bool treat_as_point = false;
   std::string texture_file_path;
   std::string visibility;

@@ -58,6 +58,7 @@
 #include <mitsuba/render/scene.h>
 #include <mitsuba/render/sensor.h>
 #include <pxr/base/gf/half.h>
+#include <pxr/base/gf/vec3d.h>
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/base/tf/token.h>
@@ -323,6 +324,27 @@ bool HasFlipNormals(const PluginSpecNode& shape_spec) {
   auto it = shape_spec.params.find("flip_normals");
   return it != shape_spec.params.end() &&
          it->second.GetWithDefault<bool>(false);
+}
+
+double ComputeSubMeshesArea(const std::vector<SubMeshOutput>& sub_meshes) {
+  double area = 0.0;
+  for (const auto& sub_mesh : sub_meshes) {
+    const auto& points =
+        sub_mesh.primvars.at(HdTokens->points).UncheckedGet<VtVec3fArray>();
+    const VtIntArray& triangles = sub_mesh.triangles;
+    for (size_t i = 0; i < triangles.size(); i += 3) {
+      GfVec3d p0(points[triangles[i]]);
+      area += 0.5 * GfCross(GfVec3d(points[triangles[i + 1]]) - p0,
+                            GfVec3d(points[triangles[i + 2]]) - p0)
+                        .GetLength();
+    }
+  }
+  return area;
+}
+
+LightSpec NormalizeEmitter(LightSpec spec, double area) {
+  if (spec.normalize && area > 0.0) spec.emission /= static_cast<float>(area);
+  return spec;
 }
 
 }  // namespace
@@ -1426,11 +1448,14 @@ class SceneModel final : public SceneManager {
     mitsuba::ref<Sensor> mesh_sensor = nullptr;
   };
 
+  // `surface_area` is the world-space area of a mesh light, which its
+  // `inputs:normalize` divides the emission by.
   template <typename SpecType>
   EmitterSensorPair ResolveEmitterAndSensor(const SpecType& spec,
                                             const SdfPath& material_id,
                                             bool attach_sensor = true,
-                                            bool strip_emitter_ids = false) {
+                                            bool strip_emitter_ids = false,
+                                            double surface_area = 0.0) {
     PluginSpecNode stripped_emitter;
     const PluginSpecNode* emitter_override = &spec.mitsuba_emitter_spec;
     if (strip_emitter_ids && !spec.mitsuba_emitter_spec.Empty()) {
@@ -1443,7 +1468,8 @@ class SceneModel final : public SceneManager {
       if constexpr (std::is_same_v<SpecType, MeshSpec>) {
         if (spec.emitter_spec.has_value()) {
           pair.mesh_emitter = PrimTranslator::CreateAreaEmitter(
-              *spec.emitter_spec, *emitter_override);
+              NormalizeEmitter(*spec.emitter_spec, surface_area),
+              *emitter_override);
         }
       }
       if (!pair.mesh_emitter) {
@@ -1481,14 +1507,15 @@ class SceneModel final : public SceneManager {
   template <typename Map>
   void UpdateShapeEmitterAndBsdfInPlace(Shape* shape, const MeshSpec& spec,
                                         const SdfPath& material_id,
-                                        const Map& primvars,
-                                        bool is_prototype) {
+                                        const Map& primvars, bool is_prototype,
+                                        double surface_area = 0.0) {
     if (!is_prototype && spec.dirty_bits != 0 && shape->is_emitter() &&
         spec.emitter_spec.has_value()) {
       if (spec.mitsuba_emitter_spec.Empty()) {
         // Update emissive mesh radiance (and IES light frame) in-place.
-        PrimTranslator::UpdateAreaEmitterInPlace(shape->emitter(),
-                                                 *spec.emitter_spec);
+        PrimTranslator::UpdateAreaEmitterInPlace(
+            shape->emitter(),
+            NormalizeEmitter(*spec.emitter_spec, surface_area));
       } else if (spec.emitter_spec->shaping.IsActive()) {
         LightSpec frame_only = *spec.emitter_spec;
         frame_only.emission_dirty = false;
@@ -1505,6 +1532,9 @@ class SceneModel final : public SceneManager {
   void UpdateSubMeshesInPlace(const MeshSpec& spec,
                               const std::vector<SubMeshOutput>& sub_meshes,
                               std::string_view key_prefix) {
+    const double surface_area = key_prefix.empty() && spec.emitter_spec
+                                    ? ComputeSubMeshesArea(sub_meshes)
+                                    : 0.0;
     for (const auto& sub_mesh : sub_meshes) {
       std::string key = absl::StrCat(key_prefix, sub_mesh.id);
       auto it = shapes_.find(key);
@@ -1514,7 +1544,7 @@ class SceneModel final : public SceneManager {
       }
       UpdateShapeEmitterAndBsdfInPlace(it->second.get(), spec,
                                        sub_mesh.material_id, sub_mesh.primvars,
-                                       !key_prefix.empty());
+                                       !key_prefix.empty(), surface_area);
       PrimTranslator::UpdateMeshInPlace(
           it->second.get(), sub_mesh.triangles, sub_mesh.primvars,
           ResolveMeshAttributes(sub_mesh.material_id), spec.dirty_bits);
@@ -1523,33 +1553,40 @@ class SceneModel final : public SceneManager {
 
   void UpdateSubMeshesMetadataOnly(const MeshSpec& spec,
                                    std::string_view key_prefix) {
-    if (spec.geometry.material_ids.size() <= 1) {
-      std::string key = absl::StrCat(key_prefix, spec.id.GetAsString());
-      auto it = shapes_.find(key);
-      if (it == shapes_.end()) {
-        // Empty mesh (e.g. all faces marked as holes) was not emitted.
-        return;
+    // Empty meshes (e.g. all faces marked as holes) and empty material subsets
+    // were not emitted by SplitAndCompactMeshes, so their keys are missing.
+    const std::vector<SdfPath>& material_ids = spec.geometry.material_ids;
+    std::vector<std::pair<Shape*, SdfPath>> sub_meshes;
+    auto add_sub_mesh = [&](const std::string& key,
+                            const SdfPath& material_id) {
+      if (auto it = shapes_.find(key); it != shapes_.end()) {
+        sub_meshes.emplace_back(it->second.get(), material_id);
       }
-      const SdfPath& mat_id = spec.geometry.material_ids.empty()
-                                  ? SdfPath()
-                                  : spec.geometry.material_ids[0];
-      UpdateShapeEmitterAndBsdfInPlace(it->second.get(), spec, mat_id,
-                                       spec.geometry.primvars,
-                                       !key_prefix.empty());
-      return;
+    };
+    if (material_ids.size() <= 1) {
+      add_sub_mesh(absl::StrCat(key_prefix, spec.id.GetAsString()),
+                   material_ids.empty() ? SdfPath() : material_ids[0]);
+    } else {
+      for (size_t i = 0; i < material_ids.size(); ++i) {
+        add_sub_mesh(absl::StrCat(key_prefix, GeometryProcessor::MakeSubMeshId(
+                                                  spec.id, material_ids[i], i)),
+                     material_ids[i]);
+      }
     }
-    for (size_t i = 0; i < spec.geometry.material_ids.size(); ++i) {
-      std::string key = absl::StrCat(
-          key_prefix, GeometryProcessor::MakeSubMeshId(
-                          spec.id, spec.geometry.material_ids[i], i));
-      auto it = shapes_.find(key);
-      if (it == shapes_.end()) {
-        // Empty material subset was not emitted by SplitAndCompactMeshes.
-        continue;
+
+    // The geometry is unchanged, so take the world-space area from the shapes,
+    // which Mitsuba caches for emitter sampling.
+    double surface_area = 0.0;
+    if (key_prefix.empty() && spec.emitter_spec &&
+        spec.emitter_spec->normalize) {
+      for (const auto& [shape, material_id] : sub_meshes) {
+        surface_area += dr::slice(shape->surface_area());
       }
-      UpdateShapeEmitterAndBsdfInPlace(
-          it->second.get(), spec, spec.geometry.material_ids[i],
-          spec.geometry.primvars, !key_prefix.empty());
+    }
+    for (const auto& [shape, material_id] : sub_meshes) {
+      UpdateShapeEmitterAndBsdfInPlace(shape, spec, material_id,
+                                       spec.geometry.primvars,
+                                       !key_prefix.empty(), surface_area);
     }
   }
 
@@ -1723,6 +1760,9 @@ class SceneModel final : public SceneManager {
     }
     SharedShapeChildren shared =
         ExtractSharedShapeChildren(&sub_shape_spec, Shape::Variant);
+    const double surface_area = !is_prototype && spec.emitter_spec
+                                    ? ComputeSubMeshesArea(sub_meshes)
+                                    : 0.0;
     res.meshes.reserve(sub_meshes.size());
     for (size_t i = 0; i < sub_meshes.size(); ++i) {
       if (i == 1) {
@@ -1731,9 +1771,10 @@ class SceneModel final : public SceneManager {
       const auto& sub_mesh = sub_meshes[i];
       EmitterSensorPair env;
       if (!is_prototype) {
-        env = ResolveEmitterAndSensor(spec, sub_mesh.material_id,
-                                      /*attach_sensor=*/i == 0,
-                                      /*strip_emitter_ids=*/i > 0);
+        env =
+            ResolveEmitterAndSensor(spec, sub_mesh.material_id,
+                                    /*attach_sensor=*/i == 0,
+                                    /*strip_emitter_ids=*/i > 0, surface_area);
       }
       ResolvedShapeAttachments attachments = ResolveShapeAttachments(
           shared, sub_mesh.material_id, sub_mesh.primvars,
