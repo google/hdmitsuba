@@ -49,6 +49,7 @@ add_library(hdMitsuba SHARED
   scene_index_plugin.cc
   scene_manager.cc
   particle_field.cc
+  spherical_harmonics.cc
   traversal.cc
   plugin_builder.cc
   prim_translator.cc

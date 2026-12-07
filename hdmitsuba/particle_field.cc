@@ -91,7 +91,7 @@ void HdMitsubaParticleField::Sync(HdSceneDelegate* sceneDelegate,
 
   if (HdChangeTracker::IsTransformDirty(*dirtyBits, id)) {
     transform_ = GetPrimTransform(prim_source);
-    geometry_dirty = true;
+    geometry_dirty = sh_dirty = true;  // SH is baked in world space.
   }
 
   // 2. Primvars — Open the /primvars container ONCE

@@ -374,6 +374,37 @@ def test_modify_gaussian_splat_positions():
   assert not np.allclose(image, engine.render()['color'], atol=1e-2)
 
 
+def test_gaussian_splat_sh_rotation():
+  stage = test_helpers.open_test_stage('shapes/gaussian_splats.usda')
+  test_helpers.create_render_settings(stage, resolution=(64, 64), spp=16)
+  splat = UsdVol.ParticleField3DGaussianSplat.Get(
+      stage, '/World/gaussian_splats'
+  )
+  splat.GetRadianceSphericalHarmonicsDegreeAttr().Set(3)
+  sh = np.random.default_rng(0).uniform(-0.35, 0.35, (12 * 16, 3))
+  sh[::16] = [0.4, 0.3, 0.2]
+  splat.GetRadianceSphericalHarmonicsCoefficientsAttr().Set(
+      Vt.Vec3fArray.FromNumpy(sh.astype(np.float32))
+  )
+
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
+  img_ref = engine.render()['color']
+  assert img_ref[..., :3].max() > 0.1
+
+  # A rotation followed by a mirror, which also negates the odd SH bands.
+  world = UsdGeom.Xformable(stage.GetPrimAtPath('/World'))
+  world.AddRotateXYZOp().Set(Gf.Vec3f(37.0, -53.0, 29.0))
+  world.AddScaleOp().Set(Gf.Vec3f(-1.0))
+  img_rot, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_gaussian_splat_sh_rotation',
+      atol=0.02,
+      engine=engine,
+  )
+  test_helpers.robust_assert_close(img_rot, img_ref, atol=0.02)
+
+
 def test_skel_deformation_time_change():
   stage = test_helpers.open_test_stage('shapes/skel_deformation.usda')
   test_helpers.create_render_settings(stage, resolution=(128, 128))
