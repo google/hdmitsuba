@@ -1,0 +1,20 @@
+#usda 1.0
+(
+    subLayers = [@./mesh_light_api.usda@]
+)
+
+# A scaled mesh light with `inputs:normalize`, whose emission is divided by its
+# world-space area (0.6 * 2 * 0.6 * 2 = 1.44).
+over "root"
+{
+    over "MeshLight"
+    {
+        float3 xformOp:scale = (2, 2, 1)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+
+        over "MeshLight"
+        {
+            bool inputs:normalize = 1
+        }
+    }
+}

@@ -102,6 +102,7 @@ std::optional<LightSpec> GetMeshEmitterSpec(
   LightSpec spec;
   spec.id = id;
   spec.emission = GetLightBaseEmission(light);
+  spec.normalize = GetParam<bool>(light, HdLightTokens->normalize, false);
   spec.shaping = GetShapingSpec(light, id);
   // Meshes bake their transform into the vertices, so the `ies` light frame is
   // given explicitly. USD lights emit along -Z, the `ies` emitter along +Z.

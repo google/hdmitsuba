@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
+from pxr import Gf
 from pxr import Sdf
 from pxr import Usd
 from pxr import UsdGeom
@@ -89,6 +90,7 @@ def test_dome_light_corrupt_texture_falls_back_to_constant():
         'envmap_tinted',
         'mesh',
         'mesh_light_api',
+        'mesh_light_normalize',
         'mesh_light_unbound',
         'point',
         'point_non_uniform',
@@ -768,3 +770,28 @@ def test_directionalarea_emitter_scale_rebuild():
       engine=engine,
   )
   assert np.mean(image_scaled[..., :3]) > np.mean(image_initial[..., :3]) * 2.5
+
+
+def test_mesh_light_normalize():
+  """`MeshLightAPI` with `inputs:normalize` divides emission by world area."""
+  stage = test_helpers.open_test_stage('lights/mesh_light_normalize.usda')
+  test_helpers.create_render_settings(stage, resolution=(16, 16), spp=4)
+  scale = stage.GetAttributeAtPath('/root/MeshLight.xformOp:scale')
+  scale.Set(Gf.Vec3f(1.0))
+  normalize = stage.GetAttributeAtPath(
+      '/root/MeshLight/MeshLight.inputs:normalize'
+  )
+  normalize.Set(False)
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
+
+  ref_1x = engine.render()['color'][..., :3]  # 0.6x0.6 quad -> area = 0.36
+  assert ref_1x.max() > 0.1
+  normalize.Set(True)  # metadata-only toggle
+  norm_1x = engine.render()['color'][..., :3]
+  np.testing.assert_allclose(norm_1x, ref_1x / 0.36, rtol=1e-3, atol=1e-3)
+  scale.Set(Gf.Vec3f(2.0, 2.0, 1.0))  # in-place scale -> area = 1.44
+  scaled_norm = engine.render()['color'][..., :3]
+  normalize.Set(False)
+  ref_2x = engine.render()['color'][..., :3]
+  np.testing.assert_allclose(scaled_norm, ref_2x / 1.44, rtol=1e-3, atol=1e-3)

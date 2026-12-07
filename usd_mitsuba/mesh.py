@@ -247,6 +247,18 @@ def convert_mesh(
   custom_id = shape_overrides.pop('id', None)
   if len(sub_meshes) > 1:
     util.preinstantiate_shared_shape_children(shape_overrides)
+  mesh_light_area = 0.0
+  if custom_transform is None and prim.HasAPI(UsdLux.MeshLightAPI):
+    for sub in sub_meshes:
+      p = np.asarray(sub.primvars['points'], np.float64)[
+          np.asarray(sub.triangles).reshape(-1, 3)
+      ]
+      mesh_light_area += (
+          0.5
+          * np.linalg.norm(
+              np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]), axis=-1
+          ).sum()
+      )
 
   visibility = util.get_ray_visibility(prim, time)
   converted_meshes = {}
@@ -268,7 +280,11 @@ def convert_mesh(
           emitter_overrides if i == 0 else stripped_overrides
       )
       mesh_light_emitter = light.convert_mesh_light(
-          prim, time, world_transform, sub_emitter_overrides
+          prim,
+          time,
+          world_transform,
+          surface_area=mesh_light_area,
+          emitter_overrides=sub_emitter_overrides,
       )
       if mesh_light_emitter is not None:
         props['emitter'] = mesh_light_emitter

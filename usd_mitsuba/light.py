@@ -545,6 +545,7 @@ def convert_mesh_light(
     prim: Usd.Prim,
     time: Usd.TimeCode,
     world_transform: Gf.Matrix4d,
+    surface_area: float,
     emitter_overrides: dict[str, Any] | None = None,
 ) -> mi.Emitter | None:
   """Returns the emitter of a `MeshLightAPI` mesh.
@@ -553,6 +554,8 @@ def convert_mesh_light(
     prim: The USD mesh prim.
     time: The time code to evaluate attributes at.
     world_transform: The world transform of `prim`.
+    surface_area: Total world-space surface area of the mesh, used when
+      `inputs:normalize` is enabled.
     emitter_overrides: Optional `mitsuba:emitter:*` overrides from the shape.
 
   Returns:
@@ -562,6 +565,8 @@ def convert_mesh_light(
   if not prim.HasAPI(UsdLux.MeshLightAPI):
     return None
   color, intensity = _base_emission(prim, time)
+  if UsdLux.LightAPI(prim).GetNormalizeAttr().Get(time) and surface_area > 0.0:
+    intensity /= surface_area
   # Meshes bake their transform into the vertices, so the IES light frame
   # (USD lights emit along -Z) must be given explicitly.
   return mi.load_dict(
