@@ -15,9 +15,11 @@
 #include "hdmitsuba/mesh/geometry_processor.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -26,6 +28,7 @@
 #include <vector>
 
 #include <absl/container/flat_hash_map.h>
+#include <absl/container/inlined_vector.h>
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_replace.h>
 #include <absl/time/clock.h>
@@ -33,9 +36,10 @@
 #include <absl/types/span.h>
 #include <drjit/math.h>
 #include <pxr/base/gf/matrix4d.h>
+#include <pxr/base/gf/vec2d.h>
 #include <pxr/base/gf/vec2f.h>
+#include <pxr/base/gf/vec3d.h>
 #include <pxr/base/gf/vec3f.h>
-#include <pxr/base/gf/vec3i.h>
 #include <pxr/base/gf/vec4f.h>
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/base/tf/token.h>
@@ -134,6 +138,74 @@ VtValue GatherVertices(const VtArray<T>& src,
   return VtValue(std::move(out));
 }
 
+double Cross2D(const GfVec2d& a, const GfVec2d& b, const GfVec2d& c) {
+  return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+}
+
+// Triangulates a concave polygon (count > 4) via 2D ear-clipping. Returns false
+// if degenerate or convex (caller should use fan triangulation).
+template <typename EmitTri>
+bool EarClipPolygon(absl::Span<const GfVec3f> points,
+                    absl::Span<const int> verts, EmitTri&& emit_tri) {
+  const int count = static_cast<int>(verts.size());
+  GfVec3d p0(points[verts[0]]), normal(0.0);
+  for (int i = 1; i + 1 < count; ++i) {
+    normal += GfCross(GfVec3d(points[verts[i]]) - p0,
+                      GfVec3d(points[verts[i + 1]]) - p0);
+  }
+  if (!(normal.GetLengthSq() > 0.0)) return false;
+
+  // Drop the dominant normal axis so the 2D projection is counter-clockwise.
+  int drop = std::abs(normal[1]) > std::abs(normal[0]) ? 1 : 0;
+  if (std::abs(normal[2]) > std::abs(normal[drop])) drop = 2;
+  int u = (drop + 1) % 3, v = (drop + 2) % 3;
+  if (normal[drop] < 0.0) std::swap(u, v);
+
+  absl::InlinedVector<GfVec2d, 8> pts_2d(count);
+  for (int i = 0; i < count; ++i) {
+    pts_2d[i] = GfVec2d(points[verts[i]][u], points[verts[i]][v]);
+  }
+  bool convex = true;
+  for (int i = 0; i < count && convex; ++i) {
+    convex = Cross2D(pts_2d[(i + count - 1) % count], pts_2d[i],
+                     pts_2d[(i + 1) % count]) >= 0.0;
+  }
+  if (convex) return false;
+
+  absl::InlinedVector<int, 8> ring(count);
+  std::iota(ring.begin(), ring.end(), 0);
+  // Resume the ear search next to the last clip, which keeps typical inputs at
+  // O(n^2) instead of rescanning the ring from the start.
+  int start = 0;
+  while (ring.size() > 3) {
+    int m = static_cast<int>(ring.size()), clip = -1, fallback = -1;
+    for (int k = 0; k < m; ++k) {
+      int i = (start + k) % m;
+      const GfVec2d &a = pts_2d[ring[(i + m - 1) % m]], &b = pts_2d[ring[i]],
+                    &c = pts_2d[ring[(i + 1) % m]];
+      double area2 = Cross2D(a, b, c);
+      if (area2 <= 0.0) continue;
+      if (fallback < 0) fallback = i;
+      double tol = 1e-12 * area2;
+      if (std::none_of(ring.begin(), ring.end(), [&](int idx) {
+            const GfVec2d& p = pts_2d[idx];
+            return p != a && p != b && p != c && Cross2D(a, b, p) >= -tol &&
+                   Cross2D(b, c, p) >= -tol && Cross2D(c, a, p) >= -tol;
+          })) {
+        clip = i;
+        break;
+      }
+    }
+    if (clip < 0) clip = std::max(fallback, 0);
+    emit_tri(verts[ring[(clip + m - 1) % m]], verts[ring[clip]],
+             verts[ring[(clip + 1) % m]]);
+    ring.erase(ring.begin() + clip);
+    start = std::max(clip - 1, 0);
+  }
+  emit_tri(verts[ring[0]], verts[ring[1]], verts[ring[2]]);
+  return true;
+}
+
 }  // namespace
 
 std::vector<bool> GeometryProcessor::HoleMask(
@@ -148,8 +220,9 @@ std::vector<bool> GeometryProcessor::HoleMask(
 }
 
 std::pair<VtIntArray, VtIntArray> GeometryProcessor::TriangulateWithFaceMapping(
-    const VtIntArray& face_vertex_counts, const VtIntArray& face_vertex_indices,
-    bool left_handed, absl::Span<const int> hole_indices) {
+    absl::Span<const GfVec3f> points, const VtIntArray& face_vertex_counts,
+    const VtIntArray& face_vertex_indices, bool left_handed,
+    absl::Span<const int> hole_indices) {
   TRACE_FUNCTION();
   const int num_faces = static_cast<int>(face_vertex_counts.size());
   const std::vector<bool> is_hole = HoleMask(num_faces, hole_indices);
@@ -166,23 +239,36 @@ std::pair<VtIntArray, VtIntArray> GeometryProcessor::TriangulateWithFaceMapping(
   int* tri_ptr = triangles.data();
   int* param_ptr = primitive_params.data();
 
-  int index = 0;
+  const int* verts = face_vertex_indices.cdata();
   int tri_idx = 0;
   for (int face_idx = 0; face_idx < num_faces; ++face_idx) {
     const int count = face_vertex_counts[face_idx];
     if (num_triangles(face_idx) > 0) {
-      const int v0 = face_vertex_indices[index];
-      for (int i = 0; i < count - 2; ++i) {
+      auto emit_tri = [&](int v0, int v1, int v2) {
         tri_ptr[tri_idx * 3 + 0] = v0;
-        tri_ptr[tri_idx * 3 + 1] =
-            face_vertex_indices[index + i + (left_handed ? 2 : 1)];
-        tri_ptr[tri_idx * 3 + 2] =
-            face_vertex_indices[index + i + (left_handed ? 1 : 2)];
-        param_ptr[tri_idx] = face_idx;
-        ++tri_idx;
+        tri_ptr[tri_idx * 3 + 1] = left_handed ? v2 : v1;
+        tri_ptr[tri_idx * 3 + 2] = left_handed ? v1 : v2;
+        param_ptr[tri_idx++] = face_idx;
+      };
+      if (count == 4) {
+        // A quad has at most one reflex vertex, so one of its diagonals always
+        // splits it. Use 0-2 unless triangles (0, 1, 2) and (0, 2, 3) face
+        // opposite ways, i.e. vertex 1 or 3 is reflex.
+        GfVec3f p0 = points[verts[0]], d = points[verts[2]] - p0;
+        bool flip = GfDot(GfCross(points[verts[1]] - p0, d),
+                          GfCross(d, points[verts[3]] - p0)) < 0.0f;
+        int o = flip ? 1 : 0;
+        emit_tri(verts[o], verts[o + 1], verts[o + 2]);
+        emit_tri(verts[o], verts[o + 2], verts[(o + 3) % 4]);
+      } else if (count == 3 ||
+                 !EarClipPolygon(points, absl::MakeConstSpan(verts, count),
+                                 emit_tri)) {
+        for (int i = 1; i + 1 < count; ++i) {
+          emit_tri(verts[0], verts[i], verts[i + 1]);
+        }
       }
     }
-    index += count;
+    verts += count;
   }
   return {std::move(triangles), std::move(primitive_params)};
 }
@@ -192,30 +278,21 @@ VtVec3fArray GeometryProcessor::ComputeNormals(
     const VtIntArray& face_vertex_indices, bool left_handed,
     absl::Span<const int> hole_indices) {
   TRACE_FUNCTION();
-  const int num_faces = static_cast<int>(face_vertex_counts.size());
-  const std::vector<bool> is_hole = HoleMask(num_faces, hole_indices);
+  const auto [triangles, _] = TriangulateWithFaceMapping(
+      points, face_vertex_counts, face_vertex_indices, left_handed,
+      hole_indices);
   VtVec3fArray normals(points.size(), GfVec3f(0.0f, 0.0f, 0.0f));
   GfVec3f* normals_ptr = normals.data();
-  int index = 0;
-  for (int face_idx = 0; face_idx < num_faces; ++face_idx) {
-    const int count = face_vertex_counts[face_idx];
-    if (!is_hole[face_idx]) {
-      for (int i = 0; i + 2 < count; ++i) {
-        GfVec3i face(face_vertex_indices[index],
-                     face_vertex_indices[index + i + 1],
-                     face_vertex_indices[index + i + 2]);
-        GfVec3f p[3] = {points[face[0]], points[face[1]], points[face[2]]};
-        GfVec3f face_normal = GfCross(p[1] - p[0], p[2] - p[0]).GetNormalized();
-        if (left_handed) face_normal = -face_normal;
-        for (int j = 0; j < 3; ++j) {
-          GfVec3f d0 = (p[(j + 1) % 3] - p[j]).GetNormalized();
-          GfVec3f d1 = (p[(j + 2) % 3] - p[j]).GetNormalized();
-          float face_angle = drjit::safe_acos(GfDot(d0, d1));
-          normals_ptr[face[j]] += face_normal * face_angle;
-        }
-      }
+  for (size_t t = 0; t + 2 < triangles.size(); t += 3) {
+    int face[3] = {triangles[t], triangles[t + 1], triangles[t + 2]};
+    GfVec3f p[3] = {points[face[0]], points[face[1]], points[face[2]]};
+    GfVec3f face_normal = GfCross(p[1] - p[0], p[2] - p[0]).GetNormalized();
+    for (int j = 0; j < 3; ++j) {
+      GfVec3f d0 = (p[(j + 1) % 3] - p[j]).GetNormalized();
+      GfVec3f d1 = (p[(j + 2) % 3] - p[j]).GetNormalized();
+      float face_angle = drjit::safe_acos(GfDot(d0, d1));
+      normals_ptr[face[j]] += face_normal * face_angle;
     }
-    index += count;
   }
   for (GfVec3f& n : normals) {
     n.Normalize();
@@ -564,16 +641,21 @@ std::vector<SubMeshOutput> GeometryProcessor::SplitAndCompactMeshes(
     VtIntArray submesh_triangles(src_indices.size());
     int* sub_tri_ptr = submesh_triangles.data();
 
-    // Compact the triangles and record unique source vertex indices.
-    for (size_t k = 0; k < src_indices.size(); ++k) {
-      const int vertex_index = src_indices[k];
-      int mapped = old_to_new_vertex_map[vertex_index];
-      if (mapped < 0) {
-        mapped = static_cast<int>(unique_old_vertices.size());
-        old_to_new_vertex_map[vertex_index] = mapped;
+    // Record the unique source vertices in their source order, so that the
+    // compacted vertex layout does not depend on the (point-dependent)
+    // triangulation, then compact the triangles.
+    for (const int vertex_index : src_indices) {
+      if (old_to_new_vertex_map[vertex_index] < 0) {
+        old_to_new_vertex_map[vertex_index] = 0;
         unique_old_vertices.push_back(vertex_index);
       }
-      sub_tri_ptr[k] = mapped;
+    }
+    std::sort(unique_old_vertices.begin(), unique_old_vertices.end());
+    for (size_t k = 0; k < unique_old_vertices.size(); ++k) {
+      old_to_new_vertex_map[unique_old_vertices[k]] = static_cast<int>(k);
+    }
+    for (size_t k = 0; k < src_indices.size(); ++k) {
+      sub_tri_ptr[k] = old_to_new_vertex_map[src_indices[k]];
     }
 
     for (int old_v : unique_old_vertices) {

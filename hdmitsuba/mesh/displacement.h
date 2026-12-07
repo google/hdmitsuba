@@ -226,9 +226,6 @@ void ApplyDisplacement(const SdfPath& mesh_id, const MeshGeometry& mesh,
               uv_buf = dr::load<FloatBuffer>(target_uvs.data(), n_targets * 2);
   FloatBuffer tan_buf, world_tan_buf, uv_sign_buf;
   if (build_tangent_mesh) {
-    auto [triangles, _] = GeometryProcessor::TriangulateWithFaceMapping(
-        mesh_face_counts, mesh_face_vertices, mesh.left_handed);
-    if (triangles.empty()) return;
     const size_t n_mesh = mesh_vertices.size();
     std::vector<GfVec3f> mesh_positions(n_mesh), mesh_normals(n_mesh);
     std::vector<GfVec2f> mesh_uvs(n_mesh);
@@ -238,6 +235,9 @@ void ApplyDisplacement(const SdfPath& mesh_id, const MeshGeometry& mesh,
       mesh_normals[i] = normals[p].GetNormalized();
       mesh_uvs[i] = st[mesh_vertices[i]];
     }
+    auto [triangles, _] = GeometryProcessor::TriangulateWithFaceMapping(
+        mesh_positions, mesh_face_counts, mesh_face_vertices, mesh.left_handed);
+    if (triangles.empty()) return;
     mitsuba::ref<Mesh> tangent_mesh = new Mesh(
         mesh_id.GetString(),
         TensorXu32(dr::load<IndexBuffer>(triangles.data(), triangles.size()),
@@ -552,10 +552,12 @@ std::vector<SubMeshOutput> RunGeometryPipeline(
   // submeshes. A mirroring transform flips the winding of the polygons.
   ExpandedMesh expanded = GeometryProcessor::ExpandPrimData(
       counts, indices, points.size(), primvars);
+  if (expanded.vertex_points.empty()) return {};
   GeometryProcessor::TransformPrimvars(expanded.primvars, transform);
   auto [triangles, primitive_params] =
       GeometryProcessor::TriangulateWithFaceMapping(
-          counts, expanded.face_vertices,
+          expanded.primvars.at(kPoints).UncheckedGet<VtVec3fArray>(), counts,
+          expanded.face_vertices,
           mesh.left_handed ^ (transform.GetDeterminant() < 0.0),
           mesh.hole_indices);
   return GeometryProcessor::SplitAndCompactMeshes(

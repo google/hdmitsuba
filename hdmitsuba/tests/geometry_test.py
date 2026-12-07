@@ -547,6 +547,23 @@ def test_point_instancer_purpose(
     assert (hydra['depth'][_HALF, col] > 0.0) == (resolved in expected)
 
 
+def test_points_edit_retriangulates_concave_quad():
+  """Points-only edits that move the reflex vertex of a quad re-triangulate."""
+  stage = _create_stage()
+  mesh = UsdGeom.Mesh.Define(stage, '/Mesh')
+  mesh.CreateFaceVertexCountsAttr([4])
+  mesh.CreateFaceVertexIndicesAttr([0, 1, 2, 3])
+  mesh.CreatePointsAttr(
+      [(0.9, 0.1, 0), (0.4, 0.4, 0), (0.1, 0.9, 0), (0.1, 0.1, 0)]
+  )
+  _set_subdivision_level(mesh, 0)
+  _render_aovs(stage)  # Vertex 1 is reflex: split along the 1-3 diagonal.
+  mesh.GetPointsAttr().Set(
+      [(0.1, 0.1, 0), (0.9, 0.1, 0), (0.4, 0.4, 0), (0.1, 0.9, 0)]
+  )
+  _render_aovs(stage)  # Vertex 2 is reflex: split along the 0-2 diagonal.
+
+
 @pytest.mark.parametrize('subdivision_level', [0, 2])
 def test_invalid_topology(subdivision_level: int):
   """Meshes with inconsistent topologies are skipped, and shown once fixed."""

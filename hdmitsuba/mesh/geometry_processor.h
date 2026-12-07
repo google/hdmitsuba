@@ -22,6 +22,7 @@
 
 #include <absl/types/span.h>
 #include <pxr/base/gf/matrix4d.h>
+#include <pxr/base/gf/vec3f.h>
 #include <pxr/base/tf/token.h>
 #include <pxr/base/vt/array.h>
 #include <pxr/base/vt/types.h>
@@ -115,9 +116,10 @@ class GeometryProcessor {
   // Triangulates a mesh topology and returns the triangle indices and primitive
   // parameters mapping each triangle to its parent polygon index. Triangles are
   // always wound counter-clockwise (right-handed), so the winding of
-  // `left_handed` polygons is reversed. The faces `hole_indices` are skipped.
+  // `left_handed` polygons is reversed. Concave polygons are triangulated with
+  // 2D ear-clipping using `points`. The faces `hole_indices` are skipped.
   static std::pair<VtIntArray, VtIntArray> TriangulateWithFaceMapping(
-      const VtIntArray& face_vertex_counts,
+      absl::Span<const GfVec3f> points, const VtIntArray& face_vertex_counts,
       const VtIntArray& face_vertex_indices, bool left_handed,
       absl::Span<const int> hole_indices = {});
 

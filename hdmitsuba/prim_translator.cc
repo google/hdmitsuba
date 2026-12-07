@@ -1889,14 +1889,13 @@ MI_VARIANT void PrimTranslator<Float, Spectrum>::UpdateMeshInPlace(
         HdChangeTracker::DirtyNormals)) != 0 ||
       vertex_count != mesh->vertex_count() || face_count != mesh->face_count();
 
-  std::vector<std::string> keys = {"positions"};
+  // The faces are always uploaded, as the triangulation of concave polygons
+  // depends on the points.
+  std::vector<std::string> keys = {"positions", "faces"};
   cb.set<TensorXf32>("positions", LoadFloatTensor<Mesh>(points_array.cdata(),
                                                         vertex_count, 3));
-  if (update_topology_and_uvs) {
-    cb.set<TensorXu32>("faces",
-                       LoadFaceTensor<Mesh>(face_indices.cdata(), face_count));
-    keys.push_back("faces");
-  }
+  cb.set<TensorXu32>("faces",
+                     LoadFaceTensor<Mesh>(face_indices.cdata(), face_count));
 
   auto normals_it = primvars.find(HdTokens->normals);
   if (normals_it != primvars.end() && mesh->has_normals()) {
