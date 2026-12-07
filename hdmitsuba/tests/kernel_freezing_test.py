@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import drjit as dr
+import mitsuba as mi
 import numpy as np
 from pxr import Sdf
 from pxr import Usd
@@ -402,3 +403,114 @@ def test_kernel_freezing_camera_fast_path() -> None:
     return frames
 
   _check_frozen_sequence(run_sequence)
+
+
+def test_kernel_freezing_python_plugin_jit_state() -> None:
+  """Tests freezing a Python plugin holding JIT state in __dict__."""
+
+  class LutTintIntegrator(mi.SamplingIntegrator):
+
+    def __init__(self, props: mi.Properties):
+      super().__init__(props)
+      lut = np.array([[0.2], [0.5], [0.8], [1.0]], dtype=np.float32)
+      self.lut = mi.Texture1f(mi.TensorXf(lut))
+      self.gain = dr.opaque(mi.Float, 0.75)
+
+    def sample(self, scene, sampler, ray, medium=None, active=True):
+      si = scene.ray_intersect(ray, active)
+      valid = active & si.is_valid()
+      coord = mi.Point1f(dr.clip(0.5 * (ray.d.x + 1.0), 0.0, 1.0))
+      tint = self.lut.eval_cubic(coord, active)[0] * self.gain
+      jitter = 0.8 + 0.4 * sampler.next_1d(active)
+      color = dr.select(valid, tint * jitter, 0.1 * jitter)
+      return mi.Spectrum(color), valid
+
+  plugin_name = 'test_kernel_freezing_lut_tint'
+  mi.register_integrator(plugin_name, LutTintIntegrator)
+
+  def run_sequence(freeze_enabled: bool) -> list[np.ndarray]:
+    _, engine = _create_engine(
+        freeze_enabled=freeze_enabled,
+        overrides={
+            'enableInteractive': True,
+            'mitsuba:integrator:type': plugin_name,
+            'mitsuba:sampler:sample_count': 4,
+            'mitsuba:interactive_samples_per_pass': 1,
+        },
+    )
+    return [
+        _render_outputs(engine, expect_replay=freeze_enabled and i >= 2)[
+            'color'
+        ]
+        for i in range(4)
+    ]
+
+  _check_frozen_sequence(run_sequence)
+
+
+def test_kernel_freezing_python_plugin_replay_and_refs() -> None:
+  """Tests JIT mutation replay, cycles, cached scene refs, and C++ wrappers."""
+  instances = []
+  captured_scene = []
+
+  class ConfigurableIntegrator(mi.SamplingIntegrator):
+
+    def __init__(self, props: mi.Properties):
+      super().__init__(props)
+      self.gain = dr.opaque(mi.Float, 0.4)
+      self.cycle: dict[str, object] = {}
+      self.cycle['self'] = self.cycle
+      instances.append(self)
+
+    def sample(self, scene, sampler, ray, medium=None, active=True):
+      del sampler, ray, medium
+      if not captured_scene:
+        captured_scene.append(scene)
+      return mi.Spectrum(self.gain), active
+
+  plugin_name = 'test_kernel_freezing_configurable'
+  mi.register_integrator(plugin_name, ConfigurableIntegrator)
+  stage, engine = _create_engine(
+      freeze_enabled=True,
+      overrides={
+          'mitsuba:integrator:type': plugin_name,
+          'mitsuba:sampler:sample_count': 1,
+      },
+  )
+  translate_op = UsdGeom.Xformable(
+      UsdGeom.Camera.Get(stage, '/camera')
+  ).GetOrderedXformOps()[0]
+  step = 0
+
+  def render_step(expect_replay: bool = False) -> np.ndarray:
+    nonlocal step
+    step += 1
+    translate_op.Set((0.1 * step, 2.0, 5.0))
+    return _render_outputs(engine, expect_replay=expect_replay)['color'][
+        ..., :3
+    ]
+
+  render_step()  # Warm-up (makes initial camera transform opaque).
+  base = render_step()  # Records frozen kernel.
+  integrator = instances[-1]
+  np.testing.assert_allclose(base, 0.4, atol=1e-4)
+
+  # Wrapping plain C++ scene objects in Python must not invalidate the cache.
+  wrapped_cpp_objects = [
+      captured_scene[0].shapes()[0],
+      captured_scene[0].sensors()[0].film(),
+  ]
+  np.testing.assert_allclose(render_step(expect_replay=True), base, atol=1e-4)
+  del wrapped_cpp_objects
+
+  # Mutating a JIT attribute replays and picks up the updated buffer value.
+  integrator.gain = dr.opaque(mi.Float, 0.8)
+  np.testing.assert_allclose(render_step(expect_replay=True), 0.8, atol=1e-4)
+
+  # Caching scene/sensor/film on self deduplicates against C++ traversal
+  # (including skipping Film::m_storage) and replays on subsequent passes.
+  integrator.cached_scene = captured_scene[0]
+  integrator.cached_sensor = captured_scene[0].sensors()[0]
+  integrator.cached_film = integrator.cached_sensor.film()
+  render_step()
+  np.testing.assert_allclose(render_step(expect_replay=True), 0.8, atol=1e-4)
