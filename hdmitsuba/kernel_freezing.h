@@ -20,7 +20,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <typeinfo>
@@ -45,6 +47,13 @@
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/pxr.h>
 
+#ifdef PXR_PYTHON_SUPPORT_ENABLED
+#include <pxr/base/tf/pyExceptionState.h>
+#include <pxr/base/tf/pyLock.h>
+#include <pxr/base/tf/pySafePython.h>
+#include <pxr/base/tf/pyUtils.h>
+#endif
+
 #include "hdmitsuba/debug_codes.h"
 
 PXR_NAMESPACE_OPEN_SCOPE
@@ -65,6 +74,184 @@ struct JitInputs {
   }
 };
 
+#ifdef PXR_PYTHON_SUPPORT_ENABLED
+namespace detail {
+
+inline constexpr uint32_t kSkippedPythonObjectId =
+    std::numeric_limits<uint32_t>::max();
+
+struct PyRef {
+  PyObject* ptr = nullptr;
+  PyRef() = default;
+  explicit PyRef(PyObject* object) : ptr(object) {}
+  ~PyRef() { Py_XDECREF(ptr); }
+  PyRef(const PyRef&) = delete;
+  PyRef& operator=(const PyRef&) = delete;
+  PyRef& operator=(PyRef&& other) noexcept {
+    Py_XDECREF(std::exchange(ptr, std::exchange(other.ptr, nullptr)));
+    return *this;
+  }
+};
+
+[[noreturn]] inline void ThrowPythonError() {
+  throw std::runtime_error(TfPyExceptionState::Fetch().GetExceptionString());
+}
+
+inline PyRef CheckPy(PyObject* object) {
+  if (!object) {
+    ThrowPythonError();
+  }
+  return PyRef(object);
+}
+
+// Mirrors nanobind's `inst_dict()` gate so plain C++ `mitsuba::Object` wrappers
+// (which lack an instance dict) skip GIL acquisition, attribute lookup, and
+// layout bytes entirely.
+inline bool HasInstanceDict(PyObject* python_object) {
+  PyTypeObject* type = Py_TYPE(python_object);
+  bool has_dict = type->tp_dictoffset != 0;
+#if PY_VERSION_HEX >= 0x030B0000 && PY_VERSION_HEX < 0x030C0000
+  has_dict |= (type->tp_flags & Py_TPFLAGS_MANAGED_DICT) != 0;
+#endif
+  return has_dict;
+}
+
+inline PyRef ImportPythonAttr(const char* module_name, const char* attr_name) {
+  PyRef module = CheckPy(PyImport_ImportModule(module_name));
+  return CheckPy(PyObject_GetAttrString(module.ptr, attr_name));
+}
+
+template <typename CollectFn>
+void CollectPythonDicts(
+    const std::vector<std::pair<uint32_t, PyObject*>>& python_objects,
+    const absl::flat_hash_map<PyObject*, uint32_t>& visited_cpp_py,
+    uint8_t outer_tag, JitInputs* inputs, CollectFn collect_fn) {
+  enum class PyTag : uint8_t {
+    kEmptyDict,
+    kSkippedObject,
+    kCppObjectRef,
+    kContainerRef,
+    kTuple,
+    kList,
+    kDict,
+    kLeaf,
+  };
+  absl::flat_hash_map<PyObject*, uint32_t> visited_containers;
+  PyRef collect_indices;
+  PyRef freeze_role;
+
+  auto enter_container = [&](PyObject* value) {
+    auto [it, inserted] = visited_containers.try_emplace(
+        value, static_cast<uint32_t>(visited_containers.size()));
+    if (!inserted) {
+      inputs->Append(PyTag::kContainerRef);
+      inputs->Append(it->second);
+      return false;
+    }
+    return true;
+  };
+
+  auto visit = [&](auto&& self, PyObject* value) -> void {
+    if (auto it = visited_cpp_py.find(value); it != visited_cpp_py.end()) {
+      if (it->second == kSkippedPythonObjectId) {
+        inputs->Append(PyTag::kSkippedObject);
+      } else {
+        inputs->Append(PyTag::kCppObjectRef);
+        inputs->Append(it->second);
+      }
+      return;
+    }
+    if (value == Py_None || PyBool_Check(value) || PyLong_CheckExact(value) ||
+        PyFloat_CheckExact(value) || PyUnicode_CheckExact(value) ||
+        PyType_Check(value)) {
+      return;
+    }
+    if (PyTuple_CheckExact(value)) {
+      const Py_ssize_t count = PyTuple_GET_SIZE(value);
+      inputs->Append(PyTag::kTuple);
+      inputs->Append(static_cast<int64_t>(count));
+      for (Py_ssize_t i = 0; i < count; ++i) {
+        self(self, PyTuple_GET_ITEM(value, i));
+      }
+      return;
+    }
+    if (PyList_CheckExact(value)) {
+      if (!enter_container(value)) {
+        return;
+      }
+      const Py_ssize_t count = PyList_GET_SIZE(value);
+      inputs->Append(PyTag::kList);
+      inputs->Append(static_cast<int64_t>(count));
+      for (Py_ssize_t i = 0; i < count; ++i) {
+        self(self, PyList_GET_ITEM(value, i));
+      }
+      return;
+    }
+    if (PyDict_CheckExact(value)) {
+      if (!enter_container(value)) {
+        return;
+      }
+      PyRef values = CheckPy(PyDict_Values(value));
+      const Py_ssize_t count = PyList_GET_SIZE(values.ptr);
+      inputs->Append(PyTag::kDict);
+      inputs->Append(static_cast<int64_t>(count));
+      for (Py_ssize_t i = 0; i < count; ++i) {
+        self(self, PyList_GET_ITEM(values.ptr, i));
+      }
+      return;
+    }
+    if (!collect_indices.ptr) {
+      collect_indices = ImportPythonAttr("drjit.detail", "collect_indices");
+      PyRef traverse_role = ImportPythonAttr("drjit.detail", "TraverseRole");
+      freeze_role =
+          CheckPy(PyObject_GetAttrString(traverse_role.ptr, "Freeze"));
+    }
+    // Uses Dr.Jit's internal `collect_indices` helper, which returns flat JIT
+    // indices only (no Python scalar values, dict keys, tensor shapes, or
+    // `DR_TRAVERSE_STATE` on `TraversableBase` instances reachable solely from
+    // Python `__dict__`, such as `drjit::Texture` filter/wrap flags); mutating
+    // such state in place requires `FrozenRender::Clear()`.
+    PyRef indices = CheckPy(PyObject_CallFunctionObjArgs(
+        collect_indices.ptr, value, freeze_role.ptr, nullptr));
+    if (!PyList_Check(indices.ptr)) {
+      throw std::runtime_error(
+          "drjit.detail.collect_indices() did not return a list");
+    }
+    const Py_ssize_t count = PyList_GET_SIZE(indices.ptr);
+    if (count == 0) {
+      return;
+    }
+    inputs->Append(PyTag::kLeaf);
+    inputs->Append(static_cast<int64_t>(count));
+    for (Py_ssize_t i = 0; i < count; ++i) {
+      const unsigned long long index =
+          PyLong_AsUnsignedLongLong(PyList_GET_ITEM(indices.ptr, i));
+      if (index == std::numeric_limits<unsigned long long>::max() &&
+          PyErr_Occurred()) {
+        ThrowPythonError();
+      }
+      collect_fn(static_cast<uint64_t>(index));
+    }
+  };
+
+  for (auto [object_id, python_object] : python_objects) {
+    inputs->Append(outer_tag);
+    inputs->Append(object_id);
+    inputs->Append(Py_TYPE(python_object));
+    PyRef python_dict =
+        CheckPy(PyObject_GetAttrString(python_object, "__dict__"));
+    if (PyDict_CheckExact(python_dict.ptr) &&
+        PyDict_Size(python_dict.ptr) > 0) {
+      visit(visit, python_dict.ptr);
+    } else {
+      inputs->Append(PyTag::kEmptyDict);
+    }
+  }
+}
+
+}  // namespace detail
+#endif
+
 // Gathers all JIT variables from the scene, sensor, and integrator.
 template <typename Float, typename Spectrum>
 JitInputs GatherAllJitInputs(mitsuba::Scene<Float, Spectrum>* scene,
@@ -82,6 +269,7 @@ JitInputs GatherAllJitInputs(mitsuba::Scene<Float, Spectrum>* scene,
       kEmptyLeaf,
       kLiteralLeaf,
       kSlotLeaf,
+      kPythonDict,
     };
 
     struct VarMeta {
@@ -97,6 +285,10 @@ JitInputs GatherAllJitInputs(mitsuba::Scene<Float, Spectrum>* scene,
       std::vector<VarMeta> var_metas;
       bool any_scheduled = false;
       const dr::TraverseVisitor* visitor;
+#ifdef PXR_PYTHON_SUPPORT_ENABLED
+      absl::flat_hash_map<PyObject*, uint32_t> visited_cpp_py;
+      std::vector<std::pair<uint32_t, PyObject*>> python_objects;
+#endif
     };
 
     auto collect_cb = [](void* p, uint64_t index_combined, const char*,
@@ -139,6 +331,15 @@ JitInputs GatherAllJitInputs(mitsuba::Scene<Float, Spectrum>* scene,
         state->inputs->Append(Tag::kNullObject);
         return;
       }
+      auto skip_object = [&]() {
+#ifdef PXR_PYTHON_SUPPORT_ENABLED
+        if (PyObject* python_object = obj->self_py()) {
+          state->visited_cpp_py.emplace(python_object,
+                                        detail::kSkippedPythonObjectId);
+        }
+#endif
+        state->inputs->Append(Tag::kNullObject);
+      };
       // Mitsuba unregisters Instance shapes from the JIT registry and packs
       // their transforms into Scene::m_instance_transforms /
       // m_instance_kf_data; shape groups are traversed via
@@ -146,7 +347,7 @@ JitInputs GatherAllJitInputs(mitsuba::Scene<Float, Spectrum>* scene,
       if (const auto* shape =
               dynamic_cast<const mitsuba::Shape<Float, Spectrum>*>(obj);
           shape && shape->is_instance()) {
-        state->inputs->Append(Tag::kNullObject);
+        skip_object();
         return;
       }
       // Film::m_storage is transient output scratch wiped inside
@@ -154,7 +355,7 @@ JitInputs GatherAllJitInputs(mitsuba::Scene<Float, Spectrum>* scene,
       // buffers do not cause layout mismatches or redundant jit_eval() calls.
       if (dynamic_cast<const mitsuba::ImageBlock<Float, Spectrum>*>(obj) !=
           nullptr) {
-        state->inputs->Append(Tag::kNullObject);
+        skip_object();
         return;
       }
       auto [it, inserted] = state->visited_objects.try_emplace(
@@ -164,6 +365,14 @@ JitInputs GatherAllJitInputs(mitsuba::Scene<Float, Spectrum>* scene,
         state->inputs->Append(it->second);
         return;
       }
+#ifdef PXR_PYTHON_SUPPORT_ENABLED
+      if (PyObject* python_object = obj->self_py()) {
+        state->visited_cpp_py.emplace(python_object, it->second);
+        if (detail::HasInstanceDict(python_object)) {
+          state->python_objects.emplace_back(it->second, python_object);
+        }
+      }
+#endif
       state->inputs->Append(Tag::kObject);
       state->inputs->Append(&typeid(*obj));
       obj->traverse_cb(p, *state->visitor);
@@ -212,6 +421,18 @@ JitInputs GatherAllJitInputs(mitsuba::Scene<Float, Spectrum>* scene,
         child_cb(&payload, static_cast<mitsuba::Object*>(ptr), "");
       }
     }
+
+#ifdef PXR_PYTHON_SUPPORT_ENABLED
+    if (!payload.python_objects.empty() && TfPyIsInitialized()) {
+      TfPyLock python_lock;
+      // Python plugin trampolines share one C++ typeid and omit `__dict__`
+      // from C++ `traverse_cb()`.
+      detail::CollectPythonDicts(
+          payload.python_objects, payload.visited_cpp_py,
+          static_cast<uint8_t>(Tag::kPythonDict), &inputs,
+          [&](uint64_t index) { collect_cb(&payload, index, "", "", ""); });
+    }
+#endif
 
     // Force evaluation of all input JIT variables before recording or replay.
     ::jit_eval();
