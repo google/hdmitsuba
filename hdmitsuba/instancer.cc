@@ -191,24 +191,20 @@ VtMatrix4dArray HdMitsubaInstancer::ComputeInstanceTransformsAtTime(
   // Flatten nested instancing transforms.
   const SdfPath parent_instancer_id = GetParentId();
   if (!parent_instancer_id.IsEmpty()) {
-    if (HdMitsubaInstancer* parent_instancer = static_cast<HdMitsubaInstancer*>(
-            GetDelegate()->GetRenderIndex().GetInstancer(
-                parent_instancer_id))) {
-      const VtMatrix4dArray parent_transforms =
-          parent_instancer->ComputeInstanceTransformsAtTime(GetId(), time);
-      if (!parent_transforms.empty()) {
-        const size_t num_parent = parent_transforms.size();
-        VtMatrix4dArray new_transforms(num_instances * num_parent);
-        GfMatrix4d* dst_ptr = new_transforms.data();
-        for (size_t p = 0; p < num_parent; ++p) {
-          const GfMatrix4d& pt = parent_transforms[p];
-          for (size_t c = 0; c < num_instances; ++c) {
-            dst_ptr[p * num_instances + c] = transforms.AsConst()[c] * pt;
-          }
-        }
-        transforms = std::move(new_transforms);
+    const VtMatrix4dArray parent_transforms =
+        static_cast<HdMitsubaInstancer*>(
+            GetDelegate()->GetRenderIndex().GetInstancer(parent_instancer_id))
+            ->ComputeInstanceTransformsAtTime(GetId(), time);
+    const size_t num_parent = parent_transforms.size();
+    VtMatrix4dArray new_transforms(num_instances * num_parent);
+    GfMatrix4d* dst_ptr = new_transforms.data();
+    for (size_t p = 0; p < num_parent; ++p) {
+      const GfMatrix4d& pt = parent_transforms[p];
+      for (size_t c = 0; c < num_instances; ++c) {
+        dst_ptr[p * num_instances + c] = transforms.AsConst()[c] * pt;
       }
     }
+    transforms = std::move(new_transforms);
   }
   return transforms;
 }

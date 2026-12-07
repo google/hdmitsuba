@@ -293,10 +293,13 @@ void HdMitsubaMesh::UpdateScene(HdSceneDelegate* sceneDelegate,
   bool motion_wrapped = false;
   const SdfPath& instancer_id = GetInstancerId();
   if (!instancer_id.IsEmpty()) {
-    HdMitsubaInstancer* instancer = static_cast<HdMitsubaInstancer*>(
-        sceneDelegate->GetRenderIndex().GetInstancer(instancer_id));
-    if (instancer) {
-      instance_transforms = instancer->ComputeInstanceTransforms(id);
+    instance_transforms =
+        static_cast<HdMitsubaInstancer*>(
+            sceneDelegate->GetRenderIndex().GetInstancer(instancer_id))
+            ->ComputeInstanceTransforms(id);
+    if (instance_transforms.empty()) {
+      RemoveFromScene(scene);
+      return;
     }
   } else {
     MotionTransform motion_transform =

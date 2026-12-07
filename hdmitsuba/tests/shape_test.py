@@ -50,6 +50,7 @@ import usd_render
         ('gaussian_splats_half', Usd.TimeCode.Default(), True),
         ('implicit_surfaces', Usd.TimeCode.Default(), True),
         ('mitsuba_shape_overrides', Usd.TimeCode.Default(), True),
+        ('point_instancer_masked', Usd.TimeCode.Default(), True),
         ('visibility', Usd.TimeCode.Default(), True),
         ('points', Usd.TimeCode.Default(), True),
     ],

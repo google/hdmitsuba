@@ -90,8 +90,9 @@ def convert_point_instancer(
   if not transforms:
     return {}
   proto_indices = instancer.GetProtoIndicesAttr().Get(time)
-  if not proto_indices:
-    return {}
+  if mask := instancer.ComputeMaskAtTime(time):
+    # `transforms` only holds the unmasked instances.
+    proto_indices = [p for p, visible in zip(proto_indices, mask) if visible]
   prototype_paths = instancer.GetPrototypesRel().GetTargets()
   used_proto_indices = set(proto_indices)
   result: dict[str, Any] = {}
