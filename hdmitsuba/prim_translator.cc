@@ -1280,10 +1280,7 @@ MI_VARIANT bool PrimTranslator<Float, Spectrum>::UpdateLightInPlace(
 namespace {
 
 bool UsesUsdCameraTransform(const CameraSpec& spec) {
-  return !spec.target_shape_id.has_value() &&
-         !spec.sensor_spec.HasProperty("to_world") &&
-         !spec.sensor_spec.HasProperty("direction") &&
-         !spec.sensor_spec.HasProperty("origin");
+  return !spec.target_shape_id.has_value();
 }
 
 bool IsSinglePixelSensorType(std::string_view sensor_type) {

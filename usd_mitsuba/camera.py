@@ -150,6 +150,13 @@ def usd_to_mitsuba(
       and focal_length > 0.0
   )
   sensor_overrides = util.extract_nested_dict(prim, 'mitsuba:sensor:', time)
+  for key in ('to_world', 'direction', 'origin'):
+    if key in sensor_overrides:
+      Tf.Warn(
+          f"Ignoring unsupported mitsuba:sensor:{key} on '{prim.GetPath()}';"
+          ' use USD xformOps instead.'
+      )
+      sensor_overrides.pop(key)
   shape_path = sensor_overrides.pop('shape', None)
   sensor_type = sensor_overrides.get('type') or (
       'thinlens' if has_usd_dof else 'perspective'
@@ -158,13 +165,10 @@ def usd_to_mitsuba(
   render_settings = get_render_settings(prim.GetStage())
 
   sensor_dict: dict[str, Any] = {'type': sensor_type}
-  has_explicit_ray_frame = any(
-      key in sensor_overrides for key in ('to_world', 'direction', 'origin')
-  )
   is_surface_sensor = isinstance(
       shape_path, str
   ) and Sdf.Path.IsValidPathString(shape_path)
-  if not is_surface_sensor and not has_explicit_ray_frame:
+  if not is_surface_sensor:
     sensor_dict['to_world'] = motion.sample_world_transform(
         prim, time, shutter, _to_sensor_transform
     )

@@ -29,14 +29,13 @@ def Xform "root"
 
     def Camera "RadianceMeter"
     {
-        custom vector3f mitsuba:sensor:direction = (0, 0, -1)
-        custom point3f mitsuba:sensor:origin = (0, 0, 5)
+        double3 xformOp:translate = (0, 0, 5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
         custom string mitsuba:sensor:type = "radiancemeter"
     }
 
     def Camera "DistantSensor"
     {
-        custom vector3f mitsuba:sensor:direction = (0, 0, -1)
         custom string mitsuba:sensor:type = "distant"
     }
 
