@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import drjit as dr
@@ -354,3 +355,71 @@ def get_implicit_surface_parts(
           'flip_normals': True,
       },
   }
+
+
+def strip_nested_ids(spec: dict[str, Any]) -> dict[str, Any]:
+  """Returns a copy of `spec` with all nested `'id'` keys removed.
+
+  Args:
+    spec: Nested Mitsuba plugin dictionary.
+
+  Returns:
+    A copy of `spec` with `'id'` keys stripped recursively.
+  """
+  return {
+      key: strip_nested_ids(child) if isinstance(child, dict) else child
+      for key, child in spec.items()
+      if key != 'id'
+  }
+
+
+_UNSUPPORTED_EMITTER_TRANSFORM_KEYS = (
+    'to_world',
+    'direction',
+    'origin',
+    'position',
+)
+
+
+def reject_unsupported_spec_keys(
+    overrides: Mapping[str, Any],
+    namespace_prefix: str,
+    rejected_keys: tuple[tuple[str, str], ...],
+    prim_path: Any,
+) -> dict[str, Any]:
+  """Returns a copy of `overrides` with unsupported keys stripped and warned."""
+  sanitized = dict(overrides)
+  for key, alternative in rejected_keys:
+    if key in sanitized:
+      Tf.Warn(
+          f"Ignoring unsupported {namespace_prefix}{key} on '{prim_path}';"
+          f' use {alternative} instead.'
+      )
+      sanitized.pop(key)
+  return sanitized
+
+
+def sanitize_emitter_overrides(
+    overrides: Mapping[str, Any],
+    prim_path: Any,
+    *,
+    namespace_prefix: str = 'mitsuba:emitter:',
+) -> dict[str, Any]:
+  """Strips explicit transform keys from `mitsuba:emitter:*` with warnings."""
+  sanitized = reject_unsupported_spec_keys(
+      overrides,
+      namespace_prefix,
+      tuple(
+          (key, 'USD xformOps') for key in _UNSUPPORTED_EMITTER_TRANSFORM_KEYS
+      ),
+      prim_path,
+  )
+  if sanitized.get('type') == 'ies' and isinstance(
+      nested := sanitized.get('nested_emitter'), Mapping
+  ):
+    sanitized['nested_emitter'] = sanitize_emitter_overrides(
+        nested,
+        prim_path,
+        namespace_prefix=f'{namespace_prefix}nested_emitter:',
+    )
+  return sanitized

@@ -42,6 +42,7 @@
 #include <pxr/usd/usdLux/blackbody.h>
 
 #include "hdmitsuba/motion.h"
+#include "hdmitsuba/plugin_builder.h"
 #include "hdmitsuba/render_param.h"
 #include "hdmitsuba/spec_types.h"
 #include "hdmitsuba/utils.h"
@@ -350,6 +351,13 @@ void HdMitsubaLight::Sync(HdSceneDelegate* sceneDelegate,
       spec.shaping.cone_angle = 180.0f;
     }
   }
+  if (!rebuild_key_.has_value() || (*dirtyBits & HdLight::DirtyParams) != 0) {
+    emitter_spec_ =
+        SanitizeEmitterSpec(ParsePluginSpec(GetMitsubaDataSource(data_source),
+                                            kMitsubaEmitterNamespace),
+                            id);
+  }
+  spec.emitter_spec = emitter_spec_;
   spec.dirty_bits = *dirtyBits;
 
   MotionSamples<GfMatrix4d> world_transform = SampleTransform(
@@ -375,7 +383,8 @@ void HdMitsubaLight::Sync(HdSceneDelegate* sceneDelegate,
 
   RebuildKey rebuild_key;
   rebuild_key.treat_as_point = params.treat_as_point;
-  rebuild_key.has_angle = params.angle > 0.0f;
+  rebuild_key.has_angle =
+      !emitter_spec_.HasProperty("angle") && params.angle > 0.0f;
   rebuild_key.has_shaping_cone = params.shaping_cone_angle != 0.0f;
   rebuild_key.texture_file_path = params.texture_file_path;
   rebuild_key.shaping = spec.shaping;
