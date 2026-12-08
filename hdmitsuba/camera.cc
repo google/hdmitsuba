@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <drjit/math.h>
@@ -49,6 +50,20 @@ ScalarAffineTransform4f UsdToMitsubaSensorTransform(
   using ScalarVector3f = mitsuba::Vector<float, 3>;
   return to_world *
          ScalarAffineTransform4f::rotate(ScalarVector3f(0, 1, 0), 180);
+}
+
+void StripUnsupportedTransformKeys(PluginSpecNode* sensor_spec,
+                                   const SdfPath& camera_id) {
+  for (std::string_view key : {"to_world", "direction", "origin"}) {
+    if (sensor_spec->HasProperty(key)) {
+      TF_WARN(
+          "Ignoring unsupported mitsuba:sensor:%.*s on '%s'; use USD xformOps "
+          "instead.",
+          static_cast<int>(key.size()), key.data(), camera_id.GetText());
+    }
+    sensor_spec->params.erase(key);
+    sensor_spec->children.erase(std::string(key));
+  }
 }
 
 std::optional<SdfPath> ExtractTargetShapeId(PluginSpecNode* sensor_spec,
@@ -128,6 +143,7 @@ void HdMitsubaCamera::Sync(HdSceneDelegate* sceneDelegate,
     PluginSpecNode parsed_spec = ParsePluginSpec(
         GetMitsubaDataSource(prim_source), kMitsubaSensorNamespace,
         aperture_radius > 0.0f ? "thinlens" : "perspective");
+    StripUnsupportedTransformKeys(&parsed_spec, GetId());
     std::optional<SdfPath> parsed_target_shape_id =
         ExtractTargetShapeId(&parsed_spec, GetId());
     film_crop_ = ExtractFilmCrop(&parsed_spec);

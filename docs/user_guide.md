@@ -108,9 +108,10 @@ This document provides an overview of the USD features supported by `hdMitsuba`,
         `"orthographic"`, `"radiancemeter"`, `"distant"`, or
         `"irradiancemeter"`, along with parameters such as `mitsuba:sensor:fov`,
         `mitsuba:sensor:fov_axis`, `mitsuba:sensor:aperture_radius`,
-        `mitsuba:sensor:focus_distance`, `mitsuba:sensor:origin`,
-        `mitsuba:sensor:direction`, or spectral response
-        `mitsuba:sensor:srf:*`). Single-pixel sensors (`radiancemeter`,
+        `mitsuba:sensor:focus_distance`, or spectral response
+        `mitsuba:sensor:srf:*`). Sensor transforms always come from USD
+        `xformOp`s (`to_world`, `direction`, and `origin` on `mitsuba:sensor:*`
+        are ignored with a warning). Single-pixel sensors (`radiancemeter`,
         `distant`) use a `1x1` film and tile their output across larger Hydra
         render buffers.
     *   **Film & Pixel Filter (`mitsuba:sensor:film:*`)**: Customize the film

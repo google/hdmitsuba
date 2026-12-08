@@ -242,10 +242,23 @@ def test_distant_sensor_uses_unit_film():
   ).Set("distant")
   camera_prim.CreateAttribute(
       "mitsuba:sensor:direction", Sdf.ValueTypeNames.Vector3f
-  ).Set(Gf.Vec3f(0.0, 0.0, -1.0))
+  ).Set(Gf.Vec3f(0.0, 1.0, 0.0))
+  camera_prim.CreateAttribute(
+      "mitsuba:sensor:origin", Sdf.ValueTypeNames.Point3f
+  ).Set(Gf.Vec3f(1.0, 2.0, 3.0))
+  camera_prim.CreateAttribute(
+      "mitsuba:sensor:to_world", Sdf.ValueTypeNames.Matrix4d
+  ).Set(Gf.Matrix4d(1.0))
 
   sensor_dict = camera.usd_to_mitsuba(usd_camera, image_size=(200, 100))
-  assert "to_world" not in sensor_dict
+  for key in ("direction", "origin"):
+    assert key not in sensor_dict
+  # USD camera looks along -Z, mapped to Mitsuba +Z by `_to_sensor_transform`.
+  np.testing.assert_allclose(
+      sensor_dict["to_world"] @ mi.ScalarVector3f(0, 0, 1),
+      [0.0, 0.0, -1.0],
+      atol=1e-6,
+  )
   assert sensor_dict["film"]["width"] == 1
   assert sensor_dict["film"]["height"] == 1
   assert mi.load_dict(sensor_dict) is not None

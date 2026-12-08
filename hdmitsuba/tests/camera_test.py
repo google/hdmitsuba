@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import mitsuba as mi
 import numpy as np
+from pxr import Gf
 from pxr import Sdf
 from pxr import Usd
 from pxr import UsdGeom
@@ -569,3 +570,29 @@ def test_per_camera_sampler_progressive_convergence():
   assert engine.is_converged()
   assert engine.get_render_stats()['totalSamples'] == 4
   np.testing.assert_array_equal(color[..., 3], 1.0)
+
+
+def test_sensor_explicit_transform_attrs_stripped():
+  stage = test_helpers.open_test_stage('shapes/sensor_specs.usda')
+  test_helpers.create_render_settings(stage, resolution=(8, 8), spp=16)
+  camera_path = '/root/RadianceMeter'
+  camera_prim = stage.GetPrimAtPath(camera_path)
+
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(
+      hydra_delegate_id='HdMitsubaRendererPlugin', camera_path=camera_path
+  )
+  baseline = engine.render()['color']
+
+  camera_prim.CreateAttribute(
+      'mitsuba:sensor:origin', Sdf.ValueTypeNames.Point3f
+  ).Set((0.0, 0.0, -50.0))
+  camera_prim.CreateAttribute(
+      'mitsuba:sensor:direction', Sdf.ValueTypeNames.Vector3f
+  ).Set((0.0, 0.0, 1.0))
+  camera_prim.CreateAttribute(
+      'mitsuba:sensor:to_world', Sdf.ValueTypeNames.Matrix4d
+  ).Set(Gf.Matrix4d(1.0))
+  after = engine.render()['color']
+  np.testing.assert_allclose(after[..., :3], baseline[..., :3], atol=0.02)
+  _assert_single_pixel_equal_to_offline(after, stage, camera_path)
