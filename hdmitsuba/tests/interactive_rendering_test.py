@@ -266,7 +266,10 @@ def test_interactive_denoise_preserves_raw_accumulation(variant: str):
   stage = _create_stage()
 
   def configure(
-      engine: usd_render.RenderEngine, denoise: bool, sample_count: int = 2
+      engine: usd_render.RenderEngine,
+      denoise: bool,
+      sample_count: int = 2,
+      interactive: bool = True,
   ) -> None:
     engine.configure(
         hydra_delegate_id='HdMitsubaRendererPlugin',
@@ -274,7 +277,7 @@ def test_interactive_denoise_preserves_raw_accumulation(variant: str):
         width=64,
         overrides={
             'mitsuba:variant': variant,
-            'enableInteractive': True,
+            'enableInteractive': interactive,
             'mitsuba:sampler:sample_count': sample_count,
             'mitsuba:denoise': denoise,
         },
@@ -317,6 +320,17 @@ def test_interactive_denoise_preserves_raw_accumulation(variant: str):
   assert not denoised_engine.is_converged()
   denoised_engine.render()
   assert denoised_engine.is_converged()
+
+  # Switching to batch mode must select non-interactive denoiser quality.
+  fresh_batch = usd_render.RenderEngine(stage)
+  configure(denoised_engine, denoise=True, sample_count=1, interactive=False)
+  configure(fresh_batch, denoise=True, sample_count=1, interactive=False)
+  np.testing.assert_allclose(
+      denoised_engine.render()['color'],
+      fresh_batch.render()['color'],
+      rtol=1e-4,
+      atol=1e-4,
+  )
 
 
 def test_purpose_change_resets_progressive_rendering():

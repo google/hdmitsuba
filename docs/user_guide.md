@@ -167,9 +167,11 @@ You can configure the render delegate by authoring a `RenderSettings` prim insid
     when requested (normal guidance requires `albedo`). On macOS,
     OpenImageDenoise automatically uses Metal when supported by the installed
     OIDN library and GPU (sharing Dr.Jit's Metal command queue and buffers on
-    `metal_*` variants) and falls back to CPU otherwise. Enabling
-    `mitsuba:denoise` forces the `box` pixel filter so pixel noise remains
-    uncorrelated.
+    `metal_*` variants) and falls back to CPU otherwise. In interactive mode
+    (`enableInteractive = true`), OpenImageDenoise uses its fast preview
+    quality mode and caches filters across coarse and full resolutions.
+    Enabling `mitsuba:denoise` forces the `box` pixel filter so pixel noise
+    remains uncorrelated.
 
 ### Hierarchical Mitsuba Plugin Specs (`mitsuba:<plugin>:*`)
 

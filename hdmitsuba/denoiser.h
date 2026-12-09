@@ -48,10 +48,12 @@ class Denoiser {
 
   // Returns a denoised beauty tensor (`{H, W, 3}`, or `{H, W, 4}` for
   // single-AOV RGBA OptiX) without mutating `display_result`, or an empty
-  // tensor on failure.
+  // tensor on failure. When `interactive` is true, OIDN uses its faster
+  // interactive quality mode.
   TensorXf Denoise(const TensorXf& display_result, const Sensor* sensor,
                    const std::vector<AovRequest>& aov_requests,
-                   size_t base_channels, size_t aov_start_channel);
+                   size_t base_channels, size_t aov_start_channel,
+                   bool interactive = false);
 
  private:
   struct Impl;
