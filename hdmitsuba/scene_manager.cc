@@ -771,6 +771,7 @@ class SceneModel final : public SceneManager {
 
     if (sensor != last_sensor_) {
       last_sensor_ = sensor;
+      last_full_size_ = ScalarPoint2u(0, 0);
       reset_progressive_ = true;
       if (frozen_render_) {
         frozen_render_->Clear();
@@ -808,8 +809,9 @@ class SceneModel final : public SceneManager {
     ScalarPoint2u target_size =
         is_single_pixel_sensor ? previous_size
                                : ScalarPoint2u(buffer_width, buffer_height);
-    if (!is_single_pixel_sensor && film_spec != nullptr &&
-        dr::any(previous_size != target_size)) {
+    const bool full_size_changed =
+        !is_single_pixel_sensor && dr::any(last_full_size_ != target_size);
+    if (full_size_changed && film_spec != nullptr) {
       std::optional<int64_t> authored_width =
           film_spec->params.contains("width")
               ? ExtractInt64Value(film_spec->params.at("width"))
@@ -824,6 +826,54 @@ class SceneModel final : public SceneManager {
             "Camera '%s' authored mitsuba:sensor:film:width/height, which "
             "hdMitsuba overrides with the Hydra render buffer size (%ux%u).",
             sensor_id.GetText(), buffer_width, buffer_height);
+      }
+    }
+
+    std::optional<GfRect2i> effective_crop_window =
+        is_single_pixel_sensor
+            ? std::nullopt
+            : ResolveCropWindow(crop_window,
+                                active_camera != nullptr
+                                    ? active_camera->film_crop
+                                    : FilmCrop{},
+                                buffer_width, buffer_height);
+
+    ScalarPoint2u new_crop_offset(0, 0);
+    ScalarVector2u new_crop_size = target_size;
+    if (effective_crop_window.has_value()) {
+      new_crop_offset = ScalarPoint2u(effective_crop_window->GetMinX(),
+                                      effective_crop_window->GetMinY());
+      new_crop_size = ScalarVector2u(effective_crop_window->GetWidth(),
+                                     effective_crop_window->GetHeight());
+    }
+    if (full_size_changed ||
+        dr::any(last_full_crop_offset_ != new_crop_offset) ||
+        dr::any(last_full_crop_size_ != new_crop_size)) {
+      last_full_size_ = target_size;
+      last_full_crop_offset_ = new_crop_offset;
+      last_full_crop_size_ = new_crop_size;
+      reset_progressive_ = true;
+    }
+
+    const size_t target_sample_count = EffectiveSampleCount();
+    bool render_coarse = reset_progressive_ && progressive_rendering_ &&
+                         interactive_downsample_ > 1 &&
+                         !is_single_pixel_sensor && target_sample_count > 0;
+    if (render_coarse) {
+      const uint32_t f = static_cast<uint32_t>(interactive_downsample_);
+      auto scale = [f](uint32_t v) { return std::max<uint32_t>(1, v / f); };
+      ScalarPoint2u c_size(scale(target_size.x()), scale(target_size.y()));
+      ScalarPoint2u c_off(std::min(new_crop_offset.x() / f, c_size.x() - 1),
+                          std::min(new_crop_offset.y() / f, c_size.y() - 1));
+      ScalarVector2u c_crop(
+          std::min(scale(new_crop_size.x()), c_size.x() - c_off.x()),
+          std::min(scale(new_crop_size.y()), c_size.y() - c_off.y()));
+      if (dr::any(c_crop < new_crop_size)) {
+        target_size = c_size;
+        new_crop_offset = c_off;
+        new_crop_size = c_crop;
+      } else {
+        render_coarse = false;
       }
     }
 
@@ -853,24 +903,6 @@ class SceneModel final : public SceneManager {
           PrimTranslator::UpdateSensorAspectRatio(sensor, *active_camera);
     }
 
-    std::optional<GfRect2i> effective_crop_window =
-        is_single_pixel_sensor
-            ? std::nullopt
-            : ResolveCropWindow(crop_window,
-                                active_camera != nullptr
-                                    ? active_camera->film_crop
-                                    : FilmCrop{},
-                                buffer_width, buffer_height);
-
-    ScalarPoint2u new_crop_offset(0, 0);
-    ScalarVector2u new_crop_size = film->size();
-    if (effective_crop_window.has_value()) {
-      new_crop_offset = ScalarPoint2u(effective_crop_window->GetMinX(),
-                                      effective_crop_window->GetMinY());
-      new_crop_size = ScalarVector2u(effective_crop_window->GetWidth(),
-                                     effective_crop_window->GetHeight());
-    }
-
     if (dr::any(film->crop_offset() != new_crop_offset) ||
         dr::any(film->crop_size() != new_crop_size)) {
       film->set_crop_window(new_crop_offset, new_crop_size);
@@ -883,7 +915,6 @@ class SceneModel final : public SceneManager {
       } else {
         sensor->parameters_changed({"film"});
       }
-      reset_progressive_ = true;
     }
 
     if (!integrator_) {
@@ -923,9 +954,10 @@ class SceneModel final : public SceneManager {
       reset_progressive_ = false;
     }
 
-    const size_t target_sample_count = EffectiveSampleCount();
     int samples_to_render = static_cast<int>(target_sample_count);
-    if (progressive_rendering_) {
+    if (render_coarse) {
+      samples_to_render = 1;
+    } else if (progressive_rendering_) {
       int remaining =
           static_cast<int>(target_sample_count) - current_progressive_sample_;
       samples_to_render =
@@ -974,8 +1006,8 @@ class SceneModel final : public SceneManager {
       }
 
       // 4. Accumulate and average
-      current_progressive_sample_ += samples_to_render;
-      if (progressive_rendering_) {
+      if (progressive_rendering_ && !render_coarse) {
+        current_progressive_sample_ += samples_to_render;
         // integrator->render() returns the per-pass mean over samples_to_render
         // samples; weight by samples_to_render so passes of different sizes
         // (e.g. 7 spp at 2 spp/pass -> 2, 2, 2, 1) contribute equally per
@@ -1103,6 +1135,11 @@ class SceneModel final : public SceneManager {
                namespaced_settings,
                HdMitsubaRenderSettingsTokens->interactive_samples_per_pass)
                .value_or(1));
+    interactive_downsample_ = std::max(
+        1,
+        GetSetting<int>(namespaced_settings,
+                        HdMitsubaRenderSettingsTokens->interactive_downsample)
+            .value_or(kDefaultInteractiveDownsample));
     PluginSpecNode integrator_spec = ParsePluginSpec(
         namespaced_settings, "mitsuba:integrator:", /*default_type=*/"path");
     const bool has_hide_emitters =
@@ -1447,6 +1484,9 @@ class SceneModel final : public SceneManager {
                          return true;
                        })
                        .rebuild;
+    if (rebuild) {
+      last_full_size_ = ScalarPoint2u(0, 0);
+    }
     if (shape_sensors_dirty_) {
       RebuildShapeSensorMap();
       shape_sensors_dirty_ = false;
@@ -2263,12 +2303,16 @@ class SceneModel final : public SceneManager {
   std::optional<size_t> active_camera_sample_count_;
   uint32_t seed_ = 0;
   int interactive_samples_per_pass_ = 0;
+  int interactive_downsample_ = kDefaultInteractiveDownsample;
 
   // Progressive rendering state
   bool progressive_rendering_ = false;
   int current_progressive_sample_ = 0;
   TensorXf accum_buffer_;
   bool reset_progressive_ = true;
+  ScalarPoint2u last_full_size_{0, 0};
+  ScalarPoint2u last_full_crop_offset_{0, 0};
+  ScalarVector2u last_full_crop_size_{0, 0};
   const Sensor* last_sensor_ = nullptr;  // identity-only comparison
   TfTokenVector last_render_tags_;
   unsigned last_render_tag_version_ = 0;

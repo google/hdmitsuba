@@ -393,6 +393,7 @@ def test_interactive_default_max_depth_is_8():
   interactive_base: dict[str, Any] = {
       "enableInteractive": True,
       "mitsuba:interactive_samples_per_pass": 32,
+      "mitsuba:interactive_downsample": 1,
   }
   interactive_img = render_override(interactive_base)
   interactive_mean = float(np.mean(interactive_img[..., :3]))

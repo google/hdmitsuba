@@ -272,6 +272,7 @@ def test_kernel_freezing_progressive_pass_ramping() -> None:
           overrides={
               'mitsuba:sampler:sample_count': 8,
               'mitsuba:interactive_samples_per_pass': step_spp,
+              'mitsuba:interactive_downsample': 1,
               'enableInteractive': True,
           },
       )
@@ -514,3 +515,42 @@ def test_kernel_freezing_python_plugin_replay_and_refs() -> None:
   integrator.cached_film = integrator.cached_sensor.film()
   render_step()
   np.testing.assert_allclose(render_step(expect_replay=True), 0.8, atol=1e-4)
+
+
+def test_kernel_freezing_coarse_to_fine_panning() -> None:
+  """Verifies coarse and full-res kernels stay frozen across pan cycles."""
+
+  def run_sequence(freeze_enabled: bool) -> list[np.ndarray]:
+    stage, engine = _create_engine(
+        freeze_enabled=freeze_enabled,
+        overrides={
+            'enableInteractive': True,
+            'mitsuba:sampler:sample_count': 2,
+            'mitsuba:interactive_downsample': 2,
+        },
+    )
+    cam = UsdGeom.Camera.Get(stage, '/camera').GetOrderedXformOps()[0]
+    frames: list[np.ndarray] = []
+    # (x_offset or None, expect_replay, expected_completed_samples)
+    steps = [
+        (None, False, 0),
+        (None, False, 1),
+        (None, True, 2),
+        (0.5, False, 0),
+        (1.0, True, 0),
+        (None, True, 1),
+        (None, True, 2),
+        (1.5, True, 0),
+    ]
+    for x, replay, samples in steps:
+      if x is not None:
+        cam.Set((x, 2.0, 5.0))
+      frames.append(
+          _render_outputs(engine, expect_replay=freeze_enabled and replay)[
+              'color'
+          ]
+      )
+      assert engine.get_render_stats()['numCompletedSamples'] == samples
+    return frames
+
+  _check_frozen_sequence(run_sequence)

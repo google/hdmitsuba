@@ -35,6 +35,7 @@ PXR_NAMESPACE_OPEN_SCOPE
   ((variant, "mitsuba:variant")) \
   ((seed, "mitsuba:seed")) \
   ((interactive_samples_per_pass, "mitsuba:interactive_samples_per_pass")) \
+  ((interactive_downsample, "mitsuba:interactive_downsample")) \
   ((integrator_type, "mitsuba:integrator:type")) \
   ((integrator_max_depth, "mitsuba:integrator:max_depth")) \
   ((integrator_rr_depth, "mitsuba:integrator:rr_depth")) \
@@ -49,6 +50,7 @@ TF_DECLARE_PUBLIC_TOKENS(HdMitsubaRenderSettingsTokens,
 
 inline constexpr int kDefaultSampleCount = 128;
 inline constexpr int kDefaultInteractiveMaxDepth = 8;
+inline constexpr int kDefaultInteractiveDownsample = 2;
 
 struct MitsubaAovSpec {
   std::string mitsuba_aov;  // Empty for primary color/raw buffer
