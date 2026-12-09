@@ -257,6 +257,32 @@
         }
 
         parm {
+            name    "xn__mitsubainteractive_downsample_control_d1b"
+            label   "Interactive Downsample Factor"
+            type    string
+            default { "none" }
+            menujoin {
+                [ "import loputils" ]
+                [ "return loputils.createEditPropertiesControlMenu(kwargs, 'int')" ]
+                language python
+            }
+            parmtag { "sidefx::look" "icon" }
+        }
+        parm {
+            name    "xn__mitsubainteractive_downsample_cob"
+            label   "Interactive Downsample Factor"
+            type    int
+            size    1
+            default { 2 }
+            range   { 1! 8 }
+            parmtag { "spare_category" "Sampling" }
+            parmtag { "uiscope"        "viewport" }
+            parmtag { "usdvaluetype"   "int" }
+            disablewhen R"({ xn__mitsubainteractive_downsample_control_d1b == block } { xn__mitsubainteractive_downsample_control_d1b == none })"
+            help    "Downsampling factor for the initial interactive preview pass while navigating or editing (1 disables downsampling)."
+        }
+
+        parm {
             name    "xn__mitsubaseed_control_16a"
             label   "Seed"
             type    string
