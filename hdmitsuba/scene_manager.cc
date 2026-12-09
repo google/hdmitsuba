@@ -1017,9 +1017,9 @@ class SceneModel final : public SceneManager {
     TensorXf denoised_rgb_tensor;
     if (!is_single_pixel_sensor && denoise_ && pass_state.color_buffer &&
         base_channels >= 3) {
-      denoised_rgb_tensor =
-          denoiser_.Denoise(display_result, sensor, pass_state.aov_requests,
-                            base_channels, aov_start_channel);
+      denoised_rgb_tensor = denoiser_.Denoise(
+          display_result, sensor, pass_state.aov_requests, base_channels,
+          aov_start_channel, /*interactive=*/progressive_rendering_);
     }
     const TensorXf* denoised_rgb =
         denoised_rgb_tensor.empty() ? nullptr : &denoised_rgb_tensor;

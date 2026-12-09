@@ -80,12 +80,19 @@ MI_VARIANT
 struct OidnDenoiserBackend {
   MI_IMPORT_TYPES(Sensor);
 
+  using ConfigKey = std::tuple<size_t, size_t, bool, bool, bool>;
+
+  struct FilterSlot {
+    oidn::FilterRef filter;
+    ConfigKey config{0, 0, false, false, false};
+  };
+
   bool EnsureDevice() {
 #if defined(HDMITSUBA_OIDN_METAL_INTEROP)
     if constexpr (dr::is_metal_v<Float>) {
       if (device && metal_queue != nullptr &&
           jit_metal_command_queue() != metal_queue) {
-        filter.release();
+        filter_slots = {};
         device.release();
         metal_queue = nullptr;
       }
@@ -138,20 +145,54 @@ struct OidnDenoiserBackend {
     return true;
   }
 
+  // Keeps the two most recently used filter configurations warm so interactive
+  // viewports alternating between coarse and full resolutions avoid filter
+  // re-planning and scratch reallocations.
+  oidn::FilterRef& GetOrCreateFilter(size_t width, size_t height,
+                                     bool has_albedo, bool has_normals,
+                                     bool interactive) {
+    const ConfigKey key(width, height, has_albedo, has_normals, interactive);
+    if (filter_slots[0].filter && filter_slots[0].config == key) {
+      return filter_slots[0].filter;
+    }
+    if (filter_slots[1].filter && filter_slots[1].config == key) {
+      std::swap(filter_slots[0], filter_slots[1]);
+      return filter_slots[0].filter;
+    }
+    oidn::FilterRef new_filter = device.newFilter("RT");
+    if (new_filter) {
+      new_filter.set("hdr", true);
+#if OIDN_VERSION >= 20300
+      new_filter.set("quality",
+                     interactive ? oidn::Quality::Fast : oidn::Quality::High);
+#elif OIDN_VERSION >= 20200
+      new_filter.set("quality", interactive ? oidn::Quality::Balanced
+                                            : oidn::Quality::High);
+#endif
+    }
+    filter_slots[1] = std::move(filter_slots[0]);
+    filter_slots[0] = FilterSlot{std::move(new_filter), key};
+    return filter_slots[0].filter;
+  }
+
   bool RunFilter(const oidn::BufferRef& in_buf, size_t in_offset,
                  const oidn::BufferRef& out_buf, size_t out_offset,
                  const TensorXf& tensor,
                  const std::optional<size_t>& albedo_offset,
-                 const std::optional<size_t>& normal_offset) {
+                 const std::optional<size_t>& normal_offset, bool interactive) {
     if (!in_buf || !out_buf) {
       CheckOidnError(device, "Failed to prepare OpenImageDenoise buffers");
       return false;
     }
-    if (!filter) {
-      filter = device.newFilter("RT");
-    }
     const size_t height = tensor.shape()[0];
     const size_t width = tensor.shape()[1];
+    oidn::FilterRef& filter =
+        GetOrCreateFilter(width, height, albedo_offset.has_value(),
+                          normal_offset.has_value(), interactive);
+    if (!filter) {
+      CheckOidnError(device, "Failed to create OpenImageDenoise filter");
+      return false;
+    }
     const size_t pixel_stride = tensor.shape()[2] * sizeof(float);
     const size_t row_stride = width * pixel_stride;
     const size_t out_pixel_stride = 3 * sizeof(float);
@@ -169,7 +210,6 @@ struct OidnDenoiserBackend {
     bind("normal", normal_offset);
     filter.setImage("output", out_buf, oidn::Format::Float3, width, height,
                     out_offset, out_pixel_stride, width * out_pixel_stride);
-    filter.set("hdr", true);
     filter.commit();
     filter.execute();
     return CheckOidnError(device, "OpenImageDenoise filter execution failed");
@@ -178,7 +218,8 @@ struct OidnDenoiserBackend {
   TensorXf Denoise(const TensorXf& display_result, const Sensor* /*sensor*/,
                    size_t /*base_channels*/,
                    const std::optional<size_t>& albedo_offset,
-                   const std::optional<size_t>& normal_offset) {
+                   const std::optional<size_t>& normal_offset,
+                   bool interactive) {
     if (!EnsureDevice()) {
       return {};
     }
@@ -206,7 +247,7 @@ struct OidnDenoiserBackend {
         oidn::BufferRef in_buf = wrap(const_cast<float*>(in_ptr), in_offset);
         oidn::BufferRef out_buf = wrap(out_ptr, out_offset);
         if (RunFilter(in_buf, in_offset, out_buf, out_offset, display_result,
-                      albedo_offset, normal_offset)) {
+                      albedo_offset, normal_offset, interactive)) {
           return TensorXf(std::move(out_arr), {height, width, 3});
         }
         return {};
@@ -222,7 +263,7 @@ struct OidnDenoiserBackend {
             device.newBuffer(const_cast<float*>(host_in), total_bytes);
         oidn::BufferRef out_buf = device.newBuffer(host_out, rgb_bytes);
         return RunFilter(in_buf, 0, out_buf, 0, display_result, albedo_offset,
-                         normal_offset);
+                         normal_offset, interactive);
       }
       if (!staging_buffer || staging_buffer.getSize() < total_bytes) {
         staging_buffer = device.newBuffer(total_bytes);
@@ -235,7 +276,8 @@ struct OidnDenoiserBackend {
         staging_buffer.write(/*byteOffset=*/0, total_bytes, host_in);
       }
       if (!RunFilter(staging_buffer, 0, output_staging_buffer, 0,
-                     display_result, albedo_offset, normal_offset)) {
+                     display_result, albedo_offset, normal_offset,
+                     interactive)) {
         return false;
       }
       output_staging_buffer.read(/*byteOffset=*/0, rgb_bytes, host_out);
@@ -264,11 +306,11 @@ struct OidnDenoiserBackend {
     }
   }
 
-  // `filter` and staging buffers must be destroyed before `device`.
+  // `filter_slots` and staging buffers must be destroyed before `device`.
   oidn::DeviceRef device;
   oidn::BufferRef staging_buffer;
   oidn::BufferRef output_staging_buffer;
-  oidn::FilterRef filter;
+  std::array<FilterSlot, 2> filter_slots;
 #if defined(HDMITSUBA_OIDN_METAL_INTEROP)
   void* metal_queue = nullptr;
 #endif
@@ -287,7 +329,8 @@ struct UnavailableOidnDenoiserBackend {
   TensorXf Denoise(const TensorXf& /*display_result*/, const Sensor* /*sensor*/,
                    size_t /*base_channels*/,
                    const std::optional<size_t>& /*albedo_offset*/,
-                   const std::optional<size_t>& /*normal_offset*/) {
+                   const std::optional<size_t>& /*normal_offset*/,
+                   bool /*interactive*/) {
     TF_RUNTIME_ERROR(
         "CPU/LLVM/Metal denoising requires hdMitsuba to be built with "
         "OpenImageDenoise support (HDMITSUBA_ENABLE_OIDN).");
@@ -362,7 +405,8 @@ struct OptixDenoiserBackend {
   TensorXf Denoise(const TensorXf& display_result, const Sensor* sensor,
                    size_t base_channels,
                    const std::optional<size_t>& albedo_offset,
-                   const std::optional<size_t>& normal_offset) {
+                   const std::optional<size_t>& normal_offset,
+                   bool /*interactive*/) {
     const size_t height = display_result.shape()[0];
     const size_t width = display_result.shape()[1];
     const size_t total_channels = display_result.shape()[2];
@@ -437,7 +481,7 @@ Denoiser<Float, Spectrum>::Denoise(const TensorXf& display_result,
                                    const Sensor* sensor,
                                    const std::vector<AovRequest>& aov_requests,
                                    size_t base_channels,
-                                   size_t aov_start_channel) {
+                                   size_t aov_start_channel, bool interactive) {
   const size_t height = display_result.shape()[0];
   const size_t width = display_result.shape()[1];
   const size_t total_channels = display_result.shape()[2];
@@ -473,7 +517,7 @@ Denoiser<Float, Spectrum>::Denoise(const TensorXf& display_result,
   }
   try {
     return impl_->backend.Denoise(display_result, sensor, base_channels,
-                                  albedo_offset, normal_offset);
+                                  albedo_offset, normal_offset, interactive);
   } catch (const std::exception& error) {
     TF_RUNTIME_ERROR("Denoising failed: %s", error.what());
     return {};
