@@ -187,6 +187,15 @@ void HdMitsubaMesh::Sync(HdSceneDelegate* sceneDelegate,
     *dirtyBits |= HdChangeTracker::DirtyTopology |
                   HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyNormals |
                   HdChangeTracker::DirtyPrimvar;
+  }
+  // The points are fetched before the topology is synced, which validates
+  // their (coarse) count before allocating per-point memory.
+  VtValue points;
+  if (*dirtyBits & HdChangeTracker::DirtyPoints) {
+    points = FetchPoints(sceneDelegate);
+    num_points_ = points.GetArraySize();
+  }
+  if (topology_dirty) {
     fvar_values = SyncTopology(sceneDelegate, refine_level);
   }
 
@@ -197,7 +206,7 @@ void HdMitsubaMesh::Sync(HdSceneDelegate* sceneDelegate,
     // refined by a stale subdivision evaluator), the (possibly animated)
     // points in O(1).
     if (num_referenced_points_ && (topology_dirty || primvars_dirty)) {
-      SyncPrimvars(sceneDelegate, *dirtyBits, fvar_values);
+      SyncPrimvars(sceneDelegate, *dirtyBits, fvar_values, points);
     }
     if (!num_referenced_points_ ||
         !GeometryProcessor::ValidatePointCount(GetId(), *num_referenced_points_,
@@ -243,6 +252,13 @@ SubdivisionEvaluator::FVarValuesMap HdMitsubaMesh::SyncTopology(
       HdMeshTopology(GetMeshTopology(sceneDelegate), refine_level);
   num_referenced_points_ = GeometryProcessor::ValidateTopology(
       GetId(), topology.GetFaceVertexCounts(), topology.GetFaceVertexIndices());
+  // Welding faceVarying primvars and OpenSubdiv allocate memory per referenced
+  // point, so validate them against the points first.
+  if (num_referenced_points_ &&
+      !GeometryProcessor::ValidatePointCount(GetId(), *num_referenced_points_,
+                                             num_points_)) {
+    num_referenced_points_.reset();
+  }
   if (!num_referenced_points_) return {};
 
   geometry_.face_vertex_counts = topology.GetFaceVertexCounts();
@@ -420,9 +436,22 @@ HdMitsubaMesh::GetFVarData(HdSceneDelegate* sceneDelegate) {
   return {std::move(fvar_indices), std::move(fvar_values)};
 }
 
+VtValue HdMitsubaMesh::FetchPoints(HdSceneDelegate* sceneDelegate) {
+  // UsdSkel provides skinned points as a computed primvar.
+  for (const auto& desc : sceneDelegate->GetExtComputationPrimvarDescriptors(
+           GetId(), HdInterpolationVertex)) {
+    if (desc.name == HdTokens->points) {
+      return HdExtComputationUtils::GetComputedPrimvarValues(
+          {desc}, sceneDelegate)[HdTokens->points];
+    }
+  }
+  return GetPrimvar(sceneDelegate, HdTokens->points);
+}
+
 void HdMitsubaMesh::SyncPrimvars(
     HdSceneDelegate* sceneDelegate, HdDirtyBits dirtyBits,
-    const SubdivisionEvaluator::FVarValuesMap& fvar_values) {
+    const SubdivisionEvaluator::FVarValuesMap& fvar_values,
+    const VtValue& points) {
   TRACE_FUNCTION();
   TF_DEBUG(HDMITSUBA_SYNC)
       .Msg("SyncPrimvars for %s dirtyBits: %d subdivided: %d\n",
@@ -461,7 +490,9 @@ void HdMitsubaMesh::SyncPrimvars(
     HdInterpolation interp = static_cast<HdInterpolation>(i);
     auto descs = sceneDelegate->GetExtComputationPrimvarDescriptors(id, interp);
     for (const auto& desc : descs) {
-      if (HdChangeTracker::IsPrimvarDirty(dirtyBits, id, desc.name)) {
+      // The points were already fetched (see `FetchPoints`).
+      if (desc.name != HdTokens->points &&
+          HdChangeTracker::IsPrimvarDirty(dirtyBits, id, desc.name)) {
         computed_primvar_descs.push_back(desc);
       }
     }
@@ -476,6 +507,9 @@ void HdMitsubaMesh::SyncPrimvars(
   // Helper to resolve the value (computed vs standard)
   auto resolve_primvar_value = [&](const TfToken& name,
                                    bool unflattened = false) -> VtValue {
+    if (name == HdTokens->points) {
+      return points;
+    }
     auto it = computed_values.find(name);
     if (it != computed_values.end()) {
       return it->second;
@@ -492,8 +526,6 @@ void HdMitsubaMesh::SyncPrimvars(
     // the topology of their OpenSubdiv channel.
     VtValue value =
         resolve_primvar_value(name, subdiv_evaluator_.HasFVarChannel(name));
-    // The number of (coarse) points is validated against the topology.
-    if (name == HdTokens->points) num_points_ = value.GetArraySize();
     if (value.IsEmpty()) return;
     if (subdiv_evaluator_.IsSubdivided()) {
       value = subdiv_evaluator_.RefinePrimvar(value, interpolation, name);

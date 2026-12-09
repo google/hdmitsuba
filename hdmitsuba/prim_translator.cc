@@ -2111,14 +2111,23 @@ Storage PackParticleField(const ParticleFieldSpec& spec,
 
 // SH coefficients in the plugin's flat (count, num_coeffs * 3) layout,
 // transformed by the prim's rotation (and reflection for a negative scale).
-// Without coefficients, or with a size that disagrees with the declared
-// degree, fall back to a uniform white DC term.
+// Without coefficients, with a degree outside `[0, kMaxShDegree]`, or with a
+// size that disagrees with the declared degree, fall back to a uniform white
+// DC term.
 template <typename Storage>
 Storage LoadShCoefficients(const ParticleFieldSpec& spec,
                            const GfQuatf& rotation, float scale_factor) {
   const size_t count = spec.points.size();
   if (!spec.sh_coeffs.empty()) {
-    const size_t num_coeffs = (spec.sh_degree + 1) * (spec.sh_degree + 1);
+    if (spec.sh_degree < 0 || spec.sh_degree > kMaxShDegree) {
+      TF_WARN(
+          "Unsupported SH degree %d, expected [0, %d]. Defaulting to uniform "
+          "white DC color.",
+          spec.sh_degree, kMaxShDegree);
+      return dr::full<Storage>(1.0f, count * 3);
+    }
+    const size_t num_coeffs =
+        static_cast<size_t>(spec.sh_degree + 1) * (spec.sh_degree + 1);
     if (spec.sh_coeffs.size() == count * num_coeffs) {
       return dr::load<Storage>(
           RotateShCoefficients(spec.sh_coeffs, spec.sh_degree, rotation,

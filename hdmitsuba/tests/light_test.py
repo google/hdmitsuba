@@ -772,10 +772,16 @@ def test_directionalarea_emitter_scale_rebuild():
   assert np.mean(image_scaled[..., :3]) > np.mean(image_initial[..., :3]) * 2.5
 
 
-def test_mesh_light_normalize():
+@pytest.mark.parametrize('emitter_override', [False, True])
+def test_mesh_light_normalize(emitter_override: bool):
   """`MeshLightAPI` with `inputs:normalize` divides emission by world area."""
   stage = test_helpers.open_test_stage('lights/mesh_light_normalize.usda')
   test_helpers.create_render_settings(stage, resolution=(16, 16), spp=4)
+  if emitter_override:
+    # Overridden emitters are rebuilt rather than updated in place.
+    stage.GetPrimAtPath('/root/MeshLight/MeshLight').CreateAttribute(
+        'mitsuba:emitter:twosided', Sdf.ValueTypeNames.Bool
+    ).Set(True)
   scale = stage.GetAttributeAtPath('/root/MeshLight.xformOp:scale')
   scale.Set(Gf.Vec3f(1.0))
   normalize = stage.GetAttributeAtPath(

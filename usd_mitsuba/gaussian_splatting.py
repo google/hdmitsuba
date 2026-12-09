@@ -30,6 +30,10 @@ from pxr import Vt
 from hdmitsuba import hdmitsuba_ext
 from usd_mitsuba import util
 
+# Maximum SH degree supported by `dr.sh_eval`, matching `kMaxShDegree` in
+# hdmitsuba/spherical_harmonics.h.
+_MAX_SH_DEGREE = 9
+
 
 def _get_float_or_half(prim: Usd.Prim, name: str, time: Usd.TimeCode) -> Any:
   # Mirrors `UsdVolParticleField3DGaussianSplat::UsesFloat*` (not wrapped in
@@ -140,7 +144,12 @@ def convert_gaussian_splats(
   sh_degree = usd_splats.GetRadianceSphericalHarmonicsDegreeAttr().Get(time)
   if sh_coeffs is not None and sh_degree is not None:
     num_coeffs = (sh_degree + 1) * (sh_degree + 1)
-    if len(sh_coeffs) == num_splats * num_coeffs:
+    if not 0 <= sh_degree <= _MAX_SH_DEGREE:
+      Tf.Warn(
+          f'Unsupported SH degree {sh_degree}, expected [0, {_MAX_SH_DEGREE}].'
+          ' Defaulting to uniform white color.'
+      )
+    elif len(sh_coeffs) == num_splats * num_coeffs:
       sh = hdmitsuba_ext.rotate_sh_coefficients(
           Vt.Vec3fArray.FromNumpy(np.asarray(sh_coeffs, dtype=np.float32)),
           sh_degree,

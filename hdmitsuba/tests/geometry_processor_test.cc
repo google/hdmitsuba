@@ -14,11 +14,16 @@
 
 #include "hdmitsuba/mesh/geometry_processor.h"
 
+#include <cmath>
+#include <numeric>
 #include <utility>
 #include <vector>
 
+#include <absl/time/clock.h>
+#include <absl/time/time.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <pxr/base/gf/math.h>
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/base/gf/vec2f.h>
 #include <pxr/base/gf/vec3f.h>
@@ -187,6 +192,41 @@ TEST(GeometryProcessorTest, TriangulateConcavePolygons) {
     u_shape.push_back(GfVec3f(1, -2, 3) + u * p[0] + v * p[1]);
   }
   VerifyConcaveTriangulation(u_shape, n, 7.0f);
+}
+
+// A star with `num_spikes` spikes of radius 1 and inner radius 0.5, spaced by
+// `step` radians, starting at angle 0.
+VtVec3fArray StarPolygon(int num_spikes, double step) {
+  VtVec3fArray pts;
+  for (int i = 0; i < 2 * num_spikes; ++i) {
+    const double angle = 0.5 * i * step, radius = i % 2 ? 0.5 : 1.0;
+    pts.push_back(
+        GfVec3f(radius * std::cos(angle), radius * std::sin(angle), 0.0f));
+  }
+  return pts;
+}
+
+TEST(GeometryProcessorTest, TriangulateLargeConcavePolygon) {
+  constexpr int kSpikes = 250;
+  const double step = GfDegreesToRadians(360.0) / kSpikes;
+  VerifyConcaveTriangulation(StarPolygon(kSpikes, step), GfVec3f(0, 0, 1),
+                             kSpikes * 0.5f * std::sin(step / 2));
+}
+
+TEST(GeometryProcessorTest, TriangulateOverlappingConcavePolygonQuickly) {
+  // A star winding twice around with offset spikes, so that each ear contains
+  // a reflex vertex of the other winding and ear clipping finds no valid ear.
+  constexpr int kSpikes = 2 * 2000 + 1;
+  const VtVec3fArray pts =
+      StarPolygon(kSpikes, GfDegreesToRadians(720.0) / kSpikes);
+  const int n = static_cast<int>(pts.size());
+  VtIntArray indices(n);
+  std::iota(indices.begin(), indices.end(), 0);
+  const absl::Time start = absl::Now();
+  auto [tris, _] =
+      GeometryProcessor::TriangulateWithFaceMapping(pts, {n}, indices, false);
+  EXPECT_LT(absl::Now() - start, absl::Seconds(10));
+  EXPECT_EQ(tris.size(), static_cast<size_t>((n - 2) * 3));
 }
 
 }  // namespace

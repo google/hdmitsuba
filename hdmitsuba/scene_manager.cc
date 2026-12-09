@@ -1738,8 +1738,12 @@ class SceneModel final : public SceneManager {
       UpdateSubMeshesMetadataOnly(spec, key_prefix);
       return;
     }
+    // Emitters with `mitsuba:emitter:*` overrides cannot update their radiance
+    // in place, which normalized ones scale by the (changed) surface area.
     if ((!is_prototype &&
-         HasDirectionalAreaEmitterSpec(spec.mitsuba_emitter_spec)) ||
+         (HasDirectionalAreaEmitterSpec(spec.mitsuba_emitter_spec) ||
+          (spec.emitter_spec && spec.emitter_spec->normalize &&
+           !spec.mitsuba_emitter_spec.Empty()))) ||
         HasFlipNormals(spec.shape_spec)) {
       spec.needs_rebuild = true;
     }

@@ -77,7 +77,8 @@ class HdMitsubaMesh final : public HdMesh {
   SubdivisionEvaluator::FVarValuesMap SyncTopology(
       HdSceneDelegate* sceneDelegate, int refine_level);
   void SyncPrimvars(HdSceneDelegate* sceneDelegate, HdDirtyBits dirtyBits,
-                    const SubdivisionEvaluator::FVarValuesMap& fvar_values);
+                    const SubdivisionEvaluator::FVarValuesMap& fvar_values,
+                    const VtValue& points);
   void UpdateScene(HdSceneDelegate* sceneDelegate, HdRenderParam* renderParam,
                    HdDirtyBits dirtyBits);
 
@@ -88,6 +89,8 @@ class HdMitsubaMesh final : public HdMesh {
   std::pair<SubdivisionEvaluator::FVarIndicesMap,
             SubdivisionEvaluator::FVarValuesMap>
   GetFVarData(HdSceneDelegate* sceneDelegate);
+  // Returns the (coarse) points, which may be a computed primvar.
+  VtValue FetchPoints(HdSceneDelegate* sceneDelegate);
 
   bool in_scene_ = false;
   int refine_level_ = -1;  // -1 means "not yet synced"

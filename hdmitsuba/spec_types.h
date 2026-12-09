@@ -219,7 +219,8 @@ struct MeshSpec : public BaseSpec {
     if (emitter_spec.has_value() != prev.emitter_spec.has_value() ||
         (emitter_spec && emitter_spec->shaping != prev.emitter_spec->shaping) ||
         (emitter_spec && !mitsuba_emitter_spec.Empty() &&
-         emitter_spec->emission != prev.emitter_spec->emission) ||
+         (emitter_spec->emission != prev.emitter_spec->emission ||
+          emitter_spec->normalize != prev.emitter_spec->normalize)) ||
         geometry.material_ids != prev.geometry.material_ids ||
         double_sided != prev.double_sided || visibility != prev.visibility ||
         geometry.left_handed != prev.geometry.left_handed ||

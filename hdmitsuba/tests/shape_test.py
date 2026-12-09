@@ -406,6 +406,34 @@ def test_gaussian_splat_sh_rotation():
   test_helpers.robust_assert_close(img_rot, img_ref, atol=0.02)
 
 
+@pytest.mark.parametrize('degree', [-2, 10])
+def test_gaussian_splat_unsupported_sh_degree(degree: int):
+  stage = test_helpers.open_test_stage('shapes/gaussian_splats.usda')
+  test_helpers.create_render_settings(stage, resolution=(64, 64), spp=16)
+  splat = UsdVol.ParticleField3DGaussianSplat.Get(
+      stage, '/World/gaussian_splats'
+  )
+  splat.GetRadianceSphericalHarmonicsDegreeAttr().Set(degree)
+  # Colored DC terms with a coefficient count that matches `(degree + 1)^2`.
+  sh_attr = splat.GetRadianceSphericalHarmonicsCoefficientsAttr()
+  sh = np.zeros((12, (degree + 1) ** 2, 3), dtype=np.float32)
+  sh[:, 0] = np.array(sh_attr.Get())
+  sh_attr.Set(Vt.Vec3fArray.FromNumpy(sh.reshape(-1, 3)))
+
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
+  img, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix=f'test_gaussian_splat_unsupported_sh_degree_{degree}',
+      engine=engine,
+  )
+
+  # Both paths fall back to the uniform white DC color.
+  splat.GetRadianceSphericalHarmonicsDegreeAttr().Set(0)
+  sh_attr.Set(Vt.Vec3fArray([Gf.Vec3f(1.0)] * 12))
+  np.testing.assert_allclose(engine.render()['color'], img, atol=1e-3)
+
+
 def test_skel_deformation_time_change():
   stage = test_helpers.open_test_stage('shapes/skel_deformation.usda')
   test_helpers.create_render_settings(stage, resolution=(128, 128))

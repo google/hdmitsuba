@@ -581,6 +581,24 @@ def test_invalid_topology(subdivision_level: int):
   assert _render_aovs(stage)['depth'][_HALF, _HALF] == 0.0
 
 
+def test_huge_face_vertex_index_with_face_varying_primvar():
+  """Out-of-range indices are rejected before allocating per-point memory."""
+  stage = _create_stage()
+  mesh = _create_grid(stage, resolution=2, subdivision_level=2)
+  indices = list(mesh.GetFaceVertexIndicesAttr().Get())
+  # Non-indexed faceVarying primvars are welded over the referenced points.
+  _set_primvar(
+      mesh,
+      'st',
+      Sdf.ValueTypeNames.TexCoord2fArray,
+      UsdGeom.Tokens.faceVarying,
+      [(0.5, 0.5)] * len(indices),
+  )
+  indices[0] = 2**31 - 2
+  mesh.GetFaceVertexIndicesAttr().Set(indices)
+  assert _render_aovs(stage)['depth'][_HALF, _HALF] == 0.0
+
+
 @pytest.mark.parametrize('subdivision_level', [0, 2])
 @pytest.mark.parametrize(
     'interpolation',
