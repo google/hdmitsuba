@@ -20,7 +20,9 @@ from pxr import Gf
 from pxr import Usd
 from pxr import UsdVol
 from pxr import Vt
+import pytest
 
+from hdmitsuba import hdmitsuba_ext
 from usd_mitsuba import gaussian_splatting
 from usd_mitsuba import translator
 from usd_mitsuba import util
@@ -64,6 +66,35 @@ def test_convert_gaussian_splats():
   # Test full stage conversion
   scene_dict = translator.convert_to_mitsuba(stage)
   assert splat_id in scene_dict
+
+
+@pytest.mark.parametrize('degree', [-2, 10])
+def test_convert_gaussian_splats_unsupported_sh_degree(degree: int):
+  stage = Usd.Stage.CreateInMemory()
+  prim = stage.DefinePrim('/World/Splat', 'ParticleField3DGaussianSplat')
+  usd_splat = UsdVol.ParticleField3DGaussianSplat(prim)
+  usd_splat.GetPositionsAttr().Set(Vt.Vec3fArray([Gf.Vec3f(0.0)] * 2))
+  usd_splat.GetScalesAttr().Set(Vt.Vec3fArray([Gf.Vec3f(0.1)] * 2))
+  usd_splat.GetOrientationsAttr().Set(Vt.QuatfArray([Gf.Quatf(1.0)] * 2))
+  usd_splat.GetOpacitiesAttr().Set(Vt.FloatArray([0.5] * 2))
+  usd_splat.GetRadianceSphericalHarmonicsDegreeAttr().Set(degree)
+  # A coefficient count that matches `(degree + 1)^2` per splat.
+  usd_splat.GetRadianceSphericalHarmonicsCoefficientsAttr().Set(
+      Vt.Vec3fArray([Gf.Vec3f(0.2, 0.4, 0.6)] * (2 * (degree + 1) ** 2))
+  )
+
+  res = gaussian_splatting.convert_gaussian_splats(prim, Usd.TimeCode.Default())
+  np.testing.assert_array_equal(
+      np.array(res[util.get_mitsuba_id(prim)]['sh_coeffs']), np.ones((2, 3))
+  )
+
+
+@pytest.mark.parametrize('degree', [-1, 10])
+def test_rotate_sh_coefficients_unsupported_degree(degree: int):
+  with pytest.raises(ValueError, match='Unsupported SH degree'):
+    hdmitsuba_ext.rotate_sh_coefficients(
+        Vt.Vec3fArray(), degree, Gf.Quatf(1.0), False
+    )
 
 
 def test_convert_gaussian_splats_adaptive_clamping_and_opacity_floor():

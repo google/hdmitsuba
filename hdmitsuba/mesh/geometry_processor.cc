@@ -172,14 +172,26 @@ bool EarClipPolygon(absl::Span<const GfVec3f> points,
   }
   if (convex) return false;
 
-  absl::InlinedVector<int, 8> ring(count);
+  absl::InlinedVector<int, 8> ring(count), reflex;
   std::iota(ring.begin(), ring.end(), 0);
+  // Bounds the point-in-triangle tests, which take O(n^3) time on overlapping
+  // polygons whose ears all contain other vertices (valid polygons need about
+  // n * r tests for r reflex vertices).
+  int64_t budget = int64_t{4} * count * count;
   // Resume the ear search next to the last clip, which keeps typical inputs at
   // O(n^2) instead of rescanning the ring from the start.
   int start = 0;
   while (ring.size() > 3) {
     int m = static_cast<int>(ring.size()), clip = -1, fallback = -1;
-    for (int k = 0; k < m; ++k) {
+    // Only reflex (or degenerate) vertices can lie inside an ear.
+    reflex.clear();
+    for (int i = 0; i < m; ++i) {
+      if (Cross2D(pts_2d[ring[(i + m - 1) % m]], pts_2d[ring[i]],
+                  pts_2d[ring[(i + 1) % m]]) <= 0.0) {
+        reflex.push_back(ring[i]);
+      }
+    }
+    for (int k = 0; k < m && budget > 0; ++k) {
       int i = (start + k) % m;
       const GfVec2d &a = pts_2d[ring[(i + m - 1) % m]], &b = pts_2d[ring[i]],
                     &c = pts_2d[ring[(i + 1) % m]];
@@ -187,7 +199,8 @@ bool EarClipPolygon(absl::Span<const GfVec3f> points,
       if (area2 <= 0.0) continue;
       if (fallback < 0) fallback = i;
       double tol = 1e-12 * area2;
-      if (std::none_of(ring.begin(), ring.end(), [&](int idx) {
+      if (std::none_of(reflex.begin(), reflex.end(), [&](int idx) {
+            --budget;
             const GfVec2d& p = pts_2d[idx];
             return p != a && p != b && p != c && Cross2D(a, b, p) >= -tol &&
                    Cross2D(b, c, p) >= -tol && Cross2D(c, a, p) >= -tol;
@@ -195,6 +208,13 @@ bool EarClipPolygon(absl::Span<const GfVec3f> points,
         clip = i;
         break;
       }
+    }
+    if (clip < 0 && budget <= 0) {
+      // Fan the remaining ring, as triangles may already have been emitted.
+      for (int i = 1; i + 1 < m; ++i) {
+        emit_tri(verts[ring[0]], verts[ring[i]], verts[ring[i + 1]]);
+      }
+      return true;
     }
     if (clip < 0) clip = std::max(fallback, 0);
     emit_tri(verts[ring[(clip + m - 1) % m]], verts[ring[clip]],

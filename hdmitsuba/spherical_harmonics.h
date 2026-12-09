@@ -20,9 +20,13 @@
 
 PXR_NAMESPACE_OPEN_SCOPE
 
+// Maximum SH degree supported by `dr::sh_eval`.
+constexpr int kMaxShDegree = 9;
+
 // Rotates real SH coefficients (`count * (degree + 1)^2` entries) by `rotation`
 // in Dr.Jit's Condon-Shortley `dr::sh_eval` basis, followed by the point
 // reflection `d -> -d` if `reflect` (for transforms with negative determinant).
+// Throws `std::invalid_argument` if `degree` is outside `[0, kMaxShDegree]`.
 VtVec3fArray RotateShCoefficients(const VtVec3fArray& sh_coeffs, int degree,
                                   const GfQuatf& rotation, bool reflect);
 

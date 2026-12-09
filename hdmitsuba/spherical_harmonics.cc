@@ -16,6 +16,8 @@
 
 #include <cmath>
 #include <cstddef>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <pxr/base/gf/quatd.h>
@@ -30,15 +32,19 @@ PXR_NAMESPACE_OPEN_SCOPE
 
 VtVec3fArray RotateShCoefficients(const VtVec3fArray& sh_coeffs, int degree,
                                   const GfQuatf& rotation, bool reflect) {
+  if (degree < 0 || degree > kMaxShDegree) {
+    throw std::invalid_argument("Unsupported SH degree " +
+                                std::to_string(degree));
+  }
   const GfQuatd q = GfQuatd(rotation).GetNormalized();
-  if (degree <= 0 || (!reflect && q.GetImaginary().GetLengthSq() <= 1e-12)) {
+  if (degree == 0 || (!reflect && q.GetImaginary().GetLengthSq() <= 1e-12)) {
     return sh_coeffs;
   }
 
   // Block-diagonal rotation matrix over all coefficients, built with the
   // Ivanic-Ruedenberg (1996) recurrence in the phase-free real SH basis, where
   // (l, m) has index l * l + l + m and band 1 corresponds to (y, z, x).
-  const int num_coeffs = (degree + 1) * (degree + 1);
+  const size_t num_coeffs = static_cast<size_t>(degree + 1) * (degree + 1);
   std::vector<double> rot(num_coeffs * num_coeffs);
   auto M = [&](int l, int m, int n) -> double& {
     return rot[(l * l + l + m) * num_coeffs + (l * l + l + n)];
@@ -94,7 +100,7 @@ VtVec3fArray RotateShCoefficients(const VtVec3fArray& sh_coeffs, int degree,
   for (int l = 0; l <= degree; ++l) {
     const bool flip = reflect && (l & 1);
     for (int r = l * l; r < (l + 1) * (l + 1); ++r) {
-      for (int c = 0; c < num_coeffs; ++c) {
+      for (size_t c = 0; c < num_coeffs; ++c) {
         const double v = rot[r * num_coeffs + c];
         mat[r * num_coeffs + c] =
             static_cast<float>((((r + c) & 1) != 0) != flip ? -v : v);
