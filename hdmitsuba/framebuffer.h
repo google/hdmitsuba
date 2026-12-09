@@ -64,6 +64,23 @@ inline bool IsLuminanceToColor(int src_channels, int dst_channels,
          (dst_channels == 3 || dst_channels == 4);
 }
 
+inline std::vector<float> NearestUpscale(const float* src, size_t src_w,
+                                         size_t src_h, size_t src_stride,
+                                         size_t dst_w, size_t dst_h,
+                                         size_t copy_count) {
+  std::vector<float> out(dst_w * dst_h * copy_count);
+  for (size_t y = 0; y < dst_h; ++y) {
+    const float* src_row = src + ((y * src_h) / dst_h) * src_w * src_stride;
+    float* dst_row = out.data() + y * dst_w * copy_count;
+    for (size_t x = 0; x < dst_w; ++x) {
+      std::memcpy(dst_row + x * copy_count,
+                  src_row + ((x * src_w) / dst_w) * src_stride,
+                  copy_count * sizeof(float));
+    }
+  }
+  return out;
+}
+
 }  // namespace detail
 
 // Copies data from a host float buffer (backed by a Mitsuba Tensor) to a Hydra
@@ -97,10 +114,28 @@ void CopyFromHostToRenderBuffer(
   const auto [crop_x, crop_y, crop_w, crop_h] =
       detail::ResolveCropRect(crop_window, dst_width, dst_height);
 
-  if (crop_w != tensor.shape()[1] || crop_h != tensor.shape()[0]) {
+  const size_t src_h = tensor.shape()[0];
+  const size_t src_w = tensor.shape()[1];
+  if (src_w == 0 || src_h == 0 || src_w > crop_w || src_h > crop_h) {
     TF_FATAL_ERROR(
-        "Tensor dimensions do not match crop window: %lu x %lu vs %lu x %lu",
-        crop_w, crop_h, tensor.shape()[1], tensor.shape()[0]);
+        "Tensor dimensions do not fit crop window: %zu x %zu vs %zu x %zu",
+        crop_w, crop_h, src_w, src_h);
+  }
+  std::vector<float> upscaled_src;
+  std::vector<float> upscaled_alpha;
+  if (src_w != crop_w || src_h != crop_h) {
+    upscaled_src = detail::NearestUpscale(src_data + src_offset, src_w, src_h,
+                                          src_channels, crop_w, crop_h,
+                                          static_cast<size_t>(channels));
+    src_data = upscaled_src.data();
+    src_channels = static_cast<size_t>(channels);
+    src_offset = 0;
+    if (alpha_data != nullptr) {
+      upscaled_alpha = detail::NearestUpscale(alpha_data, src_w, src_h,
+                                              alpha_stride, crop_w, crop_h, 1);
+      alpha_data = upscaled_alpha.data();
+      alpha_stride = 1;
+    }
   }
 
   const bool is_cropped = (crop_x != 0 || crop_y != 0 || crop_w != dst_width ||
@@ -230,6 +265,14 @@ void PerformBatchedCopy(
 
     const auto [crop_x, crop_y, crop_w, crop_h] =
         detail::ResolveCropRect(crop_window, dst_width, dst_height);
+    const size_t src_h = tensor.shape()[0];
+    const size_t src_w = tensor.shape()[1];
+    if (!TF_VERIFY(src_w > 0 && src_h > 0 && src_w <= crop_w && src_h <= crop_h,
+                   "Tensor dimensions do not fit crop window: %zu x %zu vs "
+                   "%zu x %zu",
+                   src_w, src_h, crop_w, crop_h)) {
+      return;
+    }
 
     const uint32_t src_channels = static_cast<uint32_t>(tensor.shape()[2]);
     auto op_u32 = [](size_t v) {
@@ -251,8 +294,16 @@ void PerformBatchedCopy(
     const UInt32 r_topdown = (h_op - 1u) - dst_row;
     const Mask in_crop = (dst_x >= cx) && (dst_x < cx + cw) &&
                          (r_topdown >= cy) && (r_topdown < cy + ch);
+    UInt32 local_x = dst_x - cx;
+    UInt32 local_y = r_topdown - cy;
+    UInt32 src_stride_x = cw;
+    if (src_w != crop_w || src_h != crop_h) {
+      src_stride_x = op_u32(src_w);
+      local_x = (local_x * src_stride_x) / cw;
+      local_y = (local_y * op_u32(src_h)) / ch;
+    }
     const UInt32 src_pixel_idx =
-        dr::select(in_crop, (r_topdown - cy) * cw + (dst_x - cx), 0u);
+        dr::select(in_crop, local_y * src_stride_x + local_x, 0u);
     const Float padded_alpha = dr::select(in_crop, Float(1.0f), Float(0.0f));
     const UInt32 src_base = src_pixel_idx * src_channels;
 

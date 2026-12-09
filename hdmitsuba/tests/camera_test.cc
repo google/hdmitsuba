@@ -162,6 +162,43 @@ TEST(FramebufferCopyTest, MapAfterAllocateReturnsZeros) {
   buffer.Unmap();
 }
 
+TEST(FramebufferCopyTest, UpscalingNearestNeighbor) {
+  // Cropped 2x2 -> 4x4 inside 6x6 RGBA with vertical flip and strided alpha.
+  const float rgb[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  const float rgba[] = {0, 0, 0, .1f, 0, 0, 0, .2f, 0, 0, 0, .3f, 0, 0, 0, .4f};
+  HdMitsubaRenderBuffer buf(SdfPath("/up_crop"));
+  ASSERT_TRUE(buf.Allocate(GfVec3i(6, 6, 1), HdFormatFloat32Vec4, false));
+  CopyFromHostToRenderBuffer(&buf, rgb, ShapeOnlyTensor{{2, 2, 3}}, 0, 3, false,
+                             GfRect2i(GfVec2i(1, 1), 4, 4), rgba + 3, 4);
+  const auto* out = static_cast<const float*>(buf.Map());
+  for (int y = 0; y < 6; ++y) {
+    for (int x = 0; x < 6; ++x) {
+      const float* dp = out + (y * 6 + x) * 4;
+      if (x < 1 || x >= 5 || y < 1 || y >= 5) {
+        EXPECT_EQ(dp[0], 0.0f);
+        EXPECT_EQ(dp[3], 0.0f);
+      } else {
+        const int idx = ((y < 3) ? 1 : 0) * 2 + ((x < 3) ? 0 : 1);
+        EXPECT_EQ(dp[0], rgb[idx * 3]);
+        EXPECT_EQ(dp[2], rgb[idx * 3 + 2]);
+        EXPECT_EQ(dp[3], rgba[idx * 4 + 3]);
+      }
+    }
+  }
+  buf.Unmap();
+
+  // Odd-width integer upscaling (2x1 -> 5x2): x={0,1,2}->3, x={3,4}->7.
+  const float int_src[] = {3.f, 7.f};
+  HdMitsubaRenderBuffer int_buf(SdfPath("/up_int"));
+  ASSERT_TRUE(int_buf.Allocate(GfVec3i(5, 2, 1), HdFormatInt32, false));
+  CopyFromHostToRenderBuffer(&int_buf, int_src, ShapeOnlyTensor{{1, 2, 1}}, 0,
+                             1, true);
+  const auto* iout = static_cast<const int32_t*>(int_buf.Map());
+  EXPECT_EQ(std::vector<int32_t>(iout, iout + 10),
+            (std::vector<int32_t>{3, 3, 3, 7, 7, 3, 3, 3, 7, 7}));
+  int_buf.Unmap();
+}
+
 TEST(HdMitsubaRenderDelegateTest, ExposesRenderSettingDefaults) {
   HdMitsubaRenderDelegate delegate;
   auto find_default = [&](const TfToken& key) -> VtValue {
