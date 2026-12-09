@@ -84,6 +84,16 @@ class MitsubaViewportProperties(
   interactive_samples_per_pass: bpy.props.IntProperty(
       name="Samples Per Pass", default=1, min=1, soft_max=64
   )
+  interactive_downsample: bpy.props.IntProperty(
+      name="Downsample Factor",
+      description=(
+          "Render the initial interactive frame at 1/N resolution while"
+          " navigating or editing (1 disables downsampling)"
+      ),
+      default=2,
+      min=1,
+      soft_max=8,
+  )
   max_depth: bpy.props.IntProperty(
       name="Viewport Max Depth",
       description="Maximum path length in viewport renders (-1 for unlimited)",
@@ -171,6 +181,9 @@ class MitsubaHydraRenderEngine(bpy.types.HydraRenderEngine):
         "mitsuba:interactive_samples_per_pass": (
             sampling.interactive_samples_per_pass
         ),
+        "mitsuba:interactive_downsample": (
+            sampling.interactive_downsample if is_viewport else 1
+        ),
         "mitsuba:integrator:type": props.integrator_type,
         "mitsuba:seed": props.seed,
         "mitsuba:use_kernel_freezing": props.use_kernel_freezing,
@@ -229,6 +242,7 @@ class MITSUBA_HYDRA_RENDER_PT_sampling_viewport(_MitsubaPanel):
     settings = context.scene.hydra_mitsuba.viewport
     layout.prop(settings, "sample_count")
     layout.prop(settings, "interactive_samples_per_pass")
+    layout.prop(settings, "interactive_downsample")
     layout.prop(settings, "denoise")
 
 
