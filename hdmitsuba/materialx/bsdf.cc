@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -119,11 +120,29 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
             break;
           case Op::ClosureDielectric:
           case Op::ClosureConductor:
-          case Op::ClosureGenSchlick:
+          case Op::ClosureGenSchlick: {
             leaf.mf_idx = num_microfacet_++;
             if (key.need_tangent) surf_flags |= +BSDFFlags::Anisotropic;
             surf_flags |= +BSDFFlags::NonSymmetric;
+            auto args = p.Args(n);
+            const Node& rough = p.nodes[args[MicrofacetArg::kRoughness]];
+            bool const_smooth =
+                rough.op == Op::Const &&
+                p.consts[rough.imm] <= detail::kDielectricMsMinAlpha;
+            int scatter_mode = ScatterMode(n);
+            leaf.use_dielectric_ms =
+                !const_smooth &&
+                detail::UseDielectricMs(
+                    ToMicrofacetKind(n.op), (n.imm & kScatterThinWalled) != 0,
+                    scatter_mode == kScatterR, scatter_mode == kScatterT,
+                    args[MicrofacetArg::kTfThickness] != kInvalidNode);
+            if constexpr (dr::is_jit_v<Float>) {
+              if (leaf.use_dielectric_ms && !dielectric_lut_) {
+                dielectric_lut_ = detail::GetDielectricLut<LutFloat32>();
+              }
+            }
             break;
+          }
           case Op::ClosureChiangHair:
             leaf.hair_idx = num_hair_++;
             surf_flags |= BSDFFlags::Anisotropic | BSDFFlags::NonSymmetric;
@@ -340,6 +359,9 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
     }
     Base::traverse_cb(payload, cb);
     eval_.TraverseCb(payload, cb);
+    if constexpr (dr::is_jit_v<Float>) {
+      if (dielectric_lut_) dielectric_lut_->TraverseCb(payload, cb);
+    }
   }
 
   MI_DECLARE_CLASS(MtlxBsdf)
@@ -357,6 +379,7 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
     size_t frame;
     int mf_idx = -1;
     int hair_idx = -1;
+    bool use_dielectric_ms = false;
   };
 
   using SpecVec = absl::InlinedVector<UnpolarizedSpectrum, 8>;
@@ -397,6 +420,13 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
 
   static uint16_t ScatterMode(const Node& n) {
     return n.imm & kScatterModeMask;
+  }
+
+  static detail::MicrofacetKind ToMicrofacetKind(Op op) {
+    return op == Op::ClosureDielectric ? detail::MicrofacetKind::Dielectric
+           : op == Op::ClosureConductor
+               ? detail::MicrofacetKind::Conductor
+               : detail::MicrofacetKind::GeneralizedSchlick;
   }
 
   FrameKey LeafFrameKey(const Node& n) const {
@@ -448,10 +478,7 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
     auto args = Prog().Args(n);
     detail::MicrofacetParams<Float, Spectrum> m;
     int sm = ScatterMode(n);
-    m.kind = n.op == Op::ClosureDielectric ? detail::MicrofacetKind::Dielectric
-             : n.op == Op::ClosureConductor
-                 ? detail::MicrofacetKind::Conductor
-                 : detail::MicrofacetKind::GeneralizedSchlick;
+    m.kind = ToMicrofacetKind(n.op);
     m.refl_on = sm != kScatterT && ctx.is_enabled(BSDFFlags::GlossyReflection);
     m.trans_on =
         sm != kScatterR && ctx.is_enabled(BSDFFlags::GlossyTransmission);
@@ -492,6 +519,7 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
       m.tf_ior = ReadVal(args[MicrofacetArg::kTfIor], s).x();
     }
     m.wavelengths = s.wavelengths;
+    m.dielectric_lut = dielectric_lut_.get();
     return m;
   }
 
@@ -712,11 +740,17 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
       for (const Leaf& leaf : leaves_) {
         if (leaf.mf_idx < 0) continue;
         const Node& n = Prog().nodes[leaf.node];
-        if (!LeafEnabled(ctx, n) &&
+        bool enabled = LeafEnabled(ctx, n);
+        if (!enabled &&
             (!(n.flags & kNodeClosureNeedsTp) || !LeafHasLayerThroughput(n))) {
           continue;
         }
-        s.microfacet[leaf.mf_idx] = BuildMicrofacetParams(ctx, n, s);
+        auto& m = s.microfacet[leaf.mf_idx];
+        m = BuildMicrofacetParams(ctx, n, s);
+        if (compute_probs && enabled && leaf.use_dielectric_ms) {
+          m.ms = detail::EvalDielectricMsState(m, s.wi_local[leaf.frame],
+                                               s.surf_active);
+        }
       }
     }
     if (num_hair_ > 0 && (ctx.type_mask & +BSDFFlags::Glossy) != 0u) {
@@ -990,7 +1024,9 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
     return {f, pdf};
   }
 
+  using LutFloat32 = dr::float32_array_t<dr::detached_t<Float>>;
   Evaluator<Float, Spectrum> eval_;
+  std::shared_ptr<detail::DielectricLut<LutFloat32>> dielectric_lut_;
   bool has_layers_ = false;
   int num_microfacet_ = 0;
   int num_hair_ = 0;
