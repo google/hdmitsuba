@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import threading
+from typing import Any
 
 import mitsuba as mi
 import numpy as np
@@ -101,6 +102,7 @@ def test_interactive_samples_per_pass_updates_dynamically(
           'enableInteractive': True,
           'mitsuba:sampler:sample_count': 8,
           'mitsuba:interactive_samples_per_pass': 1,
+          'mitsuba:interactive_downsample': 1,
           'mitsuba:use_kernel_freezing': use_kernel_freezing,
       },
   )
@@ -116,6 +118,7 @@ def test_interactive_samples_per_pass_updates_dynamically(
           'enableInteractive': True,
           'mitsuba:sampler:sample_count': 8,
           'mitsuba:interactive_samples_per_pass': 4,
+          'mitsuba:interactive_downsample': 1,
           'mitsuba:use_kernel_freezing': use_kernel_freezing,
       },
   )
@@ -141,6 +144,7 @@ def test_interactive_samples_per_pass_updates_dynamically(
           'enableInteractive': True,
           'mitsuba:sampler:sample_count': 12,
           'mitsuba:interactive_samples_per_pass': 4,
+          'mitsuba:interactive_downsample': 1,
           'mitsuba:use_kernel_freezing': use_kernel_freezing,
       },
   )
@@ -177,6 +181,7 @@ def test_interactive_matches_non_interactive_odd_sample_count(
           'enableInteractive': True,
           'mitsuba:sampler:sample_count': 7,
           'mitsuba:interactive_samples_per_pass': 2,
+          'mitsuba:interactive_downsample': 1,
           'mitsuba:use_kernel_freezing': use_kernel_freezing,
       },
   )
@@ -221,6 +226,7 @@ def test_seed_change_resets_progressive_rendering(use_kernel_freezing: bool):
           'enableInteractive': True,
           'mitsuba:sampler:sample_count': 4,
           'mitsuba:interactive_samples_per_pass': 2,
+          'mitsuba:interactive_downsample': 1,
           'mitsuba:seed': 0,
           'mitsuba:use_kernel_freezing': use_kernel_freezing,
       },
@@ -239,6 +245,7 @@ def test_seed_change_resets_progressive_rendering(use_kernel_freezing: bool):
           'enableInteractive': True,
           'mitsuba:sampler:sample_count': 4,
           'mitsuba:interactive_samples_per_pass': 2,
+          'mitsuba:interactive_downsample': 1,
           'mitsuba:seed': 2,
           'mitsuba:use_kernel_freezing': use_kernel_freezing,
       },
@@ -269,6 +276,7 @@ def test_interactive_denoise_preserves_raw_accumulation(variant: str):
       engine: usd_render.RenderEngine,
       denoise: bool,
       sample_count: int = 2,
+      downsample: int = 1,
       interactive: bool = True,
   ) -> None:
     engine.configure(
@@ -279,6 +287,7 @@ def test_interactive_denoise_preserves_raw_accumulation(variant: str):
             'mitsuba:variant': variant,
             'enableInteractive': interactive,
             'mitsuba:sampler:sample_count': sample_count,
+            'mitsuba:interactive_downsample': downsample,
             'mitsuba:denoise': denoise,
         },
     )
@@ -321,7 +330,22 @@ def test_interactive_denoise_preserves_raw_accumulation(variant: str):
   denoised_engine.render()
   assert denoised_engine.is_converged()
 
-  # Switching to batch mode must select non-interactive denoiser quality.
+  # Coarse-to-fine denoising (exercises 2-slot cache across coarse/full).
+  configure(reference_engine, denoise=False, sample_count=1, downsample=2)
+  configure(denoised_engine, denoise=True, sample_count=1, downsample=2)
+  raw_c, den_c = (
+      reference_engine.render()['color'],
+      denoised_engine.render()['color'],
+  )
+  assert denoised_engine.get_render_stats()['numCompletedSamples'] == 0
+  np.testing.assert_array_equal(den_c[:, 0::2], den_c[:, 1::2])
+  assert not np.allclose(den_c[..., :3], raw_c[..., :3])
+  assert not np.allclose(
+      denoised_engine.render()['color'][..., :3],
+      reference_engine.render()['color'][..., :3],
+  )
+  assert denoised_engine.is_converged()
+
   fresh_batch = usd_render.RenderEngine(stage)
   configure(denoised_engine, denoise=True, sample_count=1, interactive=False)
   configure(fresh_batch, denoise=True, sample_count=1, interactive=False)
@@ -343,6 +367,7 @@ def test_purpose_change_resets_progressive_rendering():
       'enableInteractive': True,
       'mitsuba:sampler:sample_count': 4,
       'mitsuba:interactive_samples_per_pass': 2,
+      'mitsuba:interactive_downsample': 1,
       'mitsuba:use_kernel_freezing': True,
   }
 
@@ -451,3 +476,94 @@ def test_concurrent_render_engines():
     t.join()
   assert vp_stage is not None
   assert not errors, errors
+
+
+@pytest.mark.parametrize(
+    'variant', ['llvm_ad_rgb', 'cuda_ad_rgb', 'metal_ad_rgb']
+)
+def test_interactive_coarse_to_fine(variant: str):
+  try:
+    mi.set_variant(variant)
+  except ImportError as error:
+    pytest.skip(f'Variant {variant} is not available: {error}')
+
+  def make_stage(res: tuple[int, int]) -> Usd.Stage:
+    s = _create_stage()
+    UsdGeom.Mesh.Get(s, '/World/Quad').AddRotateZOp().Set(17.0)
+    s.GetPrimAtPath('/Render/PrimarySettings').CreateAttribute(
+        UsdRender.Tokens.resolution, Sdf.ValueTypeNames.Int2
+    ).Set(Gf.Vec2i(*res))
+    return s
+
+  stage = make_stage((64, 48))
+  base: dict[str, Any] = {
+      'mitsuba:variant': variant,
+      'enableInteractive': True,
+      'mitsuba:sampler:sample_count': 4,
+      'mitsuba:interactive_samples_per_pass': 2,
+      'mitsuba:seed': 7,
+  }
+
+  def cfg(s: Usd.Stage = stage, **extra: Any) -> usd_render.RenderEngine:
+    eng = usd_render.RenderEngine(s)
+    eng.configure(
+        hydra_delegate_id='HdMitsubaRendererPlugin',
+        render_settings_path='/Render/PrimarySettings',
+        overrides={**base, **extra},
+    )
+    return eng
+
+  # Default interactive_downsample=2 renders a 1/2-res coarse pass first.
+  engine = cfg()
+  coarse = engine.render()['color']
+  assert engine.get_render_stats()['numCompletedSamples'] == 0
+  np.testing.assert_array_equal(coarse[0::2, 0::2], coarse[0::2, 1::2])
+  np.testing.assert_array_equal(coarse[0::2, 0::2], coarse[1::2, 0::2])
+  half_ref = cfg(
+      make_stage((32, 24)),
+      **{
+          'mitsuba:sampler:sample_count': 1,
+          'mitsuba:interactive_downsample': 1,
+      },
+  ).render()['color']
+  np.testing.assert_allclose(coarse[0::2, 0::2], half_ref, atol=1e-5)
+
+  # Panning stays coarse; stopping converges identically to downsample=1.
+  UsdGeom.Camera.Get(stage, '/World/Camera').GetOrderedXformOps()[0].Set(
+      Gf.Vec3d(0.5, 0.0, 5.0)
+  )
+  panned = engine.render()['color']
+  assert engine.get_render_stats()['numCompletedSamples'] == 0
+  np.testing.assert_array_equal(panned[0::2, 0::2], panned[0::2, 1::2])
+  assert not np.allclose(panned, coarse, atol=1e-3)
+
+  full_1 = engine.render()['color']
+  assert engine.get_render_stats()['numCompletedSamples'] == 2
+  assert not np.allclose(full_1[0::2, 0::2], full_1[0::2, 1::2])
+  converged = engine.render()['color']
+  assert engine.is_converged()
+  ref = cfg(**{'mitsuba:interactive_downsample': 1})
+  ref.render()
+  np.testing.assert_allclose(
+      converged, ref.render()['color'], rtol=1e-5, atol=1e-5
+  )
+
+  if variant == 'llvm_ad_rgb':
+    # Cropped coarse preview upscales within crop and zeroes exterior.
+    rs = UsdRender.Settings.Get(stage, '/Render/PrimarySettings')
+    rs.CreateDataWindowNDCAttr().Set((0.25, 0.25, 0.75, 0.75))
+    crop_eng = cfg(**{'mitsuba:sampler:sample_count': 2})
+    crop_c = crop_eng.render()['color']
+    np.testing.assert_array_equal(
+        crop_c[12:36:2, 16:48:2], crop_c[12:36:2, 17:48:2]
+    )
+    np.testing.assert_array_equal(crop_c[:12, :, :3], 0.0)
+    np.testing.assert_allclose(
+        crop_eng.render()['color'],
+        cfg(**{
+            'mitsuba:sampler:sample_count': 2,
+            'mitsuba:interactive_downsample': 1,
+        }).render()['color'],
+        rtol=1e-5,
+        atol=1e-5,
+    )

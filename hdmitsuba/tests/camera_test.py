@@ -562,7 +562,10 @@ def test_per_camera_sampler_progressive_convergence():
   engine.configure(
       hydra_delegate_id='HdMitsubaRendererPlugin',
       camera_path='/root/ThinLensCamera',
-      overrides={'enableInteractive': True},
+      overrides={
+          'enableInteractive': True,
+          'mitsuba:interactive_downsample': 1,
+      },
   )
   engine.render()
   assert not engine.is_converged()
