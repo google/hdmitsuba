@@ -98,19 +98,25 @@ def get_surface_sensor_bindings(
 def _clamped_film_crop(
     width: int,
     height: int,
-    offset_x: int,
-    offset_y: int,
-    crop_width: int,
-    crop_height: int,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
 ) -> dict[str, int]:
   """Returns film crop properties clamped to `[0, width) x [0, height)`."""
-  offset_x = max(0, min(offset_x, width - 1))
-  offset_y = max(0, min(offset_y, height - 1))
+  clamped_x0 = max(0, x0)
+  clamped_y0 = max(0, y0)
+  clamped_x1 = min(width, x1)
+  clamped_y1 = min(height, y1)
+  if (clamped_x0, clamped_y0, clamped_x1, clamped_y1) == (0, 0, width, height):
+    return {}
+  offset_x = min(clamped_x0, width - 1)
+  offset_y = min(clamped_y0, height - 1)
   return {
       'crop_offset_x': offset_x,
       'crop_offset_y': offset_y,
-      'crop_width': max(1, min(crop_width, width - offset_x)),
-      'crop_height': max(1, min(crop_height, height - offset_y)),
+      'crop_width': max(1, clamped_x1 - offset_x),
+      'crop_height': max(1, clamped_y1 - offset_y),
   }
 
 
@@ -231,16 +237,14 @@ def usd_to_mitsuba(
           != (0.0, 0.0, 1.0, 1.0)
       ):
         xmin, ymin, xmax, ymax = data_window_ndc
-        offset_x = round(xmin * width)
-        offset_y = round((1.0 - ymax) * height)
         film_dict.update(
             _clamped_film_crop(
                 width,
                 height,
-                offset_x,
-                offset_y,
-                round(xmax * width) - offset_x,
-                round((1.0 - ymin) * height) - offset_y,
+                round(xmin * width),
+                round((1.0 - ymax) * height),
+                round(xmax * width),
+                round((1.0 - ymin) * height),
             )
         )
 

@@ -26,8 +26,8 @@
 
 #include <absl/container/flat_hash_map.h>
 #include <pxr/base/gf/camera.h>
+#include <pxr/base/gf/half.h>
 #include <pxr/base/gf/vec2i.h>
-#include <pxr/base/gf/vec3f.h>
 #include <pxr/base/gf/vec3i.h>
 #include <pxr/base/gf/vec4d.h>
 #include <pxr/base/gf/vec4f.h>
@@ -55,6 +55,9 @@
 #include <pxr/pxr.h>
 #include <pxr/usd/ar/resolverScopedCache.h>
 #include <pxr/usd/sdf/path.h>
+#include <pxr/usd/sdf/schema.h>
+#include <pxr/usd/sdf/types.h>
+#include <pxr/usd/sdf/valueTypeName.h>
 #include <pxr/usd/usd/common.h>
 #include <pxr/usd/usd/primRange.h>
 #include <pxr/usd/usd/timeCode.h>
@@ -73,8 +76,6 @@ PXR_NAMESPACE_USING_DIRECTIVE
 
 namespace hdmitsuba {
 
-TF_DEFINE_PRIVATE_TOKENS(HdRenderEngineDataTypeTokens,
-                         (color3f)(color4f)(float3)(float4));
 TF_DEFINE_PRIVATE_TOKENS(HdRenderEngineTokens, (renderBufferDescriptor));
 
 class EngineSceneDelegate final : public HdSceneDelegate {
@@ -156,18 +157,36 @@ std::vector<RenderEngine::AovInfo> GetAovInfos(
     if (name.empty()) {
       throw std::invalid_argument("Invalid AOV:RenderVar Basename empty.");
     }
-    // Honor the RenderVar's request for 3 vs. 4 channels (e.g., "color3f" vs.
-    // "color4f") when the delegate's default is a float RGB(A) format.
-    if (descriptor.format == HdFormatFloat32Vec3 ||
-        descriptor.format == HdFormatFloat32Vec4) {
-      const auto& tokens = HdRenderEngineDataTypeTokens;
-      if (var.dataType == tokens->color3f || var.dataType == tokens->float3) {
-        descriptor.format = HdFormatFloat32Vec3;
-        descriptor.clearValue = VtValue(GfVec3f(0.0f));
-      } else if (var.dataType == tokens->color4f ||
-                 var.dataType == tokens->float4) {
-        descriptor.format = HdFormatFloat32Vec4;
-        descriptor.clearValue = VtValue(GfVec4f(0.0f));
+    // Honor float/half precision and RGB(A) channel count from RenderVar
+    // dataType when the delegate's default is a float format.
+    if (HdGetComponentFormat(descriptor.format) == HdFormatFloat32) {
+      if (const SdfValueTypeName type =
+              SdfSchema::GetInstance().FindType(var.dataType);
+          type && type.IsScalar()) {
+        const VtValue zero = type.GetDefaultValue();
+        const HdType hd_type = HdGetValueTupleType(zero).type;
+        if (hd_type != HdTypeInvalid) {
+          const HdType comp = HdGetComponentType(hd_type);
+          const size_t req_ch = HdGetComponentCount(hd_type);
+          const size_t def_ch = HdGetComponentCount(descriptor.format);
+          const bool ch_ok =
+              req_ch == def_ch || (def_ch >= 3 && (req_ch == 3 || req_ch == 4));
+          if (ch_ok && (comp == HdTypeFloat || comp == HdTypeHalfFloat)) {
+            const HdFormat base =
+                comp == HdTypeHalfFloat ? HdFormatFloat16 : HdFormatFloat32;
+            const HdFormat new_format =
+                static_cast<HdFormat>(static_cast<int>(base) + req_ch - 1);
+            if (new_format != descriptor.format) {
+              descriptor.format = new_format;
+              descriptor.clearValue =
+                  (comp == HdTypeHalfFloat &&
+                   descriptor.clearValue.IsHolding<float>())
+                      ? VtValue(
+                            GfHalf(descriptor.clearValue.UncheckedGet<float>()))
+                      : zero;
+            }
+          }
+        }
       }
     }
     descriptor.aovSettings = SettingsMapFromVtDict(var.namespacedSettings);
@@ -353,7 +372,7 @@ std::vector<RenderEngine::AovInfo> ResolveAovInfos(
   }
   if (aovs.empty()) {
     aovs.push_back({.renderVarPath = SdfPath{"/Render/Vars/color"},
-                    .dataType = HdRenderEngineDataTypeTokens->color3f,
+                    .dataType = SdfValueTypeNames->Color3f.GetAsToken(),
                     .sourceName = "color",
                     .sourceType = TfToken{},
                     .namespacedSettings = VtDictionary{}});

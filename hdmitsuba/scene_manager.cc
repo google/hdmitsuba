@@ -279,8 +279,11 @@ std::optional<GfRect2i> ResolveCropWindow(
     unsigned int buffer_width, unsigned int buffer_height) {
   GfRect2i full_rect(GfVec2i(0, 0), static_cast<int>(buffer_width),
                      static_cast<int>(buffer_height));
-  if (hydra_crop_window.has_value() && *hydra_crop_window != full_rect) {
-    return hydra_crop_window;
+  if (hydra_crop_window.has_value()) {
+    GfRect2i clamped = hydra_crop_window->GetIntersection(full_rect);
+    if (clamped != full_rect) {
+      return clamped;
+    }
   }
   if (film_crop.Empty() || buffer_width == 0 || buffer_height == 0) {
     return std::nullopt;
@@ -744,6 +747,9 @@ class SceneModel final : public SceneManager {
     }
     const unsigned int buffer_width = primary_buffer->GetWidth();
     const unsigned int buffer_height = primary_buffer->GetHeight();
+    if (buffer_width == 0 || buffer_height == 0) {
+      return;
+    }
 
     if (scene_->sensors().empty()) {
       TF_RUNTIME_ERROR("No sensor specified for Mitsuba scene.");
@@ -839,6 +845,24 @@ class SceneModel final : public SceneManager {
                                     ? active_camera->film_crop
                                     : FilmCrop{},
                                 buffer_width, buffer_height);
+    if (effective_crop_window.has_value() && effective_crop_window->IsEmpty()) {
+      last_full_size_ = target_size;
+      last_full_crop_offset_ = ScalarPoint2u(0, 0);
+      last_full_crop_size_ = ScalarVector2u(0, 0);
+      accum_buffer_ = TensorXf();
+      current_progressive_sample_ = static_cast<int>(EffectiveSampleCount());
+      reset_progressive_ = false;
+      denoiser_.Reset();
+      if (pass_state.color_buffer) {
+        pass_state.color_buffer->PrepareHostBuffer(/*zero_fill=*/true);
+        pass_state.color_buffer->SetConverged(true);
+      }
+      for (auto& req : pass_state.aov_requests) {
+        req.buffer->PrepareHostBuffer(/*zero_fill=*/true);
+        req.buffer->SetConverged(true);
+      }
+      return;
+    }
 
     ScalarPoint2u new_crop_offset(0, 0);
     ScalarVector2u new_crop_size = target_size;
@@ -1084,7 +1108,7 @@ class SceneModel final : public SceneManager {
 
     if (pass_state.color_buffer) {
       destinations_.push_back({pass_state.color_buffer, 0,
-                               static_cast<int>(base_channels), false,
+                               static_cast<int>(base_channels),
                                /*use_denoised_rgb=*/denoised_rgb != nullptr});
     }
 
@@ -1109,10 +1133,8 @@ class SceneModel final : public SceneManager {
                                     base_channels, total_channels);
       }
       if (offset.has_value()) {
-        const bool is_int =
-            HdGetComponentFormat(req.buffer->GetFormat()) == HdFormatInt32;
         destinations_.push_back(
-            {req.buffer, static_cast<int>(*offset), req.channel_count, is_int});
+            {req.buffer, static_cast<int>(*offset), req.channel_count});
       } else {
         req.buffer->PrepareHostBuffer(/*zero_fill=*/true);
         if (!pass_state.warned_unsupported_aovs) {

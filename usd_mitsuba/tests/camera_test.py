@@ -174,6 +174,21 @@ def test_convert_to_mitsuba_with_crop():
   assert film["crop_width"] == 100
   assert film["crop_height"] == 30
 
+  # Negative / overscan dataWindowNDC clamps both origin and extent to
+  # [0, width) x [0, height).
+  render_settings.GetDataWindowNDCAttr().Set((-0.25, -0.25, 0.5, 0.5))
+  film_overscan = camera.usd_to_mitsuba(camera_prim)["film"]
+  assert film_overscan["crop_offset_x"] == 0
+  assert film_overscan["crop_offset_y"] == 50
+  assert film_overscan["crop_width"] == 100
+  assert film_overscan["crop_height"] == 50
+
+  # Overscan covering the entire frame leaves film crop unset.
+  render_settings.GetDataWindowNDCAttr().Set((-0.25, -0.25, 1.25, 1.25))
+  film_full = camera.usd_to_mitsuba(camera_prim)["film"]
+  assert "crop_offset_x" not in film_full
+  assert "crop_width" not in film_full
+
 
 def test_convert_to_mitsuba_with_sensor_overrides():
   stage, _ = _create_camera_stage()

@@ -265,6 +265,77 @@ def test_crop_rendering():
   np.testing.assert_array_equal(image_crop[..., :3][mask], 0.0)
 
 
+@pytest.mark.parametrize(
+    "variant", ["llvm_ad_rgb", "cuda_ad_rgb", "metal_ad_rgb"]
+)
+def test_crop_overscan_and_half_float_aovs(variant: str):
+  try:
+    mi.set_variant(variant)
+  except ImportError as error:
+    pytest.skip(f"Variant {variant} is not available: {error}")
+
+  # Half-float AOVs (color4h, albedo color3h, normal3h, depth half) match f32.
+  stage = test_helpers.open_test_stage("render_settings/aovs.usda")
+  UsdRender.Var.Get(stage, "/root/Render/Vars/color").GetDataTypeAttr().Set(
+      "color4f"
+  )
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(
+      hydra_delegate_id="HdMitsubaRendererPlugin",
+      overrides={"mitsuba:variant": variant, "mitsuba:sampler:sample_count": 4},
+  )
+  ref = engine.render()
+
+  for name, half_type in (
+      ("color", "color4h"),
+      ("albedo", "color3h"),
+      ("normal", "normal3h"),
+      ("depth", "half"),
+  ):
+    UsdRender.Var.Get(stage, f"/root/Render/Vars/{name}").GetDataTypeAttr().Set(
+        half_type
+    )
+  half_out = engine.render()
+  for name, expected in ref.items():
+    assert half_out[name].dtype == np.float16
+    assert half_out[name].shape == expected.shape
+    np.testing.assert_allclose(
+        half_out[name].astype(np.float32), expected, rtol=1e-2, atol=1e-2
+    )
+
+  # Overscan clamps to [0:100] cols and [70:140] rows; disjoint clears/converges.
+  ndc_attr = UsdRender.Settings.Get(
+      stage, "/root/Render/Settings"
+  ).CreateDataWindowNDCAttr()
+  ndc_attr.Set((-0.25, -0.25, 0.5, 0.5))
+  partial = engine.render()["color"].astype(np.float32)
+  test_helpers.robust_assert_close(
+      partial[70:140, 0:100, :3], ref["color"][70:140, 0:100, :3], atol=0.05
+  )
+  outside = np.ones((140, 200), dtype=bool)
+  outside[70:140, 0:100] = False
+  np.testing.assert_array_equal(partial[..., :3][outside], 0.0)
+
+  engine.configure(
+      hydra_delegate_id="HdMitsubaRendererPlugin",
+      overrides={
+          "mitsuba:variant": variant,
+          "mitsuba:sampler:sample_count": 4,
+          "enableInteractive": True,
+      },
+  )
+  ndc_attr.Set((1.2, 0.0, 1.5, 1.0))
+  empty = engine.render()["color"]
+  assert engine.is_converged()
+  np.testing.assert_array_equal(empty, 0.0)
+  ndc_attr.Set((-0.25, -0.25, 1.25, 1.25))
+  restored = engine.render()["color"].astype(np.float32)
+  assert not engine.is_converged()
+  np.testing.assert_allclose(
+      np.mean(restored[..., :3]), np.mean(ref["color"][..., :3]), atol=0.05
+  )
+
+
 def test_variant_change_dynamic():
   stage = Usd.Stage.Open(f"{test_helpers.TEST_ASSETS_PATH}/shapes/cube.usda")
   variant_attr = (
