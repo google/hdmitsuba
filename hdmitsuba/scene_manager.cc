@@ -35,6 +35,7 @@
 #include <absl/strings/str_join.h>
 #include <absl/strings/string_view.h>
 #include <absl/synchronization/mutex.h>
+#include <absl/types/span.h>
 #include <drjit-core/jit.h>
 #include <drjit/array_router.h>
 #include <drjit/array_traits.h>
@@ -694,7 +695,8 @@ class SceneModel final : public SceneManager {
       } else {
         pass_state.aov_requests.push_back(
             {spec->mitsuba_aov, buf,
-             static_cast<int>(HdGetComponentCount(spec->format))});
+             static_cast<int>(HdGetComponentCount(spec->format)),
+             spec->channel_names});
         aov_strings.push_back(spec->mitsuba_aov);
       }
     }
@@ -703,12 +705,11 @@ class SceneModel final : public SceneManager {
     absl::MutexLock state_lock(state_mutex_);
     reset_progressive_ = true;
     RenderPassState& existing = pass_aov_states_[render_pass];
-    if (existing.aov_integrator) {
-      if (existing.aov_integrator_keys == pass_state.aov_integrator_keys) {
-        pass_state.aov_integrator = std::move(existing.aov_integrator);
-      } else if (frozen_render_) {
-        frozen_render_->Clear();
-      }
+    if (existing.aov_integrator_keys == pass_state.aov_integrator_keys) {
+      pass_state.aov_integrator = std::move(existing.aov_integrator);
+      pass_state.warned_unsupported_aovs = existing.warned_unsupported_aovs;
+    } else if (existing.aov_integrator && frozen_render_) {
+      frozen_render_->Clear();
     }
     existing = std::move(pass_state);
   }
@@ -939,8 +940,12 @@ class SceneModel final : public SceneManager {
       }
     }
 
+    const bool use_aov_integrator =
+        !pass_state.aov_requests.empty() &&
+        dynamic_cast<mitsuba::SamplingIntegrator<Float, Spectrum>*>(
+            integrator_.get()) != nullptr;
     Integrator* render_integrator = integrator_.get();
-    if (!pass_state.aov_requests.empty()) {
+    if (use_aov_integrator) {
       if (!pass_state.aov_integrator) {
         Properties aov_props("aov");
         aov_props.set("aovs", pass_state.aov_integrator_keys);
@@ -1059,8 +1064,10 @@ class SceneModel final : public SceneManager {
                static_cast<size_t>(interactive_samples_per_pass_) &&
            current_progressive_sample_ <= samples_to_render);
       denoised_rgb_tensor = denoiser_.Denoise(
-          display_result, sensor, pass_state.aov_requests, base_channels,
-          integrator_aov_names, allow_temporal_flow,
+          display_result, sensor,
+          use_aov_integrator ? absl::MakeConstSpan(pass_state.aov_requests)
+                             : absl::Span<const AovRequest>{},
+          base_channels, integrator_aov_names, allow_temporal_flow,
           /*interactive=*/progressive_rendering_);
     }
     const TensorXf* denoised_rgb =
@@ -1082,19 +1089,44 @@ class SceneModel final : public SceneManager {
     }
 
     size_t current_offset = aov_start_channel;
+    std::vector<std::string_view> unsupported_aovs;
     for (const auto& req : pass_state.aov_requests) {
       if (!TF_VERIFY(req.buffer, "AOV buffer is null")) continue;
-      if (!TF_VERIFY(current_offset + req.channel_count <= total_channels,
-                     "AOV %s - out of bounds (offset %zu + %zu > %zu)",
-                     req.mitsuba_name.c_str(), current_offset,
-                     static_cast<size_t>(req.channel_count), total_channels)) {
-        return;
+      std::optional<size_t> offset;
+      if (use_aov_integrator) {
+        if (!TF_VERIFY(current_offset + req.channel_count <= total_channels,
+                       "AOV %s - out of bounds (offset %zu + %zu > %zu)",
+                       req.mitsuba_name.c_str(), current_offset,
+                       static_cast<size_t>(req.channel_count),
+                       total_channels)) {
+          return;
+        }
+        offset = current_offset;
+        current_offset += req.channel_count;
+      } else {
+        offset =
+            FindContiguousAovOffset(integrator_aov_names, req.channel_names,
+                                    base_channels, total_channels);
       }
-      const bool is_int =
-          HdGetComponentFormat(req.buffer->GetFormat()) == HdFormatInt32;
-      destinations_.push_back({req.buffer, static_cast<int>(current_offset),
-                               req.channel_count, is_int});
-      current_offset += req.channel_count;
+      if (offset.has_value()) {
+        const bool is_int =
+            HdGetComponentFormat(req.buffer->GetFormat()) == HdFormatInt32;
+        destinations_.push_back(
+            {req.buffer, static_cast<int>(*offset), req.channel_count, is_int});
+      } else {
+        req.buffer->PrepareHostBuffer(/*zero_fill=*/true);
+        if (!pass_state.warned_unsupported_aovs) {
+          unsupported_aovs.push_back(req.mitsuba_name);
+        }
+      }
+    }
+    if (!unsupported_aovs.empty()) {
+      TF_WARN(
+          "Integrator '%s' does not support Mitsuba's AOV wrapper; zeroing "
+          "unsupported AOV(s): %s.",
+          integrator_spec_.plugin_type.c_str(),
+          absl::StrJoin(unsupported_aovs, ", ").c_str());
+      pass_state.warned_unsupported_aovs = true;
     }
     PerformBatchedCopy<Float>(display_result, destinations_,
                               effective_crop_window, denoised_rgb);
@@ -1169,6 +1201,7 @@ class SceneModel final : public SceneManager {
       integrator_ = nullptr;
       for (auto& [_, pass_state] : pass_aov_states_) {
         pass_state.aov_integrator = nullptr;
+        pass_state.warned_unsupported_aovs = false;
       }
       if (frozen_render_) frozen_render_->Clear();
       reset_progressive_ = true;
@@ -2306,6 +2339,7 @@ class SceneModel final : public SceneManager {
     std::string aov_integrator_keys;
     std::vector<AovRequest> aov_requests;
     HdMitsubaRenderBuffer* color_buffer = nullptr;
+    bool warned_unsupported_aovs = false;
   };
 
   bool scene_dirty_ = true;

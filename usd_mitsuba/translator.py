@@ -383,10 +383,16 @@ def _convert_render_settings(
       stage, render_settings, render_product_path
   )
   if aovs:
-    aov_integrator: dict[str, Any] = {'type': 'aov', 'aovs': ','.join(aovs)}
-    if render_color:
-      aov_integrator['integrator'] = integrator_dict
-    integrator_dict = aov_integrator
+    if isinstance(mi.load_dict(integrator_dict), mi.SamplingIntegrator):
+      aov_integrator: dict[str, Any] = {'type': 'aov', 'aovs': ','.join(aovs)}
+      if render_color:
+        aov_integrator['integrator'] = integrator_dict
+      integrator_dict = aov_integrator
+    else:
+      Tf.Warn(
+          f"Integrator '{integrator_dict['type']}' does not support Mitsuba's"
+          ' AOV wrapper; skipping AOV wrapper.'
+      )
 
   return integrator_dict
 

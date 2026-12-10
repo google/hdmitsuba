@@ -16,6 +16,8 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include <pxr/base/tf/staticTokens.h>
 #include <pxr/base/tf/token.h>
@@ -56,6 +58,7 @@ struct MitsubaAovSpec {
   std::string mitsuba_aov;  // Empty for primary color/raw buffer
   HdFormat format;
   VtValue clear_value;
+  std::vector<std::string_view> channel_names;
 };
 
 const MitsubaAovSpec* FindMitsubaAovSpec(const TfToken& name);
