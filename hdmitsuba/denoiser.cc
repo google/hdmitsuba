@@ -14,15 +14,12 @@
 
 #include "hdmitsuba/denoiser.h"
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <initializer_list>
 #include <memory>
 #include <optional>
-#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -61,20 +58,6 @@ PXR_NAMESPACE_OPEN_SCOPE
 namespace dr = drjit;
 
 namespace {
-
-std::optional<size_t> FindContiguousAovOffset(
-    const std::vector<std::string>& aov_names,
-    std::initializer_list<std::string_view> target_names, size_t base_channels,
-    size_t total_channels) {
-  auto end = aov_names.begin() +
-             std::min(aov_names.size(), total_channels - base_channels);
-  auto it = std::search(aov_names.begin(), end, target_names.begin(),
-                        target_names.end());
-  if (it == end) {
-    return std::nullopt;
-  }
-  return base_channels + static_cast<size_t>(it - aov_names.begin());
-}
 
 #if defined(HDMITSUBA_ENABLE_OIDN)
 #if defined(__APPLE__) && OIDN_VERSION >= 20200
@@ -523,7 +506,7 @@ MI_VARIANT Denoiser<Float, Spectrum>& Denoiser<Float, Spectrum>::operator=(
 MI_VARIANT typename Denoiser<Float, Spectrum>::TensorXf
 Denoiser<Float, Spectrum>::Denoise(
     const TensorXf& display_result, const Sensor* sensor,
-    const std::vector<AovRequest>& aov_requests, size_t base_channels,
+    absl::Span<const AovRequest> aov_requests, size_t base_channels,
     const std::vector<std::string>& integrator_aov_names,
     bool allow_temporal_flow, bool interactive) {
   const size_t height = display_result.shape()[0];

@@ -1085,3 +1085,118 @@ def test_temporal_optix_denoising():
       )
   finally:
     mi.detail.remove_variant_callback(_register_temporal_integrator)
+
+
+def test_non_sampling_integrator_aovs():
+  variant = mi.variant()
+  stage = test_helpers.open_test_stage("render_settings/aovs.usda")
+  engine = usd_render.RenderEngine(stage)
+
+  def render(
+      integrator: str, overrides: dict[str, Any] | None = None
+  ) -> dict[str, np.ndarray]:
+    engine.configure(
+        hydra_delegate_id="HdMitsubaRendererPlugin",
+        width=32,
+        overrides={
+            "mitsuba:variant": variant,
+            "mitsuba:integrator:type": integrator,
+            "mitsuba:sampler:sample_count": 1,
+            **(overrides or {}),
+        },
+    )
+    return engine.render()
+
+  # Built-in non-SamplingIntegrator (`ptracer`) skips the `aov` wrapper and
+  # zero-fills unsupported Hydra AOVs.
+  assert np.any(render("path")["depth"] > 0.0)
+  ptracer_out = render("ptracer")
+  assert np.max(ptracer_out["color"][..., :3]) > 0.0
+  for name in ("albedo", "normal", "depth"):
+    np.testing.assert_array_equal(ptracer_out[name], 0.0)
+
+  # Offline translator matches `hdMitsuba` by skipping the `aov` wrapper.
+  stage.GetPrimAtPath("/root/Render/Settings").CreateAttribute(
+      "mitsuba:integrator:type", Sdf.ValueTypeNames.String
+  ).Set("ptracer")
+  scene_dict = usd_mitsuba.convert_to_mitsuba(stage, variant_name=variant)
+  assert scene_dict["integrator"] == {"type": "ptracer"}
+  assert isinstance(mi.load_dict(scene_dict).integrator(), mi.AdjointIntegrator)
+
+  # Non-SamplingIntegrator emitting standard Mitsuba AOV channels passes them
+  # through while zero-filling any unemitted AOVs.
+  class _GuideAdjointIntegrator(mi.AdjointIntegrator):
+
+    def __init__(self, props: mi.Properties):
+      super().__init__(props)
+      self._emit_guides = bool(props.get("emit_guides", True))
+      self._emit_depth = bool(props.get("emit_depth", False))
+
+    def aov_names(self, film: mi.Film) -> list[str]:
+      del film
+      names: list[str] = []
+      if self._emit_guides:
+        names.extend(f"albedo.{c}" for c in "RGB")
+        names.extend(f"sh_normal.{c}" for c in "XYZ")
+      if self._emit_depth:
+        names.append("depth.T")
+      return names
+
+    def render(self, scene, sensor, *_):
+      del scene
+      w, h = sensor.film().crop_size()
+      extra = 6 * int(self._emit_guides) + int(self._emit_depth)
+      out = np.empty((h, w, 3 + extra), dtype=np.float32)
+      out[..., :3] = (np.random.default_rng(0).random((h, w, 3)) > 0.5) * 2.0
+      offset = 3
+      if self._emit_guides:
+        out[..., offset : offset + 3] = (0.2, 0.4, 0.6)
+        out[..., offset + 3 : offset + 6] = (0.0, 0.0, 1.0)
+        offset += 6
+      if self._emit_depth:
+        out[..., offset] = 3.5
+      return mi.TensorXf(out)
+
+  mi.register_integrator("_test_guide_adjoint", _GuideAdjointIntegrator)
+
+  guided = render(
+      "_test_guide_adjoint",
+      {"mitsuba:integrator:emit_guides": True},
+  )
+  np.testing.assert_allclose(guided["albedo"] - [0.2, 0.4, 0.6], 0.0, atol=1e-5)
+  np.testing.assert_allclose(guided["normal"] - [0.0, 0.0, 1.0], 0.0, atol=1e-5)
+  np.testing.assert_array_equal(guided["depth"], 0.0)
+
+  depth_only = render(
+      "_test_guide_adjoint",
+      {
+          "mitsuba:integrator:emit_guides": False,
+          "mitsuba:integrator:emit_depth": True,
+      },
+  )
+  np.testing.assert_allclose(depth_only["depth"], 3.5, atol=1e-5)
+  for name in ("albedo", "normal"):
+    np.testing.assert_array_equal(depth_only[name], 0.0)
+
+  unguided = render(
+      "_test_guide_adjoint",
+      {"mitsuba:integrator:emit_guides": False},
+  )
+  for name in ("albedo", "normal", "depth"):
+    np.testing.assert_array_equal(unguided[name], 0.0)
+
+  if variant == "cuda_ad_rgb":
+    den_guided = render(
+        "_test_guide_adjoint",
+        {"mitsuba:integrator:emit_guides": True, "mitsuba:denoise": True},
+    )
+    den_unguided = render(
+        "_test_guide_adjoint",
+        {"mitsuba:integrator:emit_guides": False, "mitsuba:denoise": True},
+    )
+    assert not np.allclose(
+        den_guided["color"][..., :3], guided["color"][..., :3]
+    )
+    assert not np.allclose(
+        den_guided["color"][..., :3], den_unguided["color"][..., :3]
+    )
