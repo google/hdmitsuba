@@ -119,6 +119,10 @@ HdMitsubaRenderDelegate::HdMitsubaRenderDelegate(
        HdMitsubaRenderSettingsTokens->interactive_samples_per_pass, VtValue(1)},
       {"Integrator Type", HdMitsubaRenderSettingsTokens->integrator_type,
        VtValue(std::string("path"))},
+      {"Max Path Depth", HdMitsubaRenderSettingsTokens->integrator_max_depth,
+       VtValue(kDefaultInteractiveMaxDepth)},
+      {"Russian Roulette Depth",
+       HdMitsubaRenderSettingsTokens->integrator_rr_depth, VtValue(5)},
       {"Sampler Type", HdMitsubaRenderSettingsTokens->sampler_type,
        VtValue(std::string("independent"))},
       {"Enable Interactive Mode", HdRenderSettingsTokens->enableInteractive,
@@ -270,6 +274,17 @@ void HdMitsubaRenderDelegate::CommitResources(HdChangeTracker* /*tracker*/) {
 
   VtDictionary namespaced_settings;
   auto add_setting = [&](const TfToken& key) {
+    // Only forward integrator depth descriptors when explicitly authored so
+    // non-depth integrators (e.g. `direct`, `aov`) do not warn on unused keys
+    // and batch renders keep Mitsuba's native unlimited depth; `SceneManager`
+    // applies `kDefaultInteractiveMaxDepth` to depth integrators in interactive
+    // mode.
+    if ((key == HdMitsubaRenderSettingsTokens->integrator_max_depth ||
+         key == HdMitsubaRenderSettingsTokens->integrator_rr_depth) &&
+        delegate_settings_.count(key) == 0 &&
+        prim_settings_.find(key.GetString()) == prim_settings_.end()) {
+      return;
+    }
     if (VtValue value = ResolveSetting(key); !value.IsEmpty()) {
       namespaced_settings[key.GetString()] = std::move(value);
     }

@@ -84,6 +84,13 @@ class MitsubaViewportProperties(
   interactive_samples_per_pass: bpy.props.IntProperty(
       name="Samples Per Pass", default=1, min=1, soft_max=64
   )
+  max_depth: bpy.props.IntProperty(
+      name="Viewport Max Depth",
+      description="Maximum path length in viewport renders (-1 for unlimited)",
+      default=8,
+      min=-1,
+      soft_max=64,
+  )
 
 
 class MitsubaFinalProperties(
@@ -170,7 +177,9 @@ class MitsubaHydraRenderEngine(bpy.types.HydraRenderEngine):
         "enableInteractive": is_viewport or sampling.use_progressive,
     }
     if props.integrator_type in _DEPTH_INTEGRATORS:
-      result["mitsuba:integrator:max_depth"] = props.max_depth
+      result["mitsuba:integrator:max_depth"] = (
+          sampling.max_depth if is_viewport else props.max_depth
+      )
       result["mitsuba:integrator:rr_depth"] = props.rr_depth
     if props.variant != "AUTO":
       result["mitsuba:variant"] = props.variant
@@ -253,6 +262,7 @@ class MITSUBA_HYDRA_RENDER_PT_light_paths(_MitsubaPanel):
     layout = self._split_layout()
     props = context.scene.hydra_mitsuba
     layout.prop(props, "max_depth")
+    layout.prop(props.viewport, "max_depth")
     layout.prop(props, "rr_depth")
 
 
