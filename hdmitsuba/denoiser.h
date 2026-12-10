@@ -34,7 +34,10 @@ struct AovRequest {
 
 // Denoises the RGB beauty channels of `display_result` using OptiX on CUDA
 // variants and OpenImageDenoise on CPU/LLVM/Metal variants, optionally guided
-// by `albedo` and `sh_normal` AOVs when present in `aov_requests`.
+// by `albedo` and `sh_normal` AOVs (from `aov_requests` or emitted directly by
+// the integrator in `integrator_aov_names`). On CUDA variants, OptiX also
+// performs temporal denoising when `allow_temporal_flow` is true and
+// `integrator_aov_names` contains `flow.X`/`flow.Y`.
 MI_VARIANT
 class Denoiser {
  public:
@@ -52,8 +55,12 @@ class Denoiser {
   // interactive quality mode.
   TensorXf Denoise(const TensorXf& display_result, const Sensor* sensor,
                    const std::vector<AovRequest>& aov_requests,
-                   size_t base_channels, size_t aov_start_channel,
-                   bool interactive = false);
+                   size_t base_channels,
+                   const std::vector<std::string>& integrator_aov_names,
+                   bool allow_temporal_flow, bool interactive = false);
+
+  // Clears cached temporal denoising history.
+  void Reset();
 
  private:
   struct Impl;

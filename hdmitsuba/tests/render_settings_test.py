@@ -593,6 +593,18 @@ def test_denoise_render_settings(variant: str):
       cropped_noisy["color"][16:48, 16:48, :3],
   )
 
+  # Integrator-emitted `albedo.{R,G,B}` and `sh_normal.{X,Y,Z}` guide
+  # denoising even when Hydra requests only `color`.
+  UsdRender.Product(
+      stage.GetPrimAtPath("/root/Render/Products/MainOutput")
+  ).GetOrderedVarsRel().SetTargets([Sdf.Path("/root/Render/Vars/color")])
+  settings_prim.GetAttribute("mitsuba:integrator:aovs").Set(
+      "albedo:albedo,sh_normal:sh_normal"
+  )
+  np.testing.assert_allclose(
+      render(denoise=True)["color"][..., :3], denoised_rgb, rtol=1e-5, atol=1e-5
+  )
+
 
 def test_render_settings_prim_precedence():
   """The active RenderSettings prim applies, unless it is overridden."""
@@ -904,3 +916,172 @@ def test_mitsuba_plugin_specs_usda():
   assert np.max(image_mi) > 0.1
   # Corner pixel hits the backdrop, verifying `mitsuba:shape:flip_normals = 1`.
   assert np.mean(image_hd[0, -1, :3]) > 0.1
+
+
+def test_temporal_optix_denoising():
+  try:
+    mi.set_variant("cuda_ad_rgb")
+  except ImportError as error:
+    pytest.skip(f"Variant cuda_ad_rgb is not available: {error}")
+
+  state = {"frame": 0, "flow": (0.0, 0.0)}
+
+  def _register_temporal_integrator(*_):
+    if mi.variant() != "cuda_ad_rgb":
+      return
+
+    class _TemporalTestIntegrator(mi.SamplingIntegrator):
+
+      def aov_names(self, film: mi.Film) -> list[str]:
+        del film
+        return [
+            "albedo.R",
+            "albedo.G",
+            "albedo.B",
+            "sh_normal.X",
+            "sh_normal.Y",
+            "sh_normal.Z",
+            "flow.X",
+            "flow.Y",
+        ]
+
+      def render(self, scene, sensor, *_):
+        del scene
+        w, h = sensor.film().crop_size()
+        out = np.empty((h, w, 11), dtype=np.float32)
+        out[..., :3] = (
+            np.random.default_rng(state["frame"]).random((h, w, 3)) > 0.5
+        ) * 2.0
+        out[..., 3:6] = 0.5
+        out[..., 6:9] = (0.0, 0.0, 1.0)
+        out[..., 9:11] = state["flow"]
+        return mi.TensorXf(out)
+
+    mi.register_integrator("_test_temporal_denoise", _TemporalTestIntegrator)
+
+  mi.detail.add_variant_callback(_register_temporal_integrator)
+  try:
+    _register_temporal_integrator()
+
+    stage = test_helpers.open_test_stage("shapes/cube.usda")
+    UsdGeom.Camera.Define(stage, "/root/Camera/Camera2")
+    cam_translate = stage.GetPrimAtPath("/root/Camera").GetAttribute(
+        "xformOp:translate"
+    )
+    test_helpers.create_render_settings(stage, resolution=(32, 32), spp=1)
+    base_overrides: dict[str, Any] = {
+        "mitsuba:integrator:type": "_test_temporal_denoise",
+        "mitsuba:use_kernel_freezing": False,
+        "mitsuba:denoise": True,
+    }
+
+    def configure(
+        eng: usd_render.RenderEngine,
+        *,
+        camera: str = "/root/Camera/Camera",
+        width: int | None = None,
+        overrides: dict[str, Any] | None = None,
+    ) -> None:
+      eng.configure(
+          hydra_delegate_id="HdMitsubaRendererPlugin",
+          camera_path=camera,
+          width=width,
+          overrides={**base_overrides, **(overrides or {})},
+      )
+
+    def make_engine(**kwargs: Any) -> usd_render.RenderEngine:
+      eng = usd_render.RenderEngine(stage)
+      configure(eng, **kwargs)
+      return eng
+
+    def render_frame(
+        eng: usd_render.RenderEngine,
+        frame_idx: int,
+        flow: tuple[float, float] = (0.0, 0.0),
+    ) -> np.ndarray:
+      state["frame"], state["flow"] = frame_idx, flow
+      return eng.render()["color"][..., :3].copy()
+
+    def nudge_camera() -> None:
+      cam_translate.Set(cam_translate.Get() + Gf.Vec3d(0.1, 0, 0))
+
+    fresh_f1 = render_frame(make_engine(), 1)
+
+    # Temporal carryover across moving-camera frames (zero vs non-zero flow).
+    eng = make_engine()
+    fresh_f0 = render_frame(eng, 0)
+    nudge_camera()
+    temp_f1_zflow = render_frame(eng, 1)
+    assert np.max(np.abs(temp_f1_zflow - fresh_f1)) > 0.01
+
+    eng_flow = make_engine()
+    render_frame(eng_flow, 0)
+    nudge_camera()
+    temp_f1_sflow = render_frame(eng_flow, 1, flow=(4.0, -3.0))
+    assert np.max(np.abs(temp_f1_sflow - temp_f1_zflow)) > 0.005
+
+    # Single-pass interactive preserves temporal history; multi-pass disables it.
+    inter_base = {
+        "enableInteractive": True,
+        "mitsuba:interactive_downsample": 1,
+    }
+    eng_inter = make_engine(overrides=inter_base)
+    render_frame(eng_inter, 0)
+    nudge_camera()
+    np.testing.assert_allclose(
+        render_frame(eng_inter, 1), temp_f1_zflow, rtol=1e-5, atol=1e-5
+    )
+
+    configure(
+        eng_inter,
+        overrides={
+            **inter_base,
+            "mitsuba:sampler:sample_count": 4,
+            "mitsuba:interactive_samples_per_pass": 1,
+        },
+    )
+    assert np.max(np.abs(render_frame(eng_inter, 0) - fresh_f0)) > 0.01
+
+    # Interactive denoise toggle resets temporal history without rebuilding sensors.
+    eng_toggle = make_engine(overrides=inter_base)
+    render_frame(eng_toggle, 0)
+    configure(eng_toggle, overrides={**inter_base, "mitsuba:denoise": False})
+    nudge_camera()
+    render_frame(eng_toggle, 0)
+    configure(eng_toggle, overrides={**inter_base, "mitsuba:denoise": True})
+    nudge_camera()
+    reset_f1 = render_frame(eng_toggle, 1)
+    assert np.max(np.abs(temp_f1_zflow - reset_f1)) > 0.01
+
+    # Remaining invalidations also reset cached temporal history.
+    def resize_and_back(e: usd_render.RenderEngine) -> None:
+      configure(e, width=16)
+      render_frame(e, 0)
+      configure(e)
+
+    mesh = UsdGeom.Mesh.Get(stage, "/root/Cube/Cube")
+    mesh_pts = list(mesh.GetPointsAttr().Get())
+    mesh_pts[0] += Gf.Vec3f(0, 0, 0.1)
+    for action in (
+        resize_and_back,
+        lambda e: configure(e, overrides={"mitsuba:integrator:id": "alt"}),
+        lambda _: stage.GetPrimAtPath(
+            "/root/_materials/Material/Principled_BSDF"
+        )
+        .GetAttribute("inputs:diffuseColor")
+        .Set(Gf.Vec3f(0.4, 0.5, 0.5)),
+        lambda _: stage.GetPrimAtPath("/root/Light/Light")
+        .GetAttribute("inputs:intensity")
+        .Set(100.0),
+        lambda _: mesh.GetPointsAttr().Set(mesh_pts),
+        lambda e: configure(e, camera="/root/Camera/Camera2"),
+        lambda _: UsdGeom.Sphere.Define(stage, "/root/ExtraSphere"),
+    ):
+      e = make_engine()
+      render_frame(e, 0)
+      action(e)
+      np.testing.assert_allclose(
+          render_frame(e, 1), reset_f1, rtol=1e-5, atol=1e-5
+      )
+  finally:
+    mi.detail.remove_variant_callback(_register_temporal_integrator)

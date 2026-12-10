@@ -773,6 +773,7 @@ class SceneModel final : public SceneManager {
       last_sensor_ = sensor;
       last_full_size_ = ScalarPoint2u(0, 0);
       reset_progressive_ = true;
+      denoiser_.Reset();
       if (frozen_render_) {
         frozen_render_->Clear();
       }
@@ -853,6 +854,7 @@ class SceneModel final : public SceneManager {
       last_full_crop_offset_ = new_crop_offset;
       last_full_crop_size_ = new_crop_size;
       reset_progressive_ = true;
+      denoiser_.Reset();
     }
 
     const size_t target_sample_count = EffectiveSampleCount();
@@ -915,6 +917,7 @@ class SceneModel final : public SceneManager {
       } else {
         sensor->parameters_changed({"film"});
       }
+      denoiser_.Reset();
     }
 
     if (!integrator_) {
@@ -1044,14 +1047,21 @@ class SceneModel final : public SceneManager {
 
     // 5. Copy the data to the output render buffers.
     size_t base_channels = sensor->film()->base_channels().size();
-    size_t aov_start_channel =
-        base_channels + integrator_->aov_names(sensor->film()).size();
+    std::vector<std::string> integrator_aov_names =
+        integrator_->aov_names(sensor->film());
+    size_t aov_start_channel = base_channels + integrator_aov_names.size();
     TensorXf denoised_rgb_tensor;
     if (!is_single_pixel_sensor && denoise_ && pass_state.color_buffer &&
         base_channels >= 3) {
+      const bool allow_temporal_flow =
+          !progressive_rendering_ ||
+          (target_sample_count <=
+               static_cast<size_t>(interactive_samples_per_pass_) &&
+           current_progressive_sample_ <= samples_to_render);
       denoised_rgb_tensor = denoiser_.Denoise(
           display_result, sensor, pass_state.aov_requests, base_channels,
-          aov_start_channel, /*interactive=*/progressive_rendering_);
+          integrator_aov_names, allow_temporal_flow,
+          /*interactive=*/progressive_rendering_);
     }
     const TensorXf* denoised_rgb =
         denoised_rgb_tensor.empty() ? nullptr : &denoised_rgb_tensor;
@@ -1162,6 +1172,7 @@ class SceneModel final : public SceneManager {
       }
       if (frozen_render_) frozen_render_->Clear();
       reset_progressive_ = true;
+      denoiser_.Reset();
     }
     PluginSpecNode sampler_spec =
         ParsePluginSpec(namespaced_settings, "mitsuba:sampler:",
@@ -1221,6 +1232,7 @@ class SceneModel final : public SceneManager {
     if (new_denoise != denoise_) {
       denoise_ = new_denoise;
       denoise_dirty_ = true;
+      denoiser_.Reset();
       // Batch sensors switch to the box filter while denoising.
       if (!progressive_rendering_) {
         MarkSensorsForRebuild();
@@ -2219,6 +2231,7 @@ class SceneModel final : public SceneManager {
       scene_dirty_ = true;
       excluded_rprims_dirty_ = true;
     } else if (scene_ && (materials_changed || scene_objects.updated)) {
+      denoiser_.Reset();
       bool needs_bbox_refresh =
           scene_objects.updated &&
           (std::any_of(scene_->sensors().begin(), scene_->sensors().end(),
@@ -2423,6 +2436,7 @@ class SceneModel final : public SceneManager {
     scene_ = nullptr;
     if (frozen_render_) frozen_render_->Clear();
     reset_progressive_ = true;
+    denoiser_.Reset();
     Properties props;
     for (auto& [id, shape] : shapes_) {
       bool is_proto_mesh = absl::StartsWith(id, kProtoPrefix) &&

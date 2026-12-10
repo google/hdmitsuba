@@ -165,14 +165,17 @@ You can configure the render delegate by authoring a `RenderSettings` prim insid
     `false`) using NVIDIA OptiX on CUDA variants (`cuda_*`) or Intel
     OpenImageDenoise on CPU/LLVM/Metal variants (`scalar_*`, `llvm_*`,
     `metal_*`), optionally guided by the `albedo` and `sh_normal`/`normal` AOVs
-    when requested (normal guidance requires `albedo`). On macOS,
-    OpenImageDenoise automatically uses Metal when supported by the installed
-    OIDN library and GPU (sharing Dr.Jit's Metal command queue and buffers on
-    `metal_*` variants) and falls back to CPU otherwise. In interactive mode
-    (`enableInteractive = true`), OpenImageDenoise uses its fast preview
-    quality mode and caches filters across coarse and full resolutions.
-    Enabling `mitsuba:denoise` forces the `box` pixel filter so pixel noise
-    remains uncorrelated.
+    when requested or emitted directly by the integrator as `albedo.{R,G,B}` and
+    `sh_normal.{X,Y,Z}` (normal guidance requires `albedo`). On CUDA variants,
+    OptiX automatically enables temporal denoising when the integrator emits
+    2-channel `flow.X`/`flow.Y` motion vectors (in batch mode or single-pass
+    interactive mode). On macOS, OpenImageDenoise automatically uses Metal when
+    supported by the installed OIDN library and GPU (sharing Dr.Jit's Metal
+    command queue and buffers on `metal_*` variants) and falls back to CPU
+    otherwise. In interactive mode (`enableInteractive = true`),
+    OpenImageDenoise uses its fast preview quality mode and caches filters
+    across coarse and full resolutions. Enabling `mitsuba:denoise` forces the
+    `box` pixel filter so pixel noise remains uncorrelated.
 
 ### Hierarchical Mitsuba Plugin Specs (`mitsuba:<plugin>:*`)
 
