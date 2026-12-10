@@ -14,12 +14,15 @@
 
 #include "hdmitsuba/denoiser.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <initializer_list>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -27,6 +30,7 @@
 
 #include <drjit-core/jit.h>
 #include <drjit/array.h>
+#include <drjit/array_router.h>
 #include <drjit/tensor.h>
 #include <mitsuba/core/config.h>
 #include <mitsuba/core/object.h>
@@ -57,6 +61,20 @@ PXR_NAMESPACE_OPEN_SCOPE
 namespace dr = drjit;
 
 namespace {
+
+std::optional<size_t> FindContiguousAovOffset(
+    const std::vector<std::string>& aov_names,
+    std::initializer_list<std::string_view> target_names, size_t base_channels,
+    size_t total_channels) {
+  auto end = aov_names.begin() +
+             std::min(aov_names.size(), total_channels - base_channels);
+  auto it = std::search(aov_names.begin(), end, target_names.begin(),
+                        target_names.end());
+  if (it == end) {
+    return std::nullopt;
+  }
+  return base_channels + static_cast<size_t>(it - aov_names.begin());
+}
 
 #if defined(HDMITSUBA_ENABLE_OIDN)
 #if defined(__APPLE__) && OIDN_VERSION >= 20200
@@ -215,10 +233,13 @@ struct OidnDenoiserBackend {
     return CheckOidnError(device, "OpenImageDenoise filter execution failed");
   }
 
+  void Reset() {}
+
   TensorXf Denoise(const TensorXf& display_result, const Sensor* /*sensor*/,
                    size_t /*base_channels*/,
                    const std::optional<size_t>& albedo_offset,
                    const std::optional<size_t>& normal_offset,
+                   const std::optional<size_t>& /*flow_offset*/,
                    bool interactive) {
     if (!EnsureDevice()) {
       return {};
@@ -326,10 +347,13 @@ MI_VARIANT
 struct UnavailableOidnDenoiserBackend {
   MI_IMPORT_TYPES(Sensor);
 
+  void Reset() {}
+
   TensorXf Denoise(const TensorXf& /*display_result*/, const Sensor* /*sensor*/,
                    size_t /*base_channels*/,
                    const std::optional<size_t>& /*albedo_offset*/,
                    const std::optional<size_t>& /*normal_offset*/,
+                   const std::optional<size_t>& /*flow_offset*/,
                    bool /*interactive*/) {
     TF_RUNTIME_ERROR(
         "CPU/LLVM/Metal denoising requires hdMitsuba to be built with "
@@ -359,12 +383,12 @@ MI_VARIANT
 struct OptixDenoiserBackend {
   MI_IMPORT_TYPES(Sensor);
 
-  using ConfigKey = std::tuple<uint32_t, uint32_t, bool, bool>;
+  using ConfigKey = std::tuple<uint32_t, uint32_t, bool, bool, bool>;
   using OptixDenoiserType = mitsuba::OptixDenoiser<Float, Spectrum>;
 
   struct CacheSlot {
     mitsuba::ref<OptixDenoiserType> denoiser = nullptr;
-    ConfigKey config{0, 0, false, false};
+    ConfigKey config{0, 0, false, false, false};
   };
 
   ~OptixDenoiserBackend() {
@@ -379,15 +403,20 @@ struct OptixDenoiserBackend {
     }
   }
 
-  // Returns a cached OptiX denoiser matching the resolution and guide AOVs,
-  // keeping the two most recently used configurations warm.
+  void Reset() { prev_denoised = TensorXf(); }
+
+  // Returns a cached OptiX denoiser matching the resolution, guide AOVs, and
+  // temporal mode, keeping the two most recently used configurations warm.
   const OptixDenoiserType& GetOrCreateDenoiser(uint32_t width, uint32_t height,
                                                bool has_albedo,
-                                               bool has_normals) {
-    const ConfigKey config_key(width, height, has_albedo, has_normals);
+                                               bool has_normals,
+                                               bool has_temporal) {
+    const ConfigKey config_key(width, height, has_albedo, has_normals,
+                               has_temporal);
     if (slots[0].denoiser && slots[0].config == config_key) {
       return *slots[0].denoiser;
     }
+    Reset();
     if (slots[1].denoiser && slots[1].config == config_key) {
       std::swap(slots[0], slots[1]);
       return *slots[0].denoiser;
@@ -396,7 +425,7 @@ struct OptixDenoiserBackend {
     // Dr.Jit's CUDA context, so guard both construction and slot eviction.
     ScopedCudaContext cuda_guard;
     mitsuba::ref<OptixDenoiserType> new_denoiser = new OptixDenoiserType(
-        ScalarVector2u(width, height), has_albedo, has_normals);
+        ScalarVector2u(width, height), has_albedo, has_normals, has_temporal);
     slots[1] = std::move(slots[0]);
     slots[0] = CacheSlot{std::move(new_denoiser), config_key};
     return *slots[0].denoiser;
@@ -406,51 +435,66 @@ struct OptixDenoiserBackend {
                    size_t base_channels,
                    const std::optional<size_t>& albedo_offset,
                    const std::optional<size_t>& normal_offset,
+                   const std::optional<size_t>& flow_offset,
                    bool /*interactive*/) {
     const size_t height = display_result.shape()[0];
     const size_t width = display_result.shape()[1];
     const size_t total_channels = display_result.shape()[2];
     const bool has_albedo = albedo_offset.has_value();
     const bool has_normals = normal_offset.has_value();
+    const bool has_temporal = flow_offset.has_value();
+
     const OptixDenoiserType& denoiser = GetOrCreateDenoiser(
         static_cast<uint32_t>(width), static_cast<uint32_t>(height), has_albedo,
-        has_normals);
+        has_normals, has_temporal);
 
     if (total_channels == base_channels &&
         (base_channels == 3 || base_channels == 4)) {
+      dr::eval(display_result);
       return denoiser(display_result);
-    } else {
-      using UInt32 = dr::uint32_array_t<Float>;
-      const size_t pixel_count = width * height;
-      const UInt32 index = dr::arange<UInt32>(pixel_count * 3);
-      const UInt32 base_pixel_index =
-          (index / 3) * static_cast<uint32_t>(total_channels) + (index % 3);
-      auto extract_rgb_tensor = [&](size_t channel_offset) -> TensorXf {
-        UInt32 source_index =
-            base_pixel_index + static_cast<uint32_t>(channel_offset);
-        Float gathered =
-            dr::gather<Float>(display_result.array(), source_index);
-        return TensorXf(std::move(gathered), {height, width, 3});
-      };
-
-      TensorXf noisy_rgb = extract_rgb_tensor(0);
-      TensorXf albedo_tensor =
-          has_albedo ? extract_rgb_tensor(*albedo_offset) : TensorXf();
-      TensorXf normals_tensor =
-          has_normals ? extract_rgb_tensor(*normal_offset) : TensorXf();
-      AffineTransform4f to_sensor =
-          has_normals
-              ? AffineTransform4f(sensor->world_transform_scalar().inverse())
-              : AffineTransform4f();
-
-      dr::eval(noisy_rgb, albedo_tensor, normals_tensor);
-      return denoiser(noisy_rgb, albedo_tensor, normals_tensor, to_sensor);
     }
+
+    using UInt32 = dr::uint32_array_t<Float>;
+    size_t pixel_count = width * height;
+    auto extract = [&](size_t offset, size_t n) -> TensorXf {
+      UInt32 index = dr::arange<UInt32>(pixel_count * n);
+      UInt32 src = (index / static_cast<uint32_t>(n)) *
+                       static_cast<uint32_t>(total_channels) +
+                   (index % static_cast<uint32_t>(n)) +
+                   static_cast<uint32_t>(offset);
+      return TensorXf(dr::gather<Float>(display_result.array(), src),
+                      {height, width, n});
+    };
+
+    TensorXf noisy_rgb = extract(0, 3);
+    TensorXf albedo = has_albedo ? extract(*albedo_offset, 3) : TensorXf();
+    TensorXf normals = has_normals ? extract(*normal_offset, 3) : TensorXf();
+    AffineTransform4f to_sensor;
+    if (has_normals) {
+      to_sensor = AffineTransform4f(
+          sensor->world_transform_scalar(sensor->shutter_open()).inverse());
+      dr::make_opaque(to_sensor);
+    }
+
+    if (!has_temporal) {
+      dr::eval(noisy_rgb, albedo, normals);
+      return denoiser(noisy_rgb, albedo, normals, to_sensor);
+    }
+
+    bool has_prev = prev_denoised.shape() == noisy_rgb.shape();
+    TensorXf flow = has_prev ? extract(*flow_offset, 2)
+                             : TensorXf(dr::zeros<Float>(pixel_count * 2),
+                                        {height, width, 2});
+    dr::eval(noisy_rgb, albedo, normals, flow);
+    prev_denoised = denoiser(noisy_rgb, albedo, normals, to_sensor, flow,
+                             has_prev ? prev_denoised : noisy_rgb);
+    return prev_denoised;
   }
 
   // Two-slot MRU cache so interactive viewports alternating between a
   // downsampled drag resolution and full resolution keep both warm.
   std::array<CacheSlot, 2> slots;
+  TensorXf prev_denoised;
 };
 #endif
 
@@ -477,11 +521,11 @@ MI_VARIANT Denoiser<Float, Spectrum>& Denoiser<Float, Spectrum>::operator=(
     Denoiser&&) noexcept = default;
 
 MI_VARIANT typename Denoiser<Float, Spectrum>::TensorXf
-Denoiser<Float, Spectrum>::Denoise(const TensorXf& display_result,
-                                   const Sensor* sensor,
-                                   const std::vector<AovRequest>& aov_requests,
-                                   size_t base_channels,
-                                   size_t aov_start_channel, bool interactive) {
+Denoiser<Float, Spectrum>::Denoise(
+    const TensorXf& display_result, const Sensor* sensor,
+    const std::vector<AovRequest>& aov_requests, size_t base_channels,
+    const std::vector<std::string>& integrator_aov_names,
+    bool allow_temporal_flow, bool interactive) {
   const size_t height = display_result.shape()[0];
   const size_t width = display_result.shape()[1];
   const size_t total_channels = display_result.shape()[2];
@@ -491,7 +535,7 @@ Denoiser<Float, Spectrum>::Denoise(const TensorXf& display_result,
 
   std::optional<size_t> albedo_offset;
   std::optional<size_t> normal_offset;
-  size_t current_offset = aov_start_channel;
+  size_t current_offset = base_channels + integrator_aov_names.size();
   for (const AovRequest& aov_request : aov_requests) {
     if (current_offset + aov_request.channel_count > total_channels) {
       break;
@@ -505,6 +549,26 @@ Denoiser<Float, Spectrum>::Denoise(const TensorXf& display_result,
     }
     current_offset += aov_request.channel_count;
   }
+
+  if (!albedo_offset.has_value()) {
+    albedo_offset = FindContiguousAovOffset(
+        integrator_aov_names, {"albedo.R", "albedo.G", "albedo.B"},
+        base_channels, total_channels);
+  }
+  if (!normal_offset.has_value()) {
+    normal_offset = FindContiguousAovOffset(
+        integrator_aov_names, {"sh_normal.X", "sh_normal.Y", "sh_normal.Z"},
+        base_channels, total_channels);
+  }
+  std::optional<size_t> flow_offset =
+      allow_temporal_flow
+          ? FindContiguousAovOffset(integrator_aov_names, {"flow.X", "flow.Y"},
+                                    base_channels, total_channels)
+          : std::nullopt;
+
+  if (sensor == nullptr) {
+    normal_offset.reset();
+  }
   if (normal_offset.has_value() && !albedo_offset.has_value()) {
     TF_WARN(
         "Denoising with shading normals ('sh_normal' or 'normal' AOV) "
@@ -517,10 +581,18 @@ Denoiser<Float, Spectrum>::Denoise(const TensorXf& display_result,
   }
   try {
     return impl_->backend.Denoise(display_result, sensor, base_channels,
-                                  albedo_offset, normal_offset, interactive);
+                                  albedo_offset, normal_offset, flow_offset,
+                                  interactive);
   } catch (const std::exception& error) {
+    impl_->backend.Reset();
     TF_RUNTIME_ERROR("Denoising failed: %s", error.what());
     return {};
+  }
+}
+
+MI_VARIANT void Denoiser<Float, Spectrum>::Reset() {
+  if (impl_) {
+    impl_->backend.Reset();
   }
 }
 
