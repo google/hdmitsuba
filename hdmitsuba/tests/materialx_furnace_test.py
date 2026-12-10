@@ -195,6 +195,7 @@ _WEAK_CASES = [
         _diel('RT', 0.8, ior=2.0),
         _BOTH_COS,
         (0.985, 1.015),
+        importance=True,
     ),
     _case(
         'dielectric_RT_thin_r1',
@@ -208,6 +209,18 @@ _WEAK_CASES = [
         'dielectric_T_thin_r1',
         'ND_dielectric_bsdf',
         _diel('T', 1.0),
+        _BOTH_COS,
+        (0.98, 1.02),
+        thin_walled=True,
+    ),
+    _case(
+        'gen_schlick_RT_thin_r1',
+        'ND_generalized_schlick_bsdf',
+        {
+            'color0': (0.04, 0.2, 0.8),
+            'roughness': (1.0, 1.0),
+            'scatter_mode': 'RT',
+        },
         _BOTH_COS,
         (0.98, 1.02),
         thin_walled=True,
