@@ -95,6 +95,34 @@
     }
 
     parm {
+        name    "xn__mitsubaintegratormax_depth_gjbk"
+        label   "Max Path Depth"
+        type    int
+        size    1
+        default { 8 }
+        range   { -1! 64 }
+        parmtag { "spare_category" "Rendering" }
+        parmtag { "uiscope"        "viewport" }
+        parmtag { "usdvaluetype"   "int" }
+        hidewhen R"({ xn__mitsubaintegratortype_bbbk == "direct" })"
+        help    "Maximum path length for path/volpath integrators (-1 for unlimited)."
+    }
+
+    parm {
+        name    "xn__mitsubaintegratorrr_depth_thbk"
+        label   "Russian Roulette Depth"
+        type    int
+        size    1
+        default { 5 }
+        range   { 1! 64 }
+        parmtag { "spare_category" "Rendering" }
+        parmtag { "uiscope"        "viewport" }
+        parmtag { "usdvaluetype"   "int" }
+        hidewhen R"({ xn__mitsubaintegratortype_bbbk == "direct" })"
+        help    "Path depth at which Russian roulette termination begins."
+    }
+
+    parm {
         name    "xn__mitsubasamplertype_f5ah"
         label   "Sampler Type"
         type    string

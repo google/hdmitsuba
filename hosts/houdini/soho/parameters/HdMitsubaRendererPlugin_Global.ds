@@ -105,10 +105,36 @@
             default { -1 }
             range   { -1! 64 }
             parmtag { "spare_category" "Rendering" }
-            parmtag { "uiscope"        "None" }
+            parmtag { "uiscope"        "viewport" }
             parmtag { "usdvaluetype"   "int" }
             disablewhen R"({ xn__mitsubaintegratormax_depth_control_hwbk == block } { xn__mitsubaintegratormax_depth_control_hwbk == none })"
-            help    "Maximum path length for path/volpath integrators (-1 for unlimited)."
+            help    "Maximum path length for path/volpath integrators (-1 for unlimited; defaults to 8 in interactive viewports when unauthored)."
+        }
+
+        parm {
+            name    "xn__mitsubaintegratorrr_depth_control_uubk"
+            label   "Russian Roulette Depth"
+            type    string
+            default { "none" }
+            menujoin {
+                [ "import loputils" ]
+                [ "return loputils.createEditPropertiesControlMenu(kwargs, 'int')" ]
+                language python
+            }
+            parmtag { "sidefx::look" "icon" }
+        }
+        parm {
+            name    "xn__mitsubaintegratorrr_depth_thbk"
+            label   "Russian Roulette Depth"
+            type    int
+            size    1
+            default { 5 }
+            range   { 1! 64 }
+            parmtag { "spare_category" "Rendering" }
+            parmtag { "uiscope"        "viewport" }
+            parmtag { "usdvaluetype"   "int" }
+            disablewhen R"({ xn__mitsubaintegratorrr_depth_control_uubk == block } { xn__mitsubaintegratorrr_depth_control_uubk == none })"
+            help    "Path depth at which Russian roulette termination begins."
         }
 
         parm {

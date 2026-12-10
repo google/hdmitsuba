@@ -38,6 +38,7 @@
 
 #include "hdmitsuba/framebuffer.h"
 #include "hdmitsuba/render_buffer.h"
+#include "hdmitsuba/render_delegate.h"
 #include "hdmitsuba/scene_manager.h"
 #include "hdmitsuba/tests/test_util.h"
 #include "hdmitsuba/traversal.h"
@@ -159,6 +160,20 @@ TEST(FramebufferCopyTest, MapAfterAllocateReturnsZeros) {
   const auto* ptr = static_cast<const float*>(buffer.Map());
   EXPECT_EQ(std::vector<float>(ptr, ptr + 16), std::vector<float>(16, 0.0f));
   buffer.Unmap();
+}
+
+TEST(HdMitsubaRenderDelegateTest, ExposesRenderSettingDefaults) {
+  HdMitsubaRenderDelegate delegate;
+  auto find_default = [&](const TfToken& key) -> VtValue {
+    for (const auto& d : delegate.GetRenderSettingDescriptors()) {
+      if (d.key == key) return d.defaultValue;
+    }
+    return {};
+  };
+  EXPECT_EQ(find_default(HdMitsubaRenderSettingsTokens->integrator_max_depth),
+            VtValue(8));
+  EXPECT_EQ(find_default(HdMitsubaRenderSettingsTokens->integrator_rr_depth),
+            VtValue(5));
 }
 
 }  // namespace
