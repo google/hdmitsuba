@@ -46,6 +46,7 @@ TF_DECLARE_PUBLIC_TOKENS(HdMitsubaRenderSettingsTokens,
                          HDMITSUBA_RENDER_SETTINGS_TOKENS);
 
 inline constexpr int kDefaultSampleCount = 128;
+inline constexpr int kDefaultInteractiveMaxDepth = 8;
 
 struct MitsubaAovSpec {
   std::string mitsuba_aov;  // Empty for primary color/raw buffer

@@ -179,6 +179,24 @@ bool StripDeprecatedHideEmitters(PluginSpecNode* spec) {
   return removed;
 }
 
+bool IsDepthIntegrator(std::string_view plugin_type) {
+  return plugin_type == "path" || plugin_type == "volpath" ||
+         plugin_type == "volpathmis" || plugin_type == "ptracer" ||
+         plugin_type == "prb" || plugin_type == "prb_basic" ||
+         plugin_type == "prbvolpath" || plugin_type == "prb_projective";
+}
+
+void ApplyDefaultInteractiveMaxDepth(PluginSpecNode* spec) {
+  if (IsDepthIntegrator(spec->plugin_type) && !spec->HasProperty("max_depth")) {
+    spec->params["max_depth"] = VtValue(kDefaultInteractiveMaxDepth);
+  }
+  if (spec->plugin_type == "aov" || spec->plugin_type == "moment") {
+    for (auto& [_, child] : spec->children) {
+      ApplyDefaultInteractiveMaxDepth(&child);
+    }
+  }
+}
+
 // Sync the Python-side Mitsuba variant so Python-defined plugins
 // (e.g. volprim_rf_basic) get registered for the delegate's variant.
 void SyncMitsubaPythonVariant(const std::string& variant) {
@@ -878,8 +896,12 @@ class SceneModel final : public SceneManager {
             "Falling back to the default 'path' integrator after failing to "
             "create '%s'.",
             integrator_spec_.plugin_type.c_str());
+        Properties fallback_props("path");
+        if (progressive_rendering_) {
+          fallback_props.set("max_depth", kDefaultInteractiveMaxDepth);
+        }
         integrator_ = PluginManager::instance()->create_object<Integrator>(
-            Properties("path"));
+            fallback_props);
       }
     }
 
@@ -1065,6 +1087,17 @@ class SceneModel final : public SceneManager {
       const VtDictionary& namespaced_settings) override {
     absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
     absl::MutexLock state_lock(state_mutex_);
+    auto progressive = GetSetting<bool>(
+        namespaced_settings, HdRenderSettingsTokens->enableInteractive);
+    if (progressive.has_value()) {
+      if (*progressive != progressive_rendering_) {
+        progressive_rendering_ = *progressive;
+        // A change in render mode requires rebuilding the sensors, since
+        // this affects the used pixel filter type.
+        MarkSensorsForRebuild();
+        reset_progressive_ = true;
+      }
+    }
     interactive_samples_per_pass_ = std::max(
         1, GetSetting<int>(
                namespaced_settings,
@@ -1081,6 +1114,9 @@ class SceneModel final : public SceneManager {
           "desired lights or shapes instead.");
     }
     warned_hide_emitters_ = has_hide_emitters;
+    if (progressive_rendering_) {
+      ApplyDefaultInteractiveMaxDepth(&integrator_spec);
+    }
     if (integrator_spec != integrator_spec_) {
       integrator_spec_ = std::move(integrator_spec);
       integrator_ = nullptr;
@@ -1122,17 +1158,6 @@ class SceneModel final : public SceneManager {
     if (new_seed != seed_) {
       seed_ = new_seed;
       reset_progressive_ = true;
-    }
-    auto progressive = GetSetting<bool>(
-        namespaced_settings, HdRenderSettingsTokens->enableInteractive);
-    if (progressive.has_value()) {
-      if (*progressive != progressive_rendering_) {
-        progressive_rendering_ = *progressive;
-        // A change in render mode requires rebuilding the sensors, since
-        // this affects the used pixel filter type.
-        MarkSensorsForRebuild();
-        reset_progressive_ = true;
-      }
     }
     auto enabled =
         GetSetting<bool>(namespaced_settings,

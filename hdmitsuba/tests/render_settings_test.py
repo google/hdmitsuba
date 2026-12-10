@@ -28,6 +28,7 @@ from pxr import Sdf
 from pxr import Tf
 from pxr import Usd
 from pxr import UsdGeom
+from pxr import UsdLux
 from pxr import UsdRender
 import pytest
 
@@ -341,6 +342,77 @@ def test_integrator_depth_render_settings():
   test_helpers.assert_hydra_equal_to_offline(
       stage, output_prefix="test_integrator_depth_6", spp=4, engine=engine
   )
+
+
+def test_interactive_default_max_depth_is_8():
+  """Unauthored `max_depth` defaults to 8 only in interactive mode."""
+  # Enclosed bright box with inward normals and high rr_depth so bounces > 8
+  # dominate under unlimited depth.
+  stage = Usd.Stage.CreateInMemory()
+  UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
+  room = UsdGeom.Mesh.Define(stage, "/World/Room")
+  room.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+  room.GetPointsAttr().Set([
+      Gf.Vec3f(x, y, z)
+      for z in (-2.0, 2.0)
+      for y in (-2.0, 2.0)
+      for x in (-2.0, 2.0)
+  ])
+  room.GetFaceVertexCountsAttr().Set([4] * 6)
+  room.GetFaceVertexIndicesAttr().Set(
+      [0, 1, 3, 2, 5, 4, 6, 7, 4, 0, 2, 6, 1, 5, 7, 3, 4, 5, 1, 0, 2, 3, 7, 6]
+  )
+  room.GetDisplayColorAttr().Set([Gf.Vec3f(0.95, 0.95, 0.95)])
+  cam = UsdGeom.Camera.Define(stage, "/World/Camera")
+  cam.GetClippingRangeAttr().Set(Gf.Vec2f(0.1, 100.0))
+  cam.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 1.5))
+  light = UsdLux.SphereLight.Define(stage, "/World/Light")
+  light.CreateTreatAsPointAttr(True)
+  light.CreateIntensityAttr(10.0)
+  light.AddTranslateOp().Set(Gf.Vec3d(0.0, 1.0, 0.0))
+
+  rs = test_helpers.create_render_settings(stage, resolution=(32, 32), spp=32)
+  rs.GetPrim().CreateAttribute(
+      "mitsuba:integrator:rr_depth", Sdf.ValueTypeNames.Int
+  ).Set(64)
+  assert "max_depth" not in usd_mitsuba.convert_to_mitsuba(stage)["integrator"]
+
+  # Batch mode keeps Mitsuba's native unlimited depth and matches offline.
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(hydra_delegate_id="HdMitsubaRendererPlugin")
+  batch_img, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage, output_prefix="test_batch_default_max_depth", spp=32, engine=engine
+  )
+
+  def render_override(overrides: dict[str, Any] | None = None) -> np.ndarray:
+    engine.configure(
+        hydra_delegate_id="HdMitsubaRendererPlugin", overrides=overrides
+    )
+    return engine.render()["color"]
+
+  interactive_base: dict[str, Any] = {
+      "enableInteractive": True,
+      "mitsuba:interactive_samples_per_pass": 32,
+  }
+  interactive_img = render_override(interactive_base)
+  interactive_mean = float(np.mean(interactive_img[..., :3]))
+  assert interactive_mean > 0.1
+  assert float(np.mean(batch_img[..., :3])) > 2.0 * interactive_mean
+
+  np.testing.assert_allclose(
+      render_override({**interactive_base, "mitsuba:integrator:max_depth": 8}),
+      interactive_img,
+      rtol=1e-5,
+      atol=1e-5,
+  )
+  unlimited = render_override(
+      {**interactive_base, "mitsuba:integrator:max_depth": -1}
+  )
+  assert float(np.mean(unlimited[..., :3])) > 2.0 * interactive_mean
+  np.testing.assert_allclose(
+      render_override(interactive_base), interactive_img, rtol=1e-5, atol=1e-5
+  )
+  np.testing.assert_allclose(render_override(), batch_img, rtol=1e-5, atol=1e-5)
 
 
 def test_unsupported_integrator_setting_is_ignored():
