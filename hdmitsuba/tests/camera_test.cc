@@ -16,15 +16,23 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <iterator>
 #include <vector>
 
+#include <drjit-core/jit.h>
+#include <drjit/jit.h>
 #include <drjit/matrix.h>
+#include <drjit/tensor.h>
 #include <gtest/gtest.h>
 #include <mitsuba/core/fwd.h>
 #include <mitsuba/core/spectrum.h>
 #include <mitsuba/core/vector.h>
 #include <mitsuba/render/scene.h>
+#include <pxr/base/gf/half.h>
+#include <pxr/base/gf/rect2i.h>
 #include <pxr/base/gf/vec3i.h>
+#include <pxr/base/tf/errorMark.h>
 #include <pxr/imaging/hd/camera.h>
 #include <pxr/imaging/hd/changeTracker.h>
 #include <pxr/imaging/hd/types.h>
@@ -133,8 +141,8 @@ TEST(FramebufferCopyTest, BroadcastsLuminanceAndLuminanceAlphaToColor) {
     HdMitsubaRenderBuffer buffer(SdfPath("/color"));
     EXPECT_TRUE(
         buffer.Allocate(GfVec3i(1, 2, 1), format, /*multiSampled=*/false));
-    CopyFromHostToRenderBuffer(&buffer, src, tensor, /*src_offset=*/0, channels,
-                               /*is_int=*/false);
+    CopyFromHostToRenderBuffer(&buffer, src, tensor, /*src_offset=*/0,
+                               channels);
     const auto* mapped = static_cast<const float*>(buffer.Map());
     std::vector<float> out(mapped, mapped + 2 * HdGetComponentCount(format));
     buffer.Unmap();
@@ -168,7 +176,7 @@ TEST(FramebufferCopyTest, UpscalingNearestNeighbor) {
   const float rgba[] = {0, 0, 0, .1f, 0, 0, 0, .2f, 0, 0, 0, .3f, 0, 0, 0, .4f};
   HdMitsubaRenderBuffer buf(SdfPath("/up_crop"));
   ASSERT_TRUE(buf.Allocate(GfVec3i(6, 6, 1), HdFormatFloat32Vec4, false));
-  CopyFromHostToRenderBuffer(&buf, rgb, ShapeOnlyTensor{{2, 2, 3}}, 0, 3, false,
+  CopyFromHostToRenderBuffer(&buf, rgb, ShapeOnlyTensor{{2, 2, 3}}, 0, 3,
                              GfRect2i(GfVec2i(1, 1), 4, 4), rgba + 3, 4);
   const auto* out = static_cast<const float*>(buf.Map());
   for (int y = 0; y < 6; ++y) {
@@ -192,11 +200,79 @@ TEST(FramebufferCopyTest, UpscalingNearestNeighbor) {
   HdMitsubaRenderBuffer int_buf(SdfPath("/up_int"));
   ASSERT_TRUE(int_buf.Allocate(GfVec3i(5, 2, 1), HdFormatInt32, false));
   CopyFromHostToRenderBuffer(&int_buf, int_src, ShapeOnlyTensor{{1, 2, 1}}, 0,
-                             1, true);
+                             1);
   const auto* iout = static_cast<const int32_t*>(int_buf.Map());
   EXPECT_EQ(std::vector<int32_t>(iout, iout + 10),
             (std::vector<int32_t>{3, 3, 3, 7, 7, 3, 3, 3, 7, 7}));
   int_buf.Unmap();
+}
+
+template <typename Float, typename TensorFloat>
+void VerifyBatchedFloat16AndErrors() {
+  const std::array<float, 6> src = {-0.25f, 0.5f, 1.5f, 0.0f, 0.25f, 1.0f};
+  const std::array<size_t, 3> shape = {2, 1, 3};
+  drjit::Tensor<TensorFloat> tensor(
+      drjit::load<TensorFloat>(src.data(), src.size()), 3, shape.data());
+
+  HdMitsubaRenderBuffer f16(SdfPath("/f16"));
+  HdMitsubaRenderBuffer bad_size(SdfPath("/bad_size"));
+  HdMitsubaRenderBuffer bad_fmt(SdfPath("/bad_fmt"));
+  HdMitsubaRenderBuffer bad_int(SdfPath("/bad_int"));
+  ASSERT_TRUE(f16.Allocate(GfVec3i(1, 2, 1), HdFormatFloat16Vec4, false));
+  ASSERT_TRUE(bad_size.Allocate(GfVec3i(3, 3, 1), HdFormatFloat16Vec3, false));
+  ASSERT_TRUE(bad_fmt.Allocate(GfVec3i(1, 2, 1), HdFormatUNorm8Vec4, false));
+  ASSERT_TRUE(bad_int.Allocate(GfVec3i(1, 2, 1), HdFormatInt32Vec4, false));
+
+  TfErrorMark mark;
+  PerformBatchedCopy<Float>(
+      tensor,
+      {{&f16, 0, 3}, {&bad_size, 0, 3}, {&bad_fmt, 0, 3}, {&bad_int, 0, 3}});
+  EXPECT_EQ(std::distance(mark.begin(), mark.end()), 3);
+  mark.Clear();
+
+  const auto* fh = static_cast<const GfHalf*>(f16.Map());
+  EXPECT_EQ(
+      (std::vector<GfHalf>(fh, fh + 8)),
+      (std::vector<GfHalf>{0.0f, 0.25f, 1.0f, 1.0f, -0.25f, 0.5f, 1.5f, 1.0f}));
+  f16.Unmap();
+}
+
+TEST(FramebufferCopyTest, Float16CropAndErrorSafety) {
+  VerifyBatchedFloat16AndErrors<float, drjit::DynamicArray<float>>();
+  jit_init(1u << static_cast<uint32_t>(JitBackend::Metal));
+  if (jit_has_backend(JitBackend::Metal)) {
+    VerifyBatchedFloat16AndErrors<drjit::MetalArray<float>,
+                                  drjit::MetalArray<float>>();
+  }
+  jit_init(1u << static_cast<uint32_t>(JitBackend::CUDA));
+  if (jit_has_backend(JitBackend::CUDA)) {
+    VerifyBatchedFloat16AndErrors<drjit::CUDAArray<float>,
+                                  drjit::CUDAArray<float>>();
+  }
+
+  // Overscan clamping, disjoint zero-fill, and oversized tensor error safety.
+  const auto clamped =
+      detail::ResolveCropRect(GfRect2i(GfVec2i(-4, -2), GfVec2i(3, 5)), 8, 8);
+  EXPECT_EQ((std::array<size_t, 4>{clamped.x, clamped.y, clamped.w, clamped.h}),
+            (std::array<size_t, 4>{0, 0, 4, 6}));
+
+  HdMitsubaRenderBuffer buf(SdfPath("/buf"));
+  ASSERT_TRUE(buf.Allocate(GfVec3i(2, 2, 1), HdFormatFloat32, false));
+  const float fill[] = {1.f, 2.f, 3.f, 4.f};
+  CopyFromHostToRenderBuffer(&buf, fill, ShapeOnlyTensor{{2, 2, 1}}, 0, 1);
+  TfErrorMark mark;
+  CopyFromHostToRenderBuffer(&buf, fill, ShapeOnlyTensor{{2, 2, 1}}, 0, 1,
+                             GfRect2i(GfVec2i(10, 10), GfVec2i(12, 12)));
+  EXPECT_TRUE(mark.IsClean());
+  const auto* out = static_cast<const float*>(buf.Map());
+  EXPECT_EQ(std::vector<float>(out, out + 4), std::vector<float>(4, 0.0f));
+  buf.Unmap();
+
+  std::vector<float> big(16, 1.0f);
+  CopyFromHostToRenderBuffer(&buf, big.data(), ShapeOnlyTensor{{4, 4, 1}}, 0,
+                             1);
+  EXPECT_FALSE(mark.IsClean());
+  mark.Clear();
 }
 
 TEST(HdMitsubaRenderDelegateTest, ExposesRenderSettingDefaults) {

@@ -29,6 +29,7 @@
 #include <drjit/array_router.h>
 #include <drjit/array_traits.h>
 #include <drjit/array_traverse.h>
+#include <pxr/base/gf/half.h>
 #include <pxr/base/gf/rect2i.h>
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/imaging/hd/types.h>
@@ -50,18 +51,92 @@ struct CropRect {
 inline CropRect ResolveCropRect(const std::optional<GfRect2i>& crop_window,
                                 size_t dst_width, size_t dst_height) {
   if (crop_window.has_value()) {
-    return {static_cast<size_t>(crop_window->GetMinX()),
-            static_cast<size_t>(crop_window->GetMinY()),
-            static_cast<size_t>(crop_window->GetWidth()),
-            static_cast<size_t>(crop_window->GetHeight())};
+    const GfRect2i full_rect(GfVec2i(0, 0), static_cast<int>(dst_width),
+                             static_cast<int>(dst_height));
+    const GfRect2i clamped = crop_window->GetIntersection(full_rect);
+    if (clamped.IsEmpty()) {
+      return {0, 0, 0, 0};
+    }
+    return {static_cast<size_t>(clamped.GetMinX()),
+            static_cast<size_t>(clamped.GetMinY()),
+            static_cast<size_t>(clamped.GetWidth()),
+            static_cast<size_t>(clamped.GetHeight())};
   }
   return {0, 0, dst_width, dst_height};
+}
+
+inline bool IsSupportedComponentFormat(HdFormat component_format) {
+  return component_format == HdFormatFloat32 ||
+         component_format == HdFormatFloat16 ||
+         component_format == HdFormatInt32;
 }
 
 inline bool IsLuminanceToColor(int src_channels, int dst_channels,
                                bool is_int = false) {
   return !is_int && (src_channels == 1 || src_channels == 2) &&
          (dst_channels == 3 || dst_channels == 4);
+}
+
+inline bool IsCompatibleChannelCount(int src_channels, int dst_channels,
+                                     bool is_int) {
+  return dst_channels == src_channels ||
+         (!is_int && ((dst_channels == 4 && src_channels == 3) ||
+                      (dst_channels == 3 && src_channels == 4) ||
+                      IsLuminanceToColor(src_channels, dst_channels)));
+}
+
+template <typename DstT>
+void CopyRowsToHostBuffer(void* dst_ptr, size_t dst_width, size_t dst_height,
+                          int dst_channels, const float* src_data,
+                          size_t src_channels, int src_offset, int channels,
+                          const CropRect& crop, const float* alpha_data,
+                          size_t alpha_stride) {
+  auto* dst = static_cast<DstT*>(dst_ptr);
+  if constexpr (std::is_same_v<DstT, float>) {
+    if (src_channels == static_cast<size_t>(dst_channels) &&
+        dst_channels == channels && src_offset == 0) {
+      const size_t row_bytes = crop.w * dst_channels * sizeof(float);
+      for (size_t src_y = 0; src_y < crop.h; ++src_y) {
+        const size_t dst_y = (dst_height - 1) - (crop.y + src_y);
+        std::memcpy(dst + (dst_y * dst_width + crop.x) * dst_channels,
+                    src_data + src_y * crop.w * src_channels, row_bytes);
+      }
+      return;
+    }
+  }
+
+  const bool is_luminance_to_color =
+      IsLuminanceToColor(channels, dst_channels, std::is_same_v<DstT, int32_t>);
+  const bool pad_alpha = dst_channels == 4 && channels == 3;
+  const int copy_channels = std::min(channels, dst_channels);
+  const DstT one = static_cast<DstT>(1.0f);
+  for (size_t src_y = 0; src_y < crop.h; ++src_y) {
+    const size_t dst_y = (dst_height - 1) - (crop.y + src_y);
+    const float* src_row =
+        src_data + src_y * crop.w * src_channels + src_offset;
+    const float* alpha_row =
+        alpha_data ? alpha_data + src_y * crop.w * alpha_stride : nullptr;
+    DstT* dst_row = dst + (dst_y * dst_width + crop.x) * dst_channels;
+    for (size_t src_x = 0; src_x < crop.w; ++src_x) {
+      const float* sp = src_row + src_x * src_channels;
+      DstT* dp = dst_row + src_x * dst_channels;
+      if (is_luminance_to_color) {
+        const DstT y = static_cast<DstT>(sp[0]);
+        dp[0] = dp[1] = dp[2] = y;
+        if (dst_channels == 4) {
+          dp[3] = channels == 2 ? static_cast<DstT>(sp[1]) : one;
+        }
+      } else {
+        for (int c = 0; c < copy_channels; ++c) {
+          dp[c] = static_cast<DstT>(sp[c]);
+        }
+        if (pad_alpha) {
+          dp[3] = alpha_row ? static_cast<DstT>(alpha_row[src_x * alpha_stride])
+                            : one;
+        }
+      }
+    }
+  }
 }
 
 inline std::vector<float> NearestUpscale(const float* src, size_t src_w,
@@ -88,146 +163,86 @@ inline std::vector<float> NearestUpscale(const float* src, size_t src_w,
 template <typename TensorT>
 void CopyFromHostToRenderBuffer(
     HdMitsubaRenderBuffer* render_buffer, const float* src_data,
-    const TensorT& tensor, int src_offset, int channels, bool is_int,
+    const TensorT& tensor, int src_offset, int channels,
     const std::optional<GfRect2i>& crop_window = std::nullopt,
     const float* alpha_data = nullptr, size_t alpha_stride = 0) {
   if (!TF_VERIFY(render_buffer, "Render buffer is null.")) {
     return;
   }
-  int dst_channels = HdGetComponentCount(render_buffer->GetFormat());
-  const bool is_luminance_to_color =
-      detail::IsLuminanceToColor(channels, dst_channels, is_int);
+  const HdFormat format = render_buffer->GetFormat();
+  const HdFormat component_format = HdGetComponentFormat(format);
+  if (!detail::IsSupportedComponentFormat(component_format)) {
+    TF_RUNTIME_ERROR("Unsupported render buffer format %d on %s.",
+                     static_cast<int>(format),
+                     render_buffer->GetId().GetText());
+    return;
+  }
+  const int dst_channels = static_cast<int>(HdGetComponentCount(format));
+  const bool is_int = component_format == HdFormatInt32;
   // Supports matching channel counts, RGB <-> RGBA (pad/drop alpha), and
   // luminance/luminance-alpha (Y/YA) broadcast into RGB/RGBA color buffers.
-  if (!TF_VERIFY(
-          dst_channels == channels || (dst_channels == 4 && channels == 3) ||
-              (dst_channels == 3 && channels == 4) || is_luminance_to_color,
-          "Destination and source channel counts do not match (%d vs %d)",
-          dst_channels, channels)) {
+  if (!detail::IsCompatibleChannelCount(channels, dst_channels, is_int)) {
+    TF_RUNTIME_ERROR(
+        "Destination and source channel counts do not match (%d vs %d) on %s.",
+        dst_channels, channels, render_buffer->GetId().GetText());
     return;
   }
 
-  size_t dst_width = render_buffer->GetWidth();
-  size_t dst_height = render_buffer->GetHeight();
-  size_t src_channels = tensor.shape()[2];
+  const size_t dst_width = render_buffer->GetWidth();
+  const size_t dst_height = render_buffer->GetHeight();
+  if (dst_width == 0 || dst_height == 0) {
+    return;
+  }
 
-  const auto [crop_x, crop_y, crop_w, crop_h] =
+  const detail::CropRect crop =
       detail::ResolveCropRect(crop_window, dst_width, dst_height);
+  if (crop.w == 0 || crop.h == 0) {
+    render_buffer->PrepareHostBuffer(/*zero_fill=*/true);
+    return;
+  }
 
+  size_t src_channels = tensor.shape()[2];
   const size_t src_h = tensor.shape()[0];
   const size_t src_w = tensor.shape()[1];
-  if (src_w == 0 || src_h == 0 || src_w > crop_w || src_h > crop_h) {
-    TF_FATAL_ERROR(
-        "Tensor dimensions do not fit crop window: %zu x %zu vs %zu x %zu",
-        crop_w, crop_h, src_w, src_h);
+  if (src_w == 0 || src_h == 0 || src_w > crop.w || src_h > crop.h) {
+    TF_RUNTIME_ERROR(
+        "Tensor dimensions do not fit crop window on %s: %zu x %zu vs "
+        "%zu x %zu.",
+        render_buffer->GetId().GetText(), src_w, src_h, crop.w, crop.h);
+    return;
   }
+
   std::vector<float> upscaled_src;
   std::vector<float> upscaled_alpha;
-  if (src_w != crop_w || src_h != crop_h) {
+  if (src_w != crop.w || src_h != crop.h) {
     upscaled_src = detail::NearestUpscale(src_data + src_offset, src_w, src_h,
-                                          src_channels, crop_w, crop_h,
+                                          src_channels, crop.w, crop.h,
                                           static_cast<size_t>(channels));
     src_data = upscaled_src.data();
     src_channels = static_cast<size_t>(channels);
     src_offset = 0;
     if (alpha_data != nullptr) {
       upscaled_alpha = detail::NearestUpscale(alpha_data, src_w, src_h,
-                                              alpha_stride, crop_w, crop_h, 1);
+                                              alpha_stride, crop.w, crop.h, 1);
       alpha_data = upscaled_alpha.data();
       alpha_stride = 1;
     }
   }
 
-  const bool is_cropped = (crop_x != 0 || crop_y != 0 || crop_w != dst_width ||
-                           crop_h != dst_height);
+  const bool is_cropped = (crop.x != 0 || crop.y != 0 || crop.w != dst_width ||
+                           crop.h != dst_height);
   void* dst_ptr = render_buffer->PrepareHostBuffer(/*zero_fill=*/is_cropped);
-  if (!dst_ptr) {
-    return;
-  }
-
-  if (is_int) {
-    int32_t* dst_int = static_cast<int32_t*>(dst_ptr);
-    const int copy_channels = channels < dst_channels ? channels : dst_channels;
-    for (size_t src_y = 0; src_y < crop_h; ++src_y) {
-      size_t dst_y = (dst_height - 1) - (crop_y + src_y);
-      const float* src_row =
-          src_data + src_y * crop_w * src_channels + src_offset;
-      int32_t* dst_row = dst_int + (dst_y * dst_width + crop_x) * dst_channels;
-      if (copy_channels == 1 && dst_channels == 1) {
-        for (size_t src_x = 0; src_x < crop_w; ++src_x) {
-          dst_row[src_x] = static_cast<int32_t>(src_row[src_x * src_channels]);
-        }
-      } else {
-        for (size_t src_x = 0; src_x < crop_w; ++src_x) {
-          for (int c = 0; c < copy_channels; ++c) {
-            dst_row[src_x * dst_channels + c] =
-                static_cast<int32_t>(src_row[src_x * src_channels + c]);
-          }
-        }
-      }
-    }
+  auto copy_rows = [&](auto tag) {
+    detail::CopyRowsToHostBuffer<decltype(tag)>(
+        dst_ptr, dst_width, dst_height, dst_channels, src_data, src_channels,
+        src_offset, channels, crop, alpha_data, alpha_stride);
+  };
+  if (component_format == HdFormatFloat32) {
+    copy_rows(float{});
+  } else if (component_format == HdFormatFloat16) {
+    copy_rows(GfHalf{});
   } else {
-    float* dst_float = static_cast<float*>(dst_ptr);
-    if (src_channels == static_cast<size_t>(dst_channels) &&
-        dst_channels == channels && src_offset == 0) {
-      const size_t row_bytes = crop_w * dst_channels * sizeof(float);
-      for (size_t src_y = 0; src_y < crop_h; ++src_y) {
-        size_t dst_y = (dst_height - 1) - (crop_y + src_y);
-        std::memcpy(dst_float + (dst_y * dst_width + crop_x) * dst_channels,
-                    src_data + src_y * crop_w * src_channels, row_bytes);
-      }
-    } else if (dst_channels == 4 && channels == 3) {
-      for (size_t src_y = 0; src_y < crop_h; ++src_y) {
-        size_t dst_y = (dst_height - 1) - (crop_y + src_y);
-        const float* src_row =
-            src_data + src_y * crop_w * src_channels + src_offset;
-        const float* alpha_row =
-            alpha_data ? alpha_data + src_y * crop_w * alpha_stride : nullptr;
-        float* dst_row = dst_float + (dst_y * dst_width + crop_x) * 4;
-        for (size_t src_x = 0; src_x < crop_w; ++src_x) {
-          const float* sp = src_row + src_x * src_channels;
-          float* dp = dst_row + src_x * 4;
-          dp[0] = sp[0];
-          dp[1] = sp[1];
-          dp[2] = sp[2];
-          dp[3] = alpha_row ? alpha_row[src_x * alpha_stride] : 1.0f;
-        }
-      }
-    } else if (is_luminance_to_color) {
-      for (size_t src_y = 0; src_y < crop_h; ++src_y) {
-        size_t dst_y = (dst_height - 1) - (crop_y + src_y);
-        const float* src_row =
-            src_data + src_y * crop_w * src_channels + src_offset;
-        float* dst_row =
-            dst_float + (dst_y * dst_width + crop_x) * dst_channels;
-        for (size_t src_x = 0; src_x < crop_w; ++src_x) {
-          const float* sp = src_row + src_x * src_channels;
-          float* dp = dst_row + src_x * dst_channels;
-          dp[0] = sp[0];
-          dp[1] = sp[0];
-          dp[2] = sp[0];
-          if (dst_channels == 4) {
-            dp[3] = channels == 2 ? sp[1] : 1.0f;
-          }
-        }
-      }
-    } else {
-      const int copy_channels =
-          channels < dst_channels ? channels : dst_channels;
-      for (size_t src_y = 0; src_y < crop_h; ++src_y) {
-        size_t dst_y = (dst_height - 1) - (crop_y + src_y);
-        const float* src_row =
-            src_data + src_y * crop_w * src_channels + src_offset;
-        float* dst_row =
-            dst_float + (dst_y * dst_width + crop_x) * dst_channels;
-        for (size_t src_x = 0; src_x < crop_w; ++src_x) {
-          for (int c = 0; c < copy_channels; ++c) {
-            dst_row[src_x * dst_channels + c] =
-                src_row[src_x * src_channels + c];
-          }
-        }
-      }
-    }
+    copy_rows(int32_t{});
   }
 }
 
@@ -235,7 +250,6 @@ struct CopyDestination {
   HdMitsubaRenderBuffer* buffer;
   int src_offset;
   int channels;
-  bool is_int;
   bool use_denoised_rgb = false;
 };
 
@@ -251,30 +265,46 @@ void PerformBatchedCopy(
   if (destinations.empty()) {
     return;
   }
+  const size_t dst_width = destinations[0].buffer->GetWidth();
+  const size_t dst_height = destinations[0].buffer->GetHeight();
+  const size_t dst_pixel_count = dst_width * dst_height;
+  if (dst_pixel_count == 0) {
+    return;
+  }
+
+  const detail::CropRect crop =
+      detail::ResolveCropRect(crop_window, dst_width, dst_height);
+  if (crop.w == 0 || crop.h == 0) {
+    for (const auto& dest : destinations) {
+      if (dest.buffer->GetWidth() == dst_width &&
+          dest.buffer->GetHeight() == dst_height) {
+        dest.buffer->PrepareHostBuffer(/*zero_fill=*/true);
+      }
+    }
+    return;
+  }
+
+  const size_t src_h = tensor.shape()[0];
+  const size_t src_w = tensor.shape()[1];
+  if (src_w == 0 || src_h == 0 || src_w > crop.w || src_h > crop.h) {
+    TF_RUNTIME_ERROR(
+        "Tensor dimensions do not fit crop window: %zu x %zu vs %zu x %zu.",
+        src_w, src_h, crop.w, crop.h);
+    return;
+  }
+
   if constexpr (dr::is_cuda_v<Float> || dr::is_metal_v<Float>) {
-    using Int32 = dr::int32_array_t<Float>;
-    using UInt32 = dr::uint32_array_t<Float>;
-    using Mask = dr::mask_t<Float>;
-
-    const size_t dst_width = destinations[0].buffer->GetWidth();
-    const size_t dst_height = destinations[0].buffer->GetHeight();
-    const size_t dst_pixel_count = dst_width * dst_height;
-    if (dst_pixel_count == 0) {
-      return;
-    }
-
-    const auto [crop_x, crop_y, crop_w, crop_h] =
-        detail::ResolveCropRect(crop_window, dst_width, dst_height);
-    const size_t src_h = tensor.shape()[0];
-    const size_t src_w = tensor.shape()[1];
-    if (!TF_VERIFY(src_w > 0 && src_h > 0 && src_w <= crop_w && src_h <= crop_h,
-                   "Tensor dimensions do not fit crop window: %zu x %zu vs "
-                   "%zu x %zu",
-                   src_w, src_h, crop_w, crop_h)) {
-      return;
-    }
+    using PlainFloat = dr::detached_t<Float>;
+    using Float16 = dr::float16_array_t<PlainFloat>;
+    using Int32 = dr::int32_array_t<PlainFloat>;
+    using UInt32 = dr::uint32_array_t<PlainFloat>;
+    using Mask = dr::mask_t<PlainFloat>;
 
     const uint32_t src_channels = static_cast<uint32_t>(tensor.shape()[2]);
+    const PlainFloat tensor_arr = dr::detach<false>(tensor.array());
+    const PlainFloat denoised_arr =
+        denoised_rgb != nullptr ? dr::detach<false>(denoised_rgb->array())
+                                : PlainFloat();
     auto op_u32 = [](size_t v) {
       return dr::opaque<UInt32>(static_cast<uint32_t>(v));
     };
@@ -283,10 +313,10 @@ void PerformBatchedCopy(
     // 64-bit GPU integer division/modulo and per-resize/crop shader recompiles.
     const UInt32 w_op = op_u32(dst_width);
     const UInt32 h_op = op_u32(dst_height);
-    const UInt32 cx = op_u32(crop_x);
-    const UInt32 cy = op_u32(crop_y);
-    const UInt32 cw = op_u32(crop_w);
-    const UInt32 ch = op_u32(crop_h);
+    const UInt32 cx = op_u32(crop.x);
+    const UInt32 cy = op_u32(crop.y);
+    const UInt32 cw = op_u32(crop.w);
+    const UInt32 ch = op_u32(crop.h);
 
     const UInt32 dst_pixel_idx = dr::arange<UInt32>(dst_pixel_count);
     const UInt32 dst_row = dst_pixel_idx / w_op;
@@ -297,18 +327,19 @@ void PerformBatchedCopy(
     UInt32 local_x = dst_x - cx;
     UInt32 local_y = r_topdown - cy;
     UInt32 src_stride_x = cw;
-    if (src_w != crop_w || src_h != crop_h) {
+    if (src_w != crop.w || src_h != crop.h) {
       src_stride_x = op_u32(src_w);
       local_x = (local_x * src_stride_x) / cw;
       local_y = (local_y * op_u32(src_h)) / ch;
     }
     const UInt32 src_pixel_idx =
         dr::select(in_crop, local_y * src_stride_x + local_x, 0u);
-    const Float padded_alpha = dr::select(in_crop, Float(1.0f), Float(0.0f));
+    const PlainFloat padded_alpha =
+        dr::select(in_crop, PlainFloat(1.0f), PlainFloat(0.0f));
     const UInt32 src_base = src_pixel_idx * src_channels;
 
-    auto read_src = [&](uint32_t offset) -> Float {
-      return dr::gather<Float>(tensor.array(), src_base + offset, in_crop);
+    auto read_src = [&](uint32_t offset) -> PlainFloat {
+      return dr::gather<PlainFloat>(tensor_arr, src_base + offset, in_crop);
     };
     auto scatter_channels = [&](auto& dst, const auto(&vals)[4], int count) {
       using T = std::decay_t<decltype(dst)>;
@@ -328,57 +359,51 @@ void PerformBatchedCopy(
     // renders read `tensor` once and emit packetized writes.
     struct DeviceOutput {
       HdMitsubaRenderBuffer* buffer;
-      std::variant<Float, Int32> array;
+      std::variant<PlainFloat, Float16, Int32> array;
     };
     std::vector<DeviceOutput> device_outputs;
     device_outputs.reserve(destinations.size());
     for (const auto& dest : destinations) {
       const HdFormat format = dest.buffer->GetFormat();
-      const int dst_channels = HdGetComponentCount(format);
-      const size_t elem_size = dest.is_int ? sizeof(int32_t) : sizeof(float);
-      const size_t out_elements = dst_pixel_count * dst_channels;
-      if (!TF_VERIFY(dest.buffer->GetWidth() == dst_width &&
-                         dest.buffer->GetHeight() == dst_height &&
-                         out_elements > 0 &&
-                         dest.buffer->GetByteSize() == out_elements * elem_size,
-                     "Incompatible render buffer %s for GPU copy (%ux%u, "
-                     "format %d).",
-                     dest.buffer->GetId().GetText(), dest.buffer->GetWidth(),
-                     dest.buffer->GetHeight(), static_cast<int>(format))) {
+      const HdFormat component_format = HdGetComponentFormat(format);
+      if (!detail::IsSupportedComponentFormat(component_format)) {
+        TF_RUNTIME_ERROR("Unsupported render buffer format %d on %s.",
+                         static_cast<int>(format),
+                         dest.buffer->GetId().GetText());
+        continue;
+      }
+      const int dst_channels = static_cast<int>(HdGetComponentCount(format));
+      const bool is_int = component_format == HdFormatInt32;
+      if (dest.buffer->GetWidth() != dst_width ||
+          dest.buffer->GetHeight() != dst_height ||
+          !detail::IsCompatibleChannelCount(dest.channels, dst_channels,
+                                            is_int)) {
+        TF_RUNTIME_ERROR(
+            "Incompatible render buffer %s for GPU copy (%ux%u, format %d).",
+            dest.buffer->GetId().GetText(), dest.buffer->GetWidth(),
+            dest.buffer->GetHeight(), static_cast<int>(format));
         continue;
       }
       const uint32_t src_off = static_cast<uint32_t>(dest.src_offset);
 
-      if (dest.is_int) {
-        Int32 out_int = dr::empty<Int32>(out_elements);
-        Int32 vals[4] = {0, 0, 0, 0};
-        for (int c = 0; c < std::min(dest.channels, dst_channels); ++c) {
-          vals[c] = Int32(read_src(src_off + static_cast<uint32_t>(c)));
-        }
-        scatter_channels(out_int, vals, dst_channels);
-        device_outputs.push_back({dest.buffer, std::move(out_int)});
-        continue;
-      }
-
-      Float out_float = dr::empty<Float>(out_elements);
-      Float vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      if (dest.use_denoised_rgb && denoised_rgb != nullptr) {
+      PlainFloat vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      if (!is_int && dest.use_denoised_rgb && denoised_rgb != nullptr) {
         const uint32_t denoised_channels =
             static_cast<uint32_t>(denoised_rgb->shape()[2]);
         const UInt32 denoised_base = src_pixel_idx * denoised_channels;
         for (int c = 0; c < std::min(3, dst_channels); ++c) {
-          vals[c] = dr::gather<Float>(denoised_rgb->array(),
-                                      denoised_base + static_cast<uint32_t>(c),
-                                      in_crop);
+          vals[c] = dr::gather<PlainFloat>(
+              denoised_arr, denoised_base + static_cast<uint32_t>(c), in_crop);
         }
         if (dst_channels == 4) {
           vals[3] = denoised_channels >= 4
-                        ? dr::gather<Float>(denoised_rgb->array(),
-                                            denoised_base + 3u, in_crop)
+                        ? dr::gather<PlainFloat>(denoised_arr,
+                                                 denoised_base + 3u, in_crop)
                         : (dest.channels >= 4 ? read_src(src_off + 3u)
                                               : padded_alpha);
         }
-      } else if (detail::IsLuminanceToColor(dest.channels, dst_channels)) {
+      } else if (detail::IsLuminanceToColor(dest.channels, dst_channels,
+                                            is_int)) {
         vals[0] = vals[1] = vals[2] = read_src(src_off);
         if (dst_channels == 4) {
           vals[3] = dest.channels == 2 ? read_src(src_off + 1u) : padded_alpha;
@@ -391,8 +416,25 @@ void PerformBatchedCopy(
           vals[3] = padded_alpha;
         }
       }
-      scatter_channels(out_float, vals, dst_channels);
-      device_outputs.push_back({dest.buffer, std::move(out_float)});
+
+      const size_t out_elements = dst_pixel_count * dst_channels;
+      auto emit = [&](auto tag) {
+        using DstArray = decltype(tag);
+        DstArray out = dr::empty<DstArray>(out_elements);
+        DstArray converted[4];
+        for (int c = 0; c < dst_channels; ++c) {
+          converted[c] = DstArray(vals[c]);
+        }
+        scatter_channels(out, converted, dst_channels);
+        device_outputs.push_back({dest.buffer, std::move(out)});
+      };
+      if (component_format == HdFormatFloat32) {
+        emit(PlainFloat{});
+      } else if (component_format == HdFormatFloat16) {
+        emit(Float16{});
+      } else {
+        emit(Int32{});
+      }
     }
     if (device_outputs.empty()) {
       return;
@@ -429,7 +471,17 @@ void PerformBatchedCopy(
       dr::sync_thread();
     }
     for (const auto& dest : destinations) {
-      if (dest.use_denoised_rgb && denoised_rgb != nullptr) {
+      if (dest.buffer->GetWidth() != dst_width ||
+          dest.buffer->GetHeight() != dst_height) {
+        TF_RUNTIME_ERROR(
+            "Incompatible render buffer %s for CPU copy (%ux%u vs %zux%zu).",
+            dest.buffer->GetId().GetText(), dest.buffer->GetWidth(),
+            dest.buffer->GetHeight(), dst_width, dst_height);
+        continue;
+      }
+      const bool is_int =
+          HdGetComponentFormat(dest.buffer->GetFormat()) == HdFormatInt32;
+      if (!is_int && dest.use_denoised_rgb && denoised_rgb != nullptr) {
         const int denoised_channels =
             static_cast<int>(denoised_rgb->shape()[2]);
         const bool copy_alpha =
@@ -437,13 +489,12 @@ void PerformBatchedCopy(
             denoised_channels == 3 && dest.channels >= 4;
         CopyFromHostToRenderBuffer(
             dest.buffer, denoised_data, *denoised_rgb, /*src_offset=*/0,
-            denoised_channels, /*is_int=*/false, crop_window,
+            denoised_channels, crop_window,
             copy_alpha ? src_data + dest.src_offset + 3 : nullptr,
             copy_alpha ? tensor.shape()[2] : 0);
       } else {
         CopyFromHostToRenderBuffer(dest.buffer, src_data, tensor,
-                                   dest.src_offset, dest.channels, dest.is_int,
-                                   crop_window);
+                                   dest.src_offset, dest.channels, crop_window);
       }
     }
   }
