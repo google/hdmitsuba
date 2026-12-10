@@ -677,6 +677,13 @@ void Evaluator<Float, Spectrum>::EvalRange(
         }
         break;
       }
+      case Op::Flake: {
+        out = NoiseIs3D(imm)
+                  ? detail::MxFlake<true>(xyz(a[0]), a[1].x(), a[2].x())
+                  : detail::MxFlake<false>(Vector3f(a[0].x(), a[0].y(), 0.0f),
+                                           a[1].x(), a[2].x());
+        break;
+      }
 
       default:  // Pure ops are handled above.
         break;

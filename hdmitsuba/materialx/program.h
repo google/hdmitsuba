@@ -40,9 +40,9 @@ inline constexpr double kFloatEps = 1e-8;
 // evaluates against the shading frame's default world basis.
 inline constexpr uint16_t kNormalMapDefaultFrame = 1;
 
-// Bit flags in `Node::imm` for `CellNoise`, `Noise`, `Worley`, and `Fractal`.
-// For `Worley`, `kWorleyDistanceOnly` specializes constant distance mode
-// (`style != 1`) to 2 operands `(coord, jitter)`. For `Fractal`, bits from
+// Bit flags in `Node::imm` for `CellNoise`, `Noise`, `Worley`, `Fractal`, and
+// `Flake`. For `Worley`, `kWorleyDistanceOnly` specializes constant distance
+// mode (`style != 1`) to 2 operands `(coord, jitter)`. For `Fractal`, bits from
 // `kFractalOctavesShift` hold the constant octave count, or
 // `kFractalDynamicOctaves` when octaves are passed as the last operand.
 inline constexpr uint16_t kNoise3D = 1, kNoiseVec3 = 2;
@@ -190,6 +190,7 @@ enum class Op : uint8_t {
   Noise,
   Worley,
   Fractal,
+  Flake,
 
   // BSDF closure ops (executed by `MtlxBsdf` over
   // `[surface_end..nodes.size())`).
@@ -297,6 +298,7 @@ inline constexpr OpInfo kOpInfo[] = {
     {"noise", OpKind::Value, ImmKind::Literal, 0, false, false, false},
     {"worley", OpKind::Value, ImmKind::Literal, 0, false, false, false},
     {"fractal", OpKind::Value, ImmKind::Literal, 0, false, false, false},
+    {"flake", OpKind::Value, ImmKind::Literal, 0, false, false, false},
 
     // Closures
     {"null", OpKind::Closure, ImmKind::None, 0, false, false, false},

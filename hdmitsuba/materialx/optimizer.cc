@@ -531,12 +531,14 @@ std::vector<uint8_t> ComputeVarying(absl::Span<const Node> nodes,
   return varying;
 }
 
-int HoistedParamArg(const Node& n) {
-  if (n.op == Op::NormalMap) return 1;
-  if (n.op == Op::HeightToNormal) return 0;
-  if (IsMicrofacetClosure(n.op))
-    return static_cast<int>(MicrofacetArg::kRoughness);
-  return -1;
+uint32_t HoistedParamArgMask(const Node& n) {
+  if (n.op == Op::NormalMap) return 1u << 1;
+  if (n.op == Op::HeightToNormal) return 1u << 0;
+  if (n.op == Op::Flake) return (1u << 1) | (1u << 2);
+  if (IsMicrofacetClosure(n.op)) {
+    return 1u << static_cast<uint32_t>(MicrofacetArg::kRoughness);
+  }
+  return 0;
 }
 
 std::vector<uint16_t> BuildCompaction(std::vector<uint16_t>& map) {
@@ -682,12 +684,12 @@ OptimizeResult PruneAndSchedule(Program prog) {
   auto remap_args = [&](const Node& n, absl::Span<const NodeId> extra_args,
                         absl::Span<const NodeId> id_remap) {
     absl::InlinedVector<NodeId, 12> args;
-    int hoist_j = HoistedParamArg(n);
+    uint32_t hoist_mask = HoistedParamArgMask(n);
     auto orig_args = NodeArgs(n, extra_args);
     for (size_t j = 0; j < orig_args.size(); ++j) {
       NodeId a =
           orig_args[j] == kInvalidNode ? kInvalidNode : id_remap[orig_args[j]];
-      if (static_cast<int>(j) == hoist_j && hoisted_one != kInvalidNode &&
+      if (((hoist_mask >> j) & 1u) != 0 && hoisted_one != kInvalidNode &&
           a < out.uniform_end && out.IsOne(a)) {
         a = hoisted_one;
       }
@@ -723,9 +725,9 @@ OptimizeResult PruneAndSchedule(Program prog) {
   }
   // Clone literal 1.0 `Op::Const` operands used in parameter slots where the
   // boundary value should deduplicate with interior values (`NormalMap` /
-  // `HeightToNormal` scale, microfacet roughness) into a dedicated uniform node
-  // so shared literal 1.0 elsewhere (e.g. unit weights) keeps folding
-  // algebraically.
+  // `HeightToNormal` scale, `Flake` size / coverage, microfacet roughness) into
+  // a dedicated uniform node so shared literal 1.0 elsewhere (e.g. unit
+  // weights) keeps folding algebraically.
   uint32_t hoisted_const_begin = static_cast<uint32_t>(out.nodes.size());
   auto hoist_for_nodes = [&](absl::Span<const Node> nodes,
                              absl::Span<const NodeId> extra_args,
@@ -733,12 +735,16 @@ OptimizeResult PruneAndSchedule(Program prog) {
                              absl::Span<const NodeId> id_remap) {
     for (size_t i = 0; i < nodes.size(); ++i) {
       if (!node_live[i] || hoisted_one != kInvalidNode) continue;
-      int j = HoistedParamArg(nodes[i]);
-      if (j < 0) continue;
-      NodeId id = id_remap[NodeArgs(nodes[i], extra_args)[j]];
-      if (id != kInvalidNode && out.IsOne(id)) {
-        hoisted_one = b.CloneConst(1);
-        return;
+      uint32_t mask = HoistedParamArgMask(nodes[i]);
+      if (mask == 0) continue;
+      auto args = NodeArgs(nodes[i], extra_args);
+      for (size_t j = 0; j < args.size(); ++j) {
+        if (((mask >> j) & 1u) == 0) continue;
+        NodeId id = id_remap[args[j]];
+        if (id != kInvalidNode && out.IsOne(id)) {
+          hoisted_one = b.CloneConst(1);
+          return;
+        }
       }
     }
   };
@@ -929,6 +935,11 @@ void VerifyNodeScope(const Program& prog, ProgramStage stage,
       case Op::NormalMap:
         Check(n.arity == (n.imm == kNormalMapDefaultFrame ? 2 : 5),
               "invalid NormalMap arity");
+        break;
+      case Op::Flake:
+        Check(n.arity == 3 && (n.imm == 0 || n.imm == kNoise3D) &&
+                  n.channels == 4,
+              "invalid Flake");
         break;
       case Op::ClosureNull:
       case Op::ClosureOpaqueBlocker:

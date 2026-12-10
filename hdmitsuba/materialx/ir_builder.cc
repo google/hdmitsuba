@@ -436,6 +436,7 @@ uint8_t IrBuilder::ComputeNodeFlags(const Node& n) const {
     case Op::Le:
     case Op::Eq:
     case Op::CellNoise:
+    case Op::Flake:
       clip = true;
       break;
     case Op::Chan:
@@ -588,6 +589,8 @@ uint8_t IrBuilder::DeduceChannels(Op op, absl::Span<const NodeId> args,
     case Op::Worley:
     case Op::Fractal:
       return NoiseIsVec3(imm) ? 3 : 1;
+    case Op::Flake:
+      return 4;
     case Op::RgbToHsv:
     case Op::HsvToRgb:
       return nodes_[args[0]].channels == 4 ? 4 : 3;
