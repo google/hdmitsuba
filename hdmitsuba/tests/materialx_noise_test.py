@@ -102,11 +102,13 @@ def test_dynamic_noise_parameter(
 
 
 def test_constant_coord_noise_not_spatially_varying() -> None:
-  """Verifies constant-coordinate noise omits `SpatiallyVarying`."""
-  em = mtlx.compile_emission(
-      ('ND_noise3d_color3', {'position': (0.3, 0.7, 0.2)})
-  )
-  assert not (em.flags() & int(mi.EmitterFlags.SpatiallyVarying))
+  """Verifies constant-coordinate noise and flake omit `SpatiallyVarying`."""
+  for expr in (
+      ('ND_noise3d_color3', {'position': (0.3, 0.7, 0.2)}),
+      ('ND_flake3d', {'position': (0.3, 0.7, 0.2)}, 'presence'),
+  ):
+    em = mtlx.compile_emission(expr)
+    assert not (em.flags() & int(mi.EmitterFlags.SpatiallyVarying))
 
 
 def test_dynamic_fractal_ad() -> None:
@@ -249,3 +251,121 @@ def test_worley_ad() -> None:
   np.testing.assert_allclose(
       jit_grads[1], np.sum(fd_jit[~cell_mask]), rtol=1e-2, atol=1e-3
   )
+
+
+def test_flake2d_and_flake3d() -> None:
+  """Verifies `flake2d`/`flake3d` parity across outputs and zero edge cases."""
+  stage = Usd.Stage.CreateInMemory()
+  u = np.linspace(-0.2, 0.9, 8)
+  v = np.linspace(-0.3, 0.8, 8)
+  si = mtlx.make_test_si(
+      wi=(0.0, 0.0, 1.0), size=len(u), p=(u, v, 0.0), uv=(u, 1.0 - v)
+  )
+  pos = mtlx.define_shader(stage, 'Pos', 'ND_position_vector3', space='world')
+  uv = mtlx.define_shader(stage, 'UV', 'ND_texcoord_vector2')
+  base = {'size': 0.2, 'roughness': 0.25, 'coverage': 0.5}
+
+  def eval_flake(
+      node_id: str, inputs: dict[str, object], out: str
+  ) -> np.ndarray:
+    return mtlx.eval_emission_expr(
+        (node_id, inputs, out),
+        stage=stage,
+        si=si,
+        channels=3 if out == 'flakenormal' else 1,
+    )
+
+  pres = eval_flake('ND_flake3d', {**base, 'position': pos}, 'presence')
+  assert np.any(pres > 0.0) and np.any(pres == 0.0)
+  for out in ('id', 'rand', 'presence', 'flakenormal'):
+    np.testing.assert_allclose(
+        eval_flake('ND_flake2d', {**base, 'texcoord': uv}, out),
+        eval_flake('ND_flake3d', {**base, 'position': pos}, out),
+        atol=1e-6,
+    )
+
+  base_n = np.broadcast_to([0.0, 0.0, 1.0], (len(u), 3))
+  for override in ({'coverage': 0.0}, {'size': 0.0}):
+    np.testing.assert_allclose(
+        eval_flake('ND_flake3d', {'position': pos, **override}, 'presence'),
+        0.0,
+        atol=1e-6,
+    )
+  for override in ({'coverage': 0.0}, {'roughness': 0.0}):
+    np.testing.assert_allclose(
+        eval_flake(
+            'ND_flake3d', {**base, 'position': pos, **override}, 'flakenormal'
+        ),
+        base_n,
+        atol=1e-6,
+    )
+
+
+def test_flake_freeze_update_and_ad() -> None:
+  """Verifies `@dr.freeze`, `mi.traverse()` updates, and AD on `ND_flake3d`."""
+  stage = Usd.Stage.CreateInMemory()
+  u = np.linspace(0.0, 0.8, 8)
+  v = np.linspace(0.0, 0.8, 8)
+  si = mtlx.make_test_si(wi=(0.0, 0.0, 1.0), size=len(u), p=(u, v, 0.0))
+  pos = mtlx.define_shader(stage, 'Pos', 'ND_position_vector3', space='world')
+  inputs = {'position': pos, 'size': 0.17, 'roughness': 0.29, 'coverage': 0.63}
+
+  em_pres = mtlx.compile_emission(
+      ('ND_flake3d', inputs, 'presence'), stage=stage
+  )
+
+  @dr.freeze
+  def eval_pres(s: mi.SurfaceInteraction3f) -> mi.Spectrum:
+    return em_pres.eval(s)
+
+  pres0 = np.array(eval_pres(si)[0])
+  hits = pres0 > 0.0
+  assert np.any(hits) and np.any(~hits)
+
+  with dr.scoped_set_flag(dr.JitFlag.CompressLoops, True):
+    np.testing.assert_allclose(em_pres.eval(si)[0], pres0, atol=1e-6)
+
+  params = mi.traverse(em_pres)
+  cov_k = mtlx.find_param_key(params, 0.63)
+  size_k = mtlx.find_param_key(params, 0.17)
+  params[cov_k] = mi.Float(0.0)
+  params.update()
+  np.testing.assert_allclose(eval_pres(si)[0], 0.0, atol=1e-6)
+  params[cov_k], params[size_k] = mi.Float(0.63), mi.Float(0.0)
+  params.update()
+  np.testing.assert_allclose(eval_pres(si)[0], 0.0, atol=1e-6)
+  params[cov_k], params[size_k] = mi.Float(0.85), mi.Float(0.31)
+  params.update()
+  assert not np.allclose(eval_pres(si)[0], pres0)
+
+  em_norm = mtlx.compile_emission(
+      ('ND_flake3d', inputs, 'flakenormal'), stage=stage
+  )
+  p_norm = mi.traverse(em_norm)
+  r_k = mtlx.find_param_key(p_norm, 0.29)
+  eps = 1e-4
+  p_norm[r_k] = mi.Float(0.29 + eps)
+  p_norm.update()
+  hi = np.array(em_norm.eval(si)[0])
+  p_norm[r_k] = mi.Float(0.29 - eps)
+  p_norm.update()
+  fd = (hi - np.array(em_norm.eval(si)[0])) / (2.0 * eps)
+
+  p_norm[r_k] = mi.Float(0.29)
+  dr.enable_grad(p_norm[r_k])
+  p_norm.update()
+  dr.backward(dr.sum(dr.full(mi.EmitterPtr, em_norm, len(u)).eval(si)[0]))
+  np.testing.assert_allclose(fd[~hits], 0.0, atol=1e-6)
+  np.testing.assert_allclose(
+      dr.grad(p_norm[r_k]), np.sum(fd[hits]), rtol=1e-2, atol=1e-3
+  )
+  dr.disable_grad(p_norm[r_k])
+  p_norm.update()
+
+  px_g = mi.Float(u)
+  dr.enable_grad(px_g)
+  si.p = mi.Point3f(px_g, v, 0.0)
+  out_g = em_norm.eval(si)
+  assert dr.all(dr.isfinite(out_g), axis=None)
+  dr.backward(dr.sum(out_g[0]), flags=dr.ADFlag.Default | dr.ADFlag.AllowNoGrad)
+  np.testing.assert_allclose(dr.grad(px_g), 0.0, atol=1e-6)

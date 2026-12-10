@@ -1,0 +1,140 @@
+#usda 1.0
+(
+    defaultPrim = "root"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "root"
+{
+    def Xform "Camera"
+    {
+        float3 xformOp:rotateXYZ = (55, 0, 0)
+        double3 xformOp:translate = (0, -3.2, 2.4)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+
+        def Camera "Camera"
+        {
+            float2 clippingRange = (0.1, 100)
+            float focalLength = 0.035
+            float horizontalAperture = 0.036
+            token projection = "perspective"
+            float verticalAperture = 0.024
+        }
+    }
+
+    def DomeLight "Sky"
+    {
+        float inputs:intensity = 0.35
+    }
+
+    def DistantLight "Sun"
+    {
+        float inputs:angle = 5.0
+        float inputs:intensity = 3.0
+        float3 xformOp:rotateXYZ = (55, 0, -45)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+
+    def Scope "_materials"
+    {
+        # 3D flake material on open_pbr_surface tinted by `rand`, masked by
+        # `presence`, and normal-perturbed by `flakenormal`.
+        def Material "flake3d_carpaint"
+        {
+            token outputs:mtlx:surface.connect = </root/_materials/flake3d_carpaint/Surface.outputs:out>
+
+            def Shader "Flake"
+            {
+                uniform token info:id = "ND_flake3d"
+                float inputs:coverage = 0.7
+                float inputs:roughness = 0.2
+                float inputs:size = 0.08
+                float3 outputs:flakenormal
+                float outputs:presence
+                float outputs:rand
+            }
+
+            def Shader "FlakeTint"
+            {
+                uniform token info:id = "ND_mix_color3"
+                color3f inputs:bg = (0.15, 0.45, 0.95)
+                color3f inputs:fg = (0.95, 0.75, 0.25)
+                float inputs:mix.connect = </root/_materials/flake3d_carpaint/Flake.outputs:rand>
+                color3f outputs:out
+            }
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                color3f inputs:base_color.connect = </root/_materials/flake3d_carpaint/FlakeTint.outputs:out>
+                float inputs:base_metalness.connect = </root/_materials/flake3d_carpaint/Flake.outputs:presence>
+                float inputs:coat_weight = 0.4
+                float3 inputs:geometry_normal.connect = </root/_materials/flake3d_carpaint/Flake.outputs:flakenormal>
+                float inputs:specular_roughness = 0.2
+                token outputs:out
+            }
+        }
+
+        # 2D flake material on standard_surface using `flakenormal` and `presence`.
+        def Material "flake2d_surface"
+        {
+            token outputs:mtlx:surface.connect = </root/_materials/flake2d_surface/Surface.outputs:out>
+
+            def Shader "Flake"
+            {
+                uniform token info:id = "ND_flake2d"
+                float inputs:coverage = 0.65
+                float inputs:roughness = 0.25
+                float inputs:size = 0.1
+                float3 outputs:flakenormal
+                float outputs:presence
+            }
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_standard_surface_surfaceshader"
+                color3f inputs:base_color = (0.7, 0.2, 0.15)
+                float inputs:coat = 0.4
+                float inputs:metalness.connect = </root/_materials/flake2d_surface/Flake.outputs:presence>
+                float3 inputs:normal.connect = </root/_materials/flake2d_surface/Flake.outputs:flakenormal>
+                float inputs:specular_roughness = 0.2
+                token outputs:out
+            }
+        }
+    }
+
+    def Mesh "Flake3DQuad" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        rel material:binding = </root/_materials/flake3d_carpaint>
+        point3f[] points = [(-0.55, -0.55, 0), (0.55, -0.55, 0), (0.55, 0.55, 0), (-0.55, 0.55, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        float3 xformOp:rotateXYZ = (0, 0, -20)
+        double3 xformOp:translate = (-0.7, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    }
+
+    def Mesh "Flake2DQuad" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        rel material:binding = </root/_materials/flake2d_surface>
+        point3f[] points = [(-0.55, -0.55, 0), (0.55, -0.55, 0), (0.55, 0.55, 0), (-0.55, 0.55, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        float3 xformOp:rotateXYZ = (0, 0, 25)
+        double3 xformOp:translate = (0.7, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    }
+}

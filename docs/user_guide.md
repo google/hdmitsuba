@@ -60,9 +60,9 @@ This document provides an overview of the USD features supported by `hdMitsuba`,
         primvars are constant and yield the unperturbed normal), 2D/3D
         procedural noises (`cellnoise2d`/`3d`, `noise2d`/`3d`,
         `worleynoise2d`/`3d`, `fractal2d`/`3d`, `unifiednoise2d`/`3d`; fractal
-        noises evaluate at most 16 octaves), `randomfloat`, `randomcolor`,
-        image textures (`image`, `tiledimage`, `triplanarprojection`), and
-        geometric intrinsics
+        noises evaluate at most 16 octaves), `flake2d`/`3d`, `randomfloat`,
+        `randomcolor`, image textures (`image`, `tiledimage`,
+        `triplanarprojection`), and geometric intrinsics
         (`geompropvalue` primvars and built-in `Pobject`/`Pworld`,
         `Nobject`/`Nworld`, `Tobject`/`Tworld`, `Bobject`/`Bworld`, `UV0`
         aliases, `geomcolor`, object/world positions, object/world/tangent

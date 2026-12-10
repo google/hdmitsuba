@@ -51,6 +51,7 @@ _NUM_RANDOM_SAMPLES = 3
 
 _OUTPUT_COMPONENTS = {
     'boolean': ('o',),
+    'integer': ('o',),
     'float': ('o',),
     'vector2': ('o.x', 'o.y'),
     'color3': ('o[0]', 'o[1]', 'o[2]'),
@@ -89,6 +90,8 @@ _TARGETED_NODEDEFS = frozenset({
     'ND_worleynoise3d_vector3',
     'ND_unifiednoise2d_float',
     'ND_unifiednoise3d_float',
+    'ND_flake2d',
+    'ND_flake3d',
     'ND_randomfloat_float',
     'ND_randomcolor_float',
     'ND_ramplr_color3',
@@ -183,6 +186,8 @@ _CATEGORY_INPUT_RANGES = {
         'radius': (0.2, 0.6),
     },
     'disjointover': {'fg': (0.3, 1.0), 'bg': (0.4, 1.0)},
+    'flake2d': {'size': (0.05, 0.5), 'coverage': (0.3, 1.0)},
+    'flake3d': {'size': (0.05, 0.5), 'coverage': (0.3, 1.0)},
     'hexagon': {
         'texcoord': (0.0, 1.0),
         'center': (0.2, 0.8),
@@ -291,8 +296,8 @@ def _sort_inputs(category: str, inputs: dict[str, str]) -> None:
 
 
 def _orthonormalize_frame(category: str, inputs: dict[str, str]) -> None:
-  """Makes the `normalmap` tangent frame inputs orthonormal."""
-  if category != 'normalmap':
+  """Makes the `normalmap` and flake tangent frame inputs orthonormal."""
+  if category not in ('normalmap', 'flake2d', 'flake3d'):
     return
   n, t = (
       np.array([float(v) for v in inputs[name].split(',')], dtype=np.float64)
@@ -367,7 +372,7 @@ def _generate_osl(
   )
   src = gen.generate('mxref', out, ctx).getSourceCode(mx_gen_shader.PIXEL_STAGE)
 
-  if output.getType() == 'boolean':
+  if output.getType() in ('boolean', 'integer'):
     stmt = 'printf("MXREF %d\\n", o);'
   else:
     comps = _OUTPUT_COMPONENTS[output.getType()]

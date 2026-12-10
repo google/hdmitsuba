@@ -24,6 +24,7 @@
 #include <type_traits>
 #include <utility>
 
+#include <drjit/if_stmt.h>
 #include <mitsuba/core/math.h>
 #include <mitsuba/core/vector.h>
 
@@ -326,6 +327,121 @@ Out MxWorleyNoise(
     return dr::select(cell, MxCellNoise<Dim, Out, Float>(min_cell),
                       dr::safe_sqrt(f));
   }
+}
+
+template <typename Float>
+Vector<Float, 3> MxCellNoise4Vec3(const Vector<dr::int32_array_t<Float>, 3>& c,
+                                  uint32_t w) {
+  using UInt32 = dr::uint32_array_t<Float>;
+  UInt32 ha(MxHashSeed(5u));
+  UInt32 hb = ha + UInt32(c.y()), hc = ha + UInt32(c.z());
+  ha += UInt32(c.x());
+  MxBjmix(ha, hb, hc);
+  ha += w;
+  return Vector<Float, 3>(MxBitsTo01<Float>(MxBjfinal(ha, hb, hc)),
+                          MxBitsTo01<Float>(MxBjfinal(ha, hb + 1u, hc)),
+                          MxBitsTo01<Float>(MxBjfinal(ha, hb + 2u, hc)));
+}
+
+template <typename Float>
+Vector<Float, 3> MxRotateFlake(const Vector<Float, 3>& p,
+                               const Vector<Float, 3>& i) {
+  auto [s_theta, c_theta] = dr::sincos(dr::TwoPi<Float> * i.x());
+  auto [s_phi, c_phi] = dr::sincos(dr::TwoPi<Float> * i.y());
+  Float z = 2.0f * i.z();
+  Float r = dr::safe_sqrt(z);
+  Float vx = s_phi * r;
+  Float vy = c_phi * r;
+  Float vz = dr::safe_sqrt(2.0f - z);
+  Float sx = vx * c_theta - vy * s_theta;
+  Float sy = vx * s_theta + vy * c_theta;
+  Float d = dr::dot(Vector<Float, 3>(vx, vy, vz), p);
+  return Vector<Float, 3>(sx * d - c_theta * p.x() + s_theta * p.y(),
+                          sy * d - s_theta * p.x() - c_theta * p.y(),
+                          vz * d - p.z());
+}
+
+// Evaluates MaterialX 2D/3D flake noise. Returns `(xi0, xi1, rand, presence)`
+// in `[0, 1]`, or zero when no flake is present.
+template <bool Is3D, typename Float>
+Vector<Float, 4> MxFlake(const Vector<Float, 3>& position, const Float& size,
+                         const Float& coverage) {
+  using Int32 = dr::int32_array_t<Float>;
+  using UInt32 = dr::uint32_array_t<Float>;
+  using Mask = dr::mask_t<Float>;
+  using ScalarFloat = dr::scalar_t<Float>;
+  using Vec3f = Vector<Float, 3>;
+  using Vec3i = Vector<Int32, 3>;
+
+  Float det_size = dr::detach(size);
+  Vec3f p = MxSafeDiv(dr::detach(position), Vec3f(det_size));
+  Float x = dr::clip(dr::detach(coverage), 0.0f, 1.0f);
+  Float probability = (x * dr::fmadd(x, -26.19771808f, 26.39663835f)) /
+                      dr::horner(x, 118.45082288f, -101.42634862f,
+                                 -102.35069432f, 85.53857017f);
+  auto [base, local_pos] = MxFloorFrac(p);
+  Vec3f local_centered = local_pos - 0.5f;
+
+  const ScalarFloat flake_diameter =
+      ScalarFloat(1.5) / dr::sqrt(ScalarFloat(3.0));
+
+  size_t w = dr::width(p, probability);
+  auto [_, best_priority, best_cell] = dr::while_loop(
+      std::make_tuple(Vec3i(dr::full<Int32>(-1, w)), dr::zeros<Float>(w),
+                      dr::zeros<Vec3i>(w)),
+      [](const Vec3i& d, const Float&, const Vec3i&) { return d.x() <= 1; },
+      [base = base, local_centered = local_centered, probability,
+       flake_diameter](Vec3i& d, Float& best_p, Vec3i& best_c) {
+        Vec3i cell = base + d;
+        Vec3f pp = local_centered - Vec3f(d);
+        Mask hit = dr::squared_norm(pp) < ScalarFloat(2.25);
+        if (dr::any_or<true>(hit)) {
+          hit &= MxCellNoise<3, Float, Float>(cell) <= probability;
+        }
+        std::tie(best_p, best_c) = dr::if_stmt(
+            std::make_tuple(cell, pp, best_p, best_c), hit,
+            [flake_diameter](const Vec3i& c, const Vec3f& p_rel,
+                             const Float& bp, const Vec3i& bc) {
+              UInt32 ha(MxHashSeed(4u));
+              UInt32 hb = ha + UInt32(c.y()), hc = ha + UInt32(c.z());
+              ha += UInt32(c.x());
+              MxBjmix(ha, hb, hc);
+              Float priority = MxBitsTo01<Float>(MxBjfinal(ha + 3u, hb, hc));
+              Mask ok = priority >= bp;
+              if (dr::any_or<true>(ok)) {
+                Vec3f rot(MxBitsTo01<Float>(MxBjfinal(ha, hb, hc)),
+                          MxBitsTo01<Float>(MxBjfinal(ha + 1u, hb, hc)),
+                          MxBitsTo01<Float>(MxBjfinal(ha + 2u, hb, hc)));
+                Vec3f pp_rot = MxRotateFlake(p_rel, rot);
+                ok &= dr::max(dr::abs(pp_rot)) <= flake_diameter;
+                return std::make_tuple(dr::select(ok, priority, bp),
+                                       dr::select(ok, c, bc));
+              }
+              return std::make_tuple(bp, bc);
+            },
+            [](const Vec3i&, const Vec3f&, const Float& bp, const Vec3i& bc) {
+              return std::make_tuple(bp, bc);
+            },
+            "MaterialX flake cell");
+        Mask z_wrap = d.z() == Int32(Is3D ? 1 : 0);
+        Mask y_wrap = z_wrap && (d.y() == 1);
+        d.z() = dr::select(z_wrap, Int32(-1), d.z() + 1);
+        d.y() =
+            dr::select(y_wrap, Int32(-1), dr::select(z_wrap, d.y() + 1, d.y()));
+        d.x() = dr::select(y_wrap, d.x() + 1, d.x());
+      },
+      "MaterialX flake", -1);
+
+  Mask has_flake =
+      (best_priority > 0.0f) && (probability > 0.0f) && (det_size != 0.0f);
+  Vec3f noise(0.0f);
+  if (dr::any_or<true>(has_flake)) {
+    noise = MxCellNoise4Vec3<Float>(best_cell, 2u);
+  }
+  return dr::select(
+      has_flake,
+      Vector<Float, 4>(noise.x(), noise.y(), noise.z(), best_priority),
+      Vector<Float, 4>(0.0f));
 }
 
 }  // namespace mitsuba::mtlx::detail

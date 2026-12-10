@@ -152,7 +152,7 @@ struct definitions.
     `is_pure = false`). Scalar inputs fold to `Clip01` (`imm = 0`) or identity
     (`imm = 1`) in `IrBuilder`; 3-channel outputs occupy `3` (bounded) or `4`
     (unbounded: `(c0, c1, c2, scale)`) channels.
-  - Procedural noise: `CellNoise`, `Noise`, `Worley`, `Fractal`.
+  - Procedural noise: `CellNoise`, `Noise`, `Worley`, `Fractal`, `Flake`.
 - **Closures (`OpKind::Closure` — executed by `MtlxBsdf`):**
   - Sentinels: `ClosureNull`, `ClosureOpaqueBlocker`.
   - Diffuse (`DiffuseArg`): `ClosureDiffuse`, `ClosureBurley`, `ClosureSheen`,

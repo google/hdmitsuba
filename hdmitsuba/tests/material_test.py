@@ -47,6 +47,7 @@ import usd_render
         'materialx',
         'materialx_bump',
         'materialx_displacement',
+        'materialx_flake',
         'materialx_furnace',
         'materialx_lobes',
     ],

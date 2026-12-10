@@ -1278,6 +1278,55 @@ std::optional<NodeId> LowerNoiseNode(ScopeLowerState& scope,
   return is_noise ? b.Add(res, in("pivot")) : res;
 }
 
+std::optional<NodeId> LowerFlakeNode(ScopeLowerState& scope,
+                                     const ScopedNode& node,
+                                     const std::string& cat,
+                                     const std::string& output_name) {
+  bool is_3d = cat == "flake3d";
+  if (!is_3d && cat != "flake2d") return std::nullopt;
+  auto in = BindInputs(scope, node);
+  mtlx::IrBuilder& b = scope.b;
+  auto no_flake = [&] {
+    return output_name == "flakenormal" ? in("normal", b.GeomNormal())
+                                        : b.Zero();
+  };
+  NodeId cov = in("coverage", b.Const(0.5));
+  if (auto c = b.ConstScalar(cov); c && *c <= 0.0) return no_flake();
+  NodeId size = in("size", b.Const(0.01));
+  if (b.IsZero(size)) return no_flake();
+  NodeId coord =
+      is_3d ? in("position", MeshAttr(scope, "__p_object", 3, b.GeomPos()))
+            : in("texcoord", b.GeomUV());
+  NodeId flake =
+      b.Emit(mtlx::Op::Flake, {coord, size, cov}, is_3d ? mtlx::kNoise3D : 0);
+  if (output_name == "presence") return b.Chan(flake, 3);
+  if (output_name == "rand") return b.Chan(flake, 2);
+  if (output_name == "flakenormal") {
+    NodeId normal = in("normal", b.GeomNormal());
+    NodeId rough = in("roughness", b.Const(0.1));
+    NodeId presence = b.Chan(flake, 3);
+    if (b.IsZero(rough)) {
+      return b.Select(presence, b.Emit(mtlx::Op::Normalize, {normal}, 3),
+                      normal);
+    }
+    NodeId tangent = in("tangent", b.GeomTangent());
+    NodeId bitangent = in("bitangent", b.GeomBitangent());
+    NodeId r2 = b.Mul(rough, rough);
+    NodeId phi = b.Mul(b.Const(6.28318530717958647692), b.Chan(flake, 0));
+    NodeId xi1 = b.Chan(flake, 1);
+    NodeId sin_w = b.Mul(r2, b.Sqrt(xi1));
+    NodeId cos_w = b.Sqrt(b.Sub(b.One(), xi1));
+    NodeId perturbed =
+        b.Fma(tangent, b.Mul(b.Emit(mtlx::Op::Cos, {phi}), sin_w),
+              b.Fma(bitangent, b.Mul(b.Emit(mtlx::Op::Sin, {phi}), sin_w),
+                    b.Mul(normal, cos_w)));
+    NodeId norm_p = b.Emit(mtlx::Op::Normalize, {perturbed}, 3);
+    return b.Select(presence, norm_p, normal);
+  }
+  return b.Emit(mtlx::Op::Floor,
+                {b.Mul(b.Chan(flake, 2), b.Const(16777215.0))});
+}
+
 // Fast-path and native overrides that must intercept stdlib `NodeGraph`
 // implementations before `graph_impl` expansion.
 std::optional<NodeId> TryLowerBeforeGraphImpl(ScopeLowerState& scope,
@@ -1394,6 +1443,7 @@ NodeId LowerNodeOutputExpr(ScopeLowerState& scope, const ScopedNode& node,
   if (auto e = LowerColorPbrNode(scope, node, cat, type, output_name)) {
     return *e;
   }
+  if (auto e = LowerFlakeNode(scope, node, cat, output_name)) return *e;
 
   WarnUnsupported(ps, "Unsupported MaterialX node category '" + cat +
                           "'; passing through its 'in' input.");

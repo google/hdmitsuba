@@ -213,6 +213,22 @@ TEST(MaterialXOptimizerTest, VerifyProgramCatchesInvariantViolations) {
     p.nodes[p.opacity_root].flags &= static_cast<uint8_t>(~kNodeClipped01);
     EXPECT_THROW(VerifyProgram(p, ProgramStage::Scheduled), std::logic_error);
   }
+  // `Op::Flake` arity, imm, and channel invariants.
+  for (Node bad : {
+           Node{Op::Flake, 4, 2, 0, 0, {0, 1}},
+           Node{Op::Flake, 4, 3, 0, 2, {0, 1, 1}},
+           Node{Op::Flake, 3, 3, 0, 0, {0, 1, 1}},
+       }) {
+    Program p;
+    IrBuilder b(p);
+    NodeId pos = b.GeomPos(), c = b.Const(0.5);
+    bad.args[0] = pos;
+    bad.args[1] = c;
+    if (bad.arity == 3) bad.args[2] = c;
+    p.nodes.push_back(bad);
+    p.result_root = static_cast<NodeId>(p.nodes.size() - 1);
+    EXPECT_THROW(VerifyProgram(p, ProgramStage::Resolved), std::logic_error);
+  }
 }
 
 TEST(MaterialXOptimizerTest, IrBuilderLvnCanonicalizationAndConstFold) {
@@ -825,6 +841,19 @@ TEST(MaterialXOptimizerTest, SelectiveConstHoistingMatchesBoundaryAndInterior) {
   EXPECT_EQ(build(1.0, 0.2, 1.5).uniform_scalar_count, 3u);
   EXPECT_EQ(build(0.5, 1.0, 1.5).uniform_scalar_count, 3u);
   EXPECT_EQ(build(0.5, 0.2, 1.33).uniform_scalar_count, 3u);
+
+  auto build_flake = [](double size, double cov) {
+    Program fp;
+    IrBuilder fb(fp);
+    NodeId fl =
+        fb.Emit(Op::Flake, {fb.GeomUV(), fb.Const(size), fb.Const(cov)});
+    fp.result_root = fb.Add(fb.Chan(fl, 3), fb.One());
+    return Optimize(std::move(fp));
+  };
+  EXPECT_EQ(build_flake(1.0, 1.0).uniform_scalar_count, 1u);
+  EXPECT_EQ(build_flake(1.0, 0.5).uniform_scalar_count, 2u);
+  EXPECT_EQ(build_flake(0.2, 1.0).uniform_scalar_count, 2u);
+  EXPECT_EQ(build_flake(0.2, 0.5).uniform_scalar_count, 2u);
 }
 
 TEST(MaterialXOptimizerTest, SampleInputUvPreservesFootprint) {
