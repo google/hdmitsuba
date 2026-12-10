@@ -837,9 +837,8 @@ def test_bsdf_ad_gradients() -> None:
   for k in params_c0.keys():
     assert dr.allclose(dr.grad(params_c0[k]), 0.0, atol=1e-6)
 
-  # Partially masked rough dielectric roughness AD matches active lanes and FD.
+  # Partially masked rough dielectric roughness/IOR AD matches active lanes and FD.
   bsdf_dm = _compile_bsdf('ND_dielectric_bsdf', **_diel_kw('RT', 0.6))
-  params_dm, r_key = _enable_param(bsdf_dm, 0.6)
   si_dm = mtlx.make_test_si(
       wi=([0.4, 0.4, 0.0], [0.3, 0.3, 0.0], [math.sqrt(0.75)] * 2 + [1.0])
   )
@@ -848,28 +847,32 @@ def test_bsdf_ad_gradients() -> None:
       [0.5, -0.4, 0.0],
       [math.sqrt(0.71), -math.sqrt(0.59), 1.0],
   )
-  dr.backward(
-      dr.sum(bsdf_dm.eval(ctx, si_dm, wo_dm, mi.Bool([True, True, False])))
-  )
-  grad_masked = mi.Float(dr.grad(params_dm[r_key]))
-  dr.set_grad(params_dm[r_key], 0.0)
   si_d1 = mtlx.make_test_si(wi=([0.4, 0.4], [0.3, 0.3], [math.sqrt(0.75)] * 2))
   wo_d1 = mi.Vector3f(
       [-0.2, -0.5], [0.5, -0.4], [math.sqrt(0.71), -math.sqrt(0.59)]
   )
-  dr.backward(dr.sum(bsdf_dm.eval(ctx, si_d1, wo_d1)))
-  assert dr.all(dr.abs(grad_masked) > 1e-4)
-  assert dr.allclose(
-      grad_masked, dr.grad(params_dm[r_key]), rtol=1e-5, atol=1e-6
-  )
-  eval_fd = []
-  for delta in (-2e-3, 2e-3):
-    params_dm[r_key] = mi.Float(0.6 + delta)
+  for val0 in (0.6, 1.5):
+    params_dm, key = _enable_param(bsdf_dm, val0)
+    dr.backward(
+        dr.sum(bsdf_dm.eval(ctx, si_dm, wo_dm, mi.Bool([True, True, False])))
+    )
+    grad_masked = dr.grad(params_dm[key])
+    dr.set_grad(params_dm[key], 0.0)
+    dr.backward(dr.sum(bsdf_dm.eval(ctx, si_d1, wo_d1)))
+    assert dr.all(dr.abs(grad_masked) > 1e-4)
+    assert dr.allclose(
+        grad_masked, dr.grad(params_dm[key]), rtol=1e-5, atol=1e-6
+    )
+    eval_fd = []
+    for delta in (-2e-3, 2e-3):
+      params_dm[key] = mi.Float(val0 + delta)
+      params_dm.update()
+      eval_fd.append(dr.sum(bsdf_dm.eval(ctx, si_d1, wo_d1), axis=None))
+    params_dm[key] = mi.Float(val0)
     params_dm.update()
-    eval_fd.append(dr.sum(bsdf_dm.eval(ctx, si_d1, wo_d1), axis=None))
-  assert dr.allclose(
-      grad_masked, (eval_fd[1] - eval_fd[0]) / 4e-3, rtol=2e-3, atol=1e-4
-  )
+    assert dr.allclose(
+        grad_masked, (eval_fd[1] - eval_fd[0]) / 4e-3, rtol=2e-3, atol=1e-4
+    )
 
 
 def test_eval_features() -> None:
@@ -1068,10 +1071,12 @@ def test_dielectric_bsdf(capfd: pytest.CaptureFixture[str]) -> None:
       bsdf_thin_r.eval_features(si_norm).specular_reflectance, 0.04, atol=1e-4
   )
 
-  # Rough Kulla-Conty dielectric satisfies Helmholtz reciprocity (including the
-  # `ior^2` Radiance-mode adjoint scaling across `+ <-> -`) and component
-  # additivity (`eval(R) + eval(T) == eval(RT)`).
-  bsdf_rough = _compile_bsdf('ND_dielectric_bsdf', **_diel_kw('RT', 0.6))
+  # Rough anisotropic Kulla-Conty dielectric satisfies Helmholtz reciprocity
+  # (including the `ior^2` Radiance-mode adjoint scaling across `+ <-> -`) and
+  # component additivity (`eval(R) + eval(T) == eval(RT)`).
+  bsdf_rough = _compile_bsdf(
+      'ND_dielectric_bsdf', ior=1.5, roughness=(0.4, 0.7), scatter_mode='RT'
+  )
   si_out = mtlx.make_test_si(wi=(0.4, 0.3, math.sqrt(0.75)))
   si_refl = mtlx.make_test_si(wi=(-0.2, 0.5, math.sqrt(0.71)))
   si_in = mtlx.make_test_si(wi=(-0.5, -0.4, -math.sqrt(0.59)))
@@ -1101,7 +1106,6 @@ def test_dielectric_bsdf(capfd: pytest.CaptureFixture[str]) -> None:
         rtol=1e-6,
         atol=1e-7,
     )
-  u1, u2 = _sample_inputs()
   for lobe_ctx in (ctx_r, ctx_t):
     mtlx.assert_bsdf_sample_eval_consistent(
         bsdf_rough, lobe_ctx, si_out, u1, u2
@@ -1119,7 +1123,19 @@ def test_dielectric_bsdf(capfd: pytest.CaptureFixture[str]) -> None:
   )
   _check_bsdf_sampling(bsdf_thin_rough)
 
-  # Solid thin-film dielectric skips bare-Fresnel LUT compensation.
+  # Compile-time smooth (`const_smooth`) matches dynamic `roughness = 0.001`.
+  si_smooth_g = mtlx.make_test_si(wi=(math.sqrt(1.0 - 1e-6), 0.0, 1e-3))
+  wo_smooth_g = mi.Vector3f(-math.sqrt(1.0 - 1e-6), 0.0, 1e-3)
+  bsdf_smooth_c = _compile_bsdf('ND_dielectric_bsdf', **_diel_kw('RT', 0.0))
+  bsdf_smooth_p = _compile_bsdf('ND_dielectric_bsdf', **_diel_kw('RT', 1e-3))
+  assert dr.allclose(
+      bsdf_smooth_c.eval(ctx, si_smooth_g, wo_smooth_g),
+      bsdf_smooth_p.eval(ctx, si_smooth_g, wo_smooth_g),
+      rtol=1e-5,
+      atol=1e-6,
+  )
+
+  # Solid and thin-walled thin-film dielectrics skip bare-Fresnel MS LUT.
   _check_bsdf_sampling(
       _compile_bsdf(
           'ND_dielectric_bsdf',
@@ -1127,25 +1143,59 @@ def test_dielectric_bsdf(capfd: pytest.CaptureFixture[str]) -> None:
       ),
       mtlx.make_test_si(wi=(math.sqrt(1.0 - 0.05**2), 0.0, 0.05)),
   )
+  bsdf_bubble = _compile_bsdf(
+      'ND_dielectric_bsdf',
+      thin_walled=True,
+      **_diel_kw(
+          'RT', 1.0, ior=1.0, thinfilm_ior=2.5, thinfilm_thickness=100.0
+      ),
+  )
+  # Pure single-scattering transmission at normal incidence is <= 1/(4*pi)
+  # (~0.0796); bare-Fresnel MS with f_slab(1)=0 would add ~0.259.
+  val_bubble_t, pdf_bubble_t = bsdf_bubble.eval_pdf(
+      ctx_t, si_norm, mi.Vector3f(0.0, 0.0, -1.0)
+  )
+  assert dr.all(val_bubble_t < 0.08, axis=None)
+  assert dr.allclose(pdf_bubble_t, 0.25 * dr.inv_pi, rtol=1e-5)
+  _check_bsdf_sampling(bsdf_bubble, si_out)
 
-  # Thin-walled generalized Schlick honors `exponent` in MS Fresnel average.
+  # Thin-walled generalized Schlick honors `exponent` and `color82` in MS
+  # Fresnel average.
   bsdf_gs_thin = _compile_bsdf(
       'ND_generalized_schlick_bsdf',
       thin_walled=True,
       color0=(0.0, 0.0, 0.0),
-      color82=(1.0, 1.0, 1.0),
-      color90=(1.0, 1.0, 1.0),
       exponent=0.0,
       roughness=(1.0, 1.0),
       scatter_mode='RT',
   )
   assert dr.allclose(bsdf_gs_thin.eval(ctx, si_out, si_in.wi), 0.0, atol=1e-6)
+  bsdf_gs_f82 = _compile_bsdf(
+      'ND_generalized_schlick_bsdf',
+      thin_walled=True,
+      color0=(1.0, 1.0, 1.0),
+      color82=(0.0, 0.0, 0.0),
+      exponent=5.0,
+      roughness=(1.0, 1.0),
+      scatter_mode='RT',
+  )
+  # Single-scattering transmission vanishes at normal incidence (F(1) = 1),
+  # isolating the MS lobe's `1 - f_avg = (7^6 / 6^6) / 18` transmission weight.
+  assert dr.allclose(
+      bsdf_gs_f82.eval(ctx_t, si_norm, mi.Vector3f(0.0, 0.0, -1.0)),
+      0.03625,
+      rtol=1e-2,
+  )
 
-  # High-IOR dense-side transmission avoids `1 - p_r` cancellation (`pdf > 0`).
+  # High-IOR dense-side transmission avoids `1 - p_r` cancellation (`pdf > 0`)
+  # even where single-scattering refraction is geometrically invalid.
   bsdf_hi_ior = _compile_bsdf(
       'ND_dielectric_bsdf', **_diel_kw('RT', 0.1, ior=600.0)
   )
-  val_hi, pdf_hi = bsdf_hi_ior.eval_pdf(ctx_t, si_in, si_out.wi)
+  si_hi = mtlx.make_test_si(wi=(0.8, 0.0, -0.6))
+  val_hi, pdf_hi = bsdf_hi_ior.eval_pdf(
+      ctx_t, si_hi, mi.Vector3f(0.8, 0.0, 0.6)
+  )
   assert dr.all(val_hi > 0.0, axis=None) and dr.all(pdf_hi > 0.0)
 
   # Partial transmission with `base=0` (zero-weight opaque diffuse ->

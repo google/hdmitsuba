@@ -303,10 +303,19 @@ struct MicrofacetFeatures {
   bool has_trans = false;
 };
 
+enum class DielectricMsMode : uint8_t {
+  None,
+  Solid,
+  ThinWalled,
+};
+
 // Per-incident-ray Kulla-Conty (2017) multiple-scattering state cached on
 // `MicrofacetParams` by `MtlxBsdf::EvaluateState`.
 template <typename Float, typename UnpolSpec>
 struct DielectricMsState {
+  using LutFloat32 = dr::float32_array_t<dr::detached_t<Float>>;
+  const LutFloat32* lut = nullptr;
+  bool solid = false;
   UnpolSpec refl_scale = UnpolSpec(0.0f);
   UnpolSpec trans_scale = UnpolSpec(0.0f);
   Float alpha_eff = Float(0.0f);
@@ -314,6 +323,7 @@ struct DielectricMsState {
   Float weight_eta = Float(0.0f);
   dr::uint32_array_t<Float> alpha0 = 0u;
   Float weight_alpha = Float(0.0f);
+  dr::uint32_array_t<Float> cdf_eta_offset = 0u;
   // Detached branch probabilities matching the enabled `BSDFContext` lobes.
   Float sample_prob = Float(0.0f);
   Float pdf_refl_prob = Float(0.0f);
@@ -328,6 +338,7 @@ struct DielectricMsState {
 template <typename Float, typename Spectrum>
 struct MicrofacetParams {
   MicrofacetKind kind = MicrofacetKind::Dielectric;
+  DielectricMsMode ms_mode = DielectricMsMode::None;
   bool refl_on = false;
   bool trans_on = false;
   bool thin_walled = false;
@@ -357,8 +368,6 @@ struct MicrofacetParams {
   Float tf_thickness = Float(0.0f);
   Float tf_ior = Float(1.5f);
   wavelength_t<Spectrum> wavelengths = dr::zeros<wavelength_t<Spectrum>>();
-  const DielectricLut<dr::float32_array_t<dr::detached_t<Float>>>*
-      dielectric_lut = nullptr;
   std::optional<DielectricMsState<Float, unpolarized_spectrum_t<Spectrum>>> ms;
 };
 
@@ -521,17 +530,16 @@ unpolarized_spectrum_t<Spectrum> MicrofacetReflAlbedo(
 // Lookup helpers for the packed unorm16 Kulla-Conty dielectric LUT
 // (`dielectric_lut.h`). Corner fetches are detached while interpolation weights
 // remain attached in `Float` for smooth AD gradients in `ior` and `roughness`.
-template <typename Float, typename Spectrum>
-Float DielectricLutFetch(const MicrofacetParams<Float, Spectrum>& m,
+template <typename Float, typename UnpolSpec>
+Float DielectricLutFetch(const DielectricMsState<Float, UnpolSpec>& state,
                          const dr::uint32_array_t<Float>& index,
                          const dr::mask_t<Float>& active) {
   if constexpr (dr::is_jit_v<Float>) {
     using Float32 = dr::float32_array_t<dr::detached_t<Float>>;
-    return Float(dr::gather<Float32>(m.dielectric_lut->data,
-                                     dr::detach<false>(index),
+    return Float(dr::gather<Float32>(*state.lut, dr::detach<false>(index),
                                      dr::detach<false>(active)));
   } else {
-    (void)m;
+    (void)state;
     constexpr float kInvMax = 1.0f / 65535.0f;
     return active
                ? Float(static_cast<float>(kDielectricLutData[index]) * kInvMax)
@@ -541,12 +549,11 @@ Float DielectricLutFetch(const MicrofacetParams<Float, Spectrum>& m,
 
 template <typename Float>
 std::pair<dr::uint32_array_t<Float>, Float> LutCoord(const Float& unit_coord,
-                                                     int size) {
+                                                     uint32_t size) {
   using UInt32 = dr::uint32_array_t<Float>;
   Float scaled =
-      dr::clip(unit_coord, 0.0f, 1.0f) * static_cast<float>(size - 1);
-  UInt32 base =
-      dr::minimum(UInt32(dr::detach(scaled)), static_cast<uint32_t>(size - 2));
+      dr::clip(unit_coord, 0.0f, 1.0f) * static_cast<float>(size - 1u);
+  UInt32 base = dr::minimum(UInt32(dr::detach(scaled)), size - 2u);
   return {base, scaled - Float(base)};
 }
 
@@ -565,49 +572,41 @@ Float BilinearInterp(Fetch&& fetch, const UInt32& base, uint32_t stride_x,
 // and avoids stray samples from interpolating against `ia = 1`.
 inline constexpr float kDielectricMsMinAlpha = 1.5e-3f;
 
-inline bool UseSolidDielectricMs(MicrofacetKind kind, bool thin_walled,
-                                 bool refl_only, bool trans_only,
-                                 bool has_thinfilm) {
-  return kind == MicrofacetKind::Dielectric && !thin_walled && !refl_only &&
-         !trans_only && !has_thinfilm;
+inline DielectricMsMode GetDielectricMsMode(MicrofacetKind kind,
+                                            bool thin_walled, bool refl_only,
+                                            bool trans_only,
+                                            bool has_thinfilm) {
+  if (kind == MicrofacetKind::Conductor || refl_only || has_thinfilm) {
+    return DielectricMsMode::None;
+  }
+  if (thin_walled) return DielectricMsMode::ThinWalled;
+  return (kind == MicrofacetKind::Dielectric && !trans_only)
+             ? DielectricMsMode::Solid
+             : DielectricMsMode::None;
 }
 
-inline bool UseDielectricMs(MicrofacetKind kind, bool thin_walled,
-                            bool refl_only, bool trans_only,
-                            bool has_thinfilm) {
-  return UseSolidDielectricMs(kind, thin_walled, refl_only, trans_only,
-                              has_thinfilm) ||
-         (kind != MicrofacetKind::Conductor && thin_walled && !refl_only);
-}
-
-template <typename Float, typename Spectrum>
-bool UseSolidDielectricMs(const MicrofacetParams<Float, Spectrum>& m) {
-  return UseSolidDielectricMs(m.kind, m.thin_walled, m.refl_only, m.trans_only,
-                              m.has_thinfilm);
-}
-
-template <typename Float, typename Spectrum>
-Float EvalDielectricMsMissing(
-    const MicrofacetParams<Float, Spectrum>& m,
-    const DielectricMsState<Float, unpolarized_spectrum_t<Spectrum>>& state,
-    const Float& mu, const dr::mask_t<Float>& sparse_side,
-    const dr::mask_t<Float>& active) {
+template <typename Float, typename UnpolSpec>
+Float EvalDielectricMsMissing(const DielectricMsState<Float, UnpolSpec>& state,
+                              const Float& mu,
+                              const dr::mask_t<Float>& sparse_side,
+                              const dr::mask_t<Float>& active) {
   using UInt32 = dr::uint32_array_t<Float>;
   constexpr uint32_t kStrideAlpha = kDielectricLutMu;
   constexpr uint32_t kStrideEta = kDielectricLutAlpha * kDielectricLutMu;
-  Float stretched = GgxStretchedCos(mu, state.alpha_eff);
-  bool solid = UseSolidDielectricMs(m);
-  Float u_mu = solid
-                   ? dr::select(sparse_side, stretched, 0.5f * (stretched + mu))
-                   : stretched;
-  auto [mu0, weight_mu] = LutCoord(u_mu, kDielectricLutMu);
+  Float mu_c = dr::clip(mu, 0.0f, 1.0f);
+  Float stretched = GgxStretchedCos(mu_c, state.alpha_eff);
+  Float u_mu = state.solid ? dr::select(sparse_side, stretched,
+                                        0.5f * (stretched + mu_c))
+                           : stretched;
+  UInt32 mu0;
+  Float weight_mu;
+  std::tie(mu0, weight_mu) = LutCoord(u_mu, kDielectricLutMu);
   auto fetch_mu = [&](const UInt32& offset) {
-    return dr::lerp(DielectricLutFetch<Float>(m, offset, active),
-                    DielectricLutFetch<Float>(m, offset + 1u, active),
-                    weight_mu);
+    return dr::lerp(DielectricLutFetch(state, offset, active),
+                    DielectricLutFetch(state, offset + 1u, active), weight_mu);
   };
   Float albedo;
-  if (solid) {
+  if (state.solid) {
     UInt32 table_offset =
         dr::select(sparse_side, UInt32(kEOutOff), UInt32(kEInOff));
     UInt32 base = table_offset + state.eta0 * kStrideEta +
@@ -616,7 +615,7 @@ Float EvalDielectricMsMissing(
                             state.weight_eta, state.weight_alpha);
   } else {
     constexpr uint32_t kMirrorOffset =
-        kEOutOff + (kDielectricLutEta - 1) * kStrideEta;
+        kEOutOff + (kDielectricLutEta - 1u) * kStrideEta;
     UInt32 base = kMirrorOffset + state.alpha0 * kStrideAlpha + mu0;
     albedo = dr::lerp(fetch_mu(base), fetch_mu(base + kStrideAlpha),
                       state.weight_alpha);
@@ -628,13 +627,17 @@ template <typename Float, typename Spectrum>
 DielectricMsState<Float, unpolarized_spectrum_t<Spectrum>>
 EvalDielectricMsState(const MicrofacetParams<Float, Spectrum>& m,
                       const Vector<Float, 3>& wi_l,
-                      const dr::mask_t<Float>& active) {
+                      const dr::mask_t<Float>& active,
+                      const dr::float32_array_t<dr::detached_t<Float>>* lut) {
   using Mask = dr::mask_t<Float>;
   using UInt32 = dr::uint32_array_t<Float>;
   using UnpolSpec = unpolarized_spectrum_t<Spectrum>;
   constexpr float kMinMissingAvg = 1e-6f;
+  constexpr uint32_t kCdfStrideEta = kDielectricLutAlpha * kDielectricCdfKnots;
 
   DielectricMsState<Float, UnpolSpec> state;
+  state.lut = lut;
+  state.solid = m.ms_mode == DielectricMsMode::Solid;
   auto [mu_eff, alpha_eff] = MicrofacetIsoParams(m, wi_l);
   Float alpha_clamped = dr::clip(alpha_eff, 0.0f, 1.0f);
   Mask alpha_ok = active && (alpha_clamped > kDielectricMsMinAlpha);
@@ -643,14 +646,13 @@ EvalDielectricMsState(const MicrofacetParams<Float, Spectrum>& m,
   state.alpha_eff = alpha_clamped;
   std::tie(state.alpha0, state.weight_alpha) = LutCoord(
       (2.0f * alpha_clamped) / (1.0f + alpha_clamped), kDielectricLutAlpha);
-  Float mu_clamped = dr::clip(mu_eff, 0.0f, 1.0f);
 
   Float missing_i;
   UnpolSpec refl_weight, trans_weight;
   Float refl_denom, trans_denom;
   Mask has_refl, has_trans;
 
-  if (UseSolidDielectricMs(m)) {
+  if (state.solid) {
     Float cos_i = Frame<Float>::cos_theta(wi_l);
     Mask ior_ge_one = m.ior >= 1.0f;
     Mask entering = dr::select(cos_i > 0.0f, ior_ge_one, m.ior <= 1.0f);
@@ -663,14 +665,16 @@ EvalDielectricMsState(const MicrofacetParams<Float, Spectrum>& m,
         dr::select(greater_than_one,
                    dr::sqrt((safe_ratio - 1.0f) / (safe_ratio + 1.0f)), 0.0f);
     std::tie(state.eta0, state.weight_eta) = LutCoord(u_eta, kDielectricLutEta);
+    state.cdf_eta_offset =
+        (state.eta0 + UInt32(dr::detach(state.weight_eta) >= 0.5f)) *
+        kCdfStrideEta;
 
-    missing_i =
-        EvalDielectricMsMissing(m, state, mu_clamped, entering, alpha_ok);
+    missing_i = EvalDielectricMsMissing(state, mu_eff, entering, alpha_ok);
 
     constexpr uint32_t kStrideEta = kDielectricLutAlpha;
     UInt32 avg_base = state.eta0 * kStrideEta + state.alpha0;
     auto fetch = [&](const UInt32& index) {
-      return DielectricLutFetch<Float>(m, index, alpha_ok);
+      return DielectricLutFetch(state, index, alpha_ok);
     };
     auto interp_avg = [&](uint32_t table_offset) {
       return BilinearInterp(fetch, avg_base + table_offset, kStrideEta, 1u,
@@ -704,15 +708,14 @@ EvalDielectricMsState(const MicrofacetParams<Float, Spectrum>& m,
     // Thin-walled transmissive dielectric or generalized Schlick: height-
     // correlated G2 on both reflection and transmission matches the `u_eta = 1`
     // mirror slice of the outer GGX LUT.
-    missing_i =
-        EvalDielectricMsMissing(m, state, mu_clamped, Mask(true), alpha_ok);
+    state.cdf_eta_offset = UInt32((kDielectricLutEta - 1u) * kCdfStrideEta);
+    missing_i = EvalDielectricMsMissing(state, mu_eff, Mask(true), alpha_ok);
     constexpr uint32_t kMirrorAvgOffset =
-        kEAvgOutOff + (kDielectricLutEta - 1) * kDielectricLutAlpha;
+        kEAvgOutOff + (kDielectricLutEta - 1u) * kDielectricLutAlpha;
     UInt32 avg_base = kMirrorAvgOffset + state.alpha0;
-    Float e_avg =
-        dr::lerp(DielectricLutFetch<Float>(m, avg_base, alpha_ok),
-                 DielectricLutFetch<Float>(m, avg_base + 1u, alpha_ok),
-                 state.weight_alpha);
+    Float e_avg = dr::lerp(DielectricLutFetch(state, avg_base, alpha_ok),
+                           DielectricLutFetch(state, avg_base + 1u, alpha_ok),
+                           state.weight_alpha);
     Float missing_avg = dr::maximum(1.0f - e_avg, 0.0f);
     state.active = alpha_ok && (missing_avg > kMinMissingAvg);
     refl_denom = dr::maximum(missing_avg, kMinMissingAvg);
@@ -733,10 +736,16 @@ EvalDielectricMsState(const MicrofacetParams<Float, Spectrum>& m,
       refl_weight = UnpolSpec(f_slab);
       trans_weight = UnpolSpec(1.0f - f_slab);
     } else {
-      // Exact cosine-weighted hemisphere average of Schlick Fresnel.
+      // Exact cosine-weighted hemisphere average of Hoffman-Schlick Fresnel:
+      // `2 * int_0^1 x^2 (1 - x)^6 dx = 1 / 126`, times `7^7 / 6^6`.
+      using Scalar = dr::scalar_t<Float>;
+      constexpr Scalar kF82Avg = Scalar(117649.0 / 839808.0);
       Float exp_c = dr::maximum(m.exponent, 0.0f);
       UnpolSpec f_avg = dr::clip(
-          dr::lerp(m.spec0, m.spec2, 2.0f / ((exp_c + 1.0f) * (exp_c + 2.0f))),
+          dr::lerp(m.spec0, m.spec2, 2.0f / ((exp_c + 1.0f) * (exp_c + 2.0f))) -
+              dr::lerp(m.spec0, m.spec2,
+                       dr::pow(Float(Scalar(6.0 / 7.0)), exp_c)) *
+                  (1.0f - m.spec1) * kF82Avg,
           0.0f, 1.0f);
       refl_weight = f_avg;
       trans_weight = 1.0f - f_avg;
@@ -753,24 +762,27 @@ EvalDielectricMsState(const MicrofacetParams<Float, Spectrum>& m,
           ? (m.has_trans_tint ? m.spec1 : m.spec0) * trans_weight
           : trans_weight;
   Float missing_over_pi = missing_i * dr::InvPi<Float>;
-  state.refl_scale = dr::select(
-      has_refl, refl_colored * (missing_over_pi / refl_denom), UnpolSpec(0.0f));
-  state.trans_scale =
-      dr::select(has_trans, trans_colored * (missing_over_pi / trans_denom),
-                 UnpolSpec(0.0f));
-
   Float weight_r =
       dr::select(has_refl, SelectionWeight<Spectrum>(refl_colored), 0.0f);
   Float weight_t =
       dr::select(has_trans, SelectionWeight<Spectrum>(trans_colored), 0.0f);
   Float weight_sum = weight_r + weight_t;
-  Float raw_refl_prob = dr::detach(MxSafeDiv(weight_r, weight_sum));
-  Float raw_trans_prob = dr::detach(MxSafeDiv(weight_t, weight_sum));
   Float raw_ms_prob =
       dr::detach(dr::select(weight_sum > 0.0f, missing_i, 0.0f));
-  state.pdf_refl_prob = m.refl_on ? raw_ms_prob * raw_refl_prob : Float(0.0f);
-  state.pdf_trans_prob =
-      m.trans_on ? raw_ms_prob * raw_trans_prob : Float(0.0f);
+  if (m.refl_on) {
+    state.refl_scale =
+        dr::select(has_refl, refl_colored * (missing_over_pi / refl_denom),
+                   UnpolSpec(0.0f));
+    state.pdf_refl_prob =
+        raw_ms_prob * dr::detach(MxSafeDiv(weight_r, weight_sum));
+  }
+  if (m.trans_on) {
+    state.trans_scale =
+        dr::select(has_trans, trans_colored * (missing_over_pi / trans_denom),
+                   UnpolSpec(0.0f));
+    state.pdf_trans_prob =
+        raw_ms_prob * dr::detach(MxSafeDiv(weight_t, weight_sum));
+  }
   state.sample_prob =
       (m.refl_on && m.trans_on)
           ? raw_ms_prob
@@ -778,59 +790,46 @@ EvalDielectricMsState(const MicrofacetParams<Float, Spectrum>& m,
   return state;
 }
 
-template <typename Float, typename Spectrum>
-Float EvalDielectricMsCdfKnot(
-    const MicrofacetParams<Float, Spectrum>& m,
-    const DielectricMsState<Float, unpolarized_spectrum_t<Spectrum>>& state,
-    const dr::mask_t<Float>& exit_sparse, const dr::uint32_array_t<Float>& knot,
-    const dr::mask_t<Float>& active) {
+template <typename Float, typename UnpolSpec>
+Float EvalDielectricMsCdfKnot(const DielectricMsState<Float, UnpolSpec>& state,
+                              const dr::mask_t<Float>& exit_sparse,
+                              const dr::uint32_array_t<Float>& knot,
+                              const dr::mask_t<Float>& active) {
   using UInt32 = dr::uint32_array_t<Float>;
-  constexpr uint32_t kStrideAlpha = kDielectricCdfKnots;
-  constexpr uint32_t kStrideEta = kDielectricLutAlpha * kDielectricCdfKnots;
-  constexpr uint32_t kMaxBin = static_cast<uint32_t>(kDielectricCdfBins);
-  dr::mask_t<Float> is_interior = active && (knot > 0u) && (knot < kMaxBin);
-  UInt32 clamped_idx =
-      dr::clip(knot, 1u, static_cast<uint32_t>(kDielectricCdfKnots)) - 1u;
-  Float weight_alpha = dr::detach(state.weight_alpha);
-  auto fetch = [&](const UInt32& index) {
-    return DielectricLutFetch<Float>(m, index, is_interior);
-  };
-  Float interior;
-  if (UseSolidDielectricMs(m)) {
-    UInt32 table_offset =
-        dr::select(exit_sparse, UInt32(kCdfOutOff), UInt32(kCdfInOff));
-    UInt32 base = table_offset + state.eta0 * kStrideEta +
-                  state.alpha0 * kStrideAlpha + clamped_idx;
-    interior = BilinearInterp(fetch, base, kStrideEta, kStrideAlpha,
-                              dr::detach(state.weight_eta), weight_alpha);
-  } else {
-    constexpr uint32_t kMirrorCdfOffset =
-        kCdfOutOff + (kDielectricLutEta - 1) * kStrideEta;
-    UInt32 base = kMirrorCdfOffset + state.alpha0 * kStrideAlpha + clamped_idx;
-    interior = dr::lerp(fetch(base), fetch(base + kStrideAlpha), weight_alpha);
-  }
+  dr::mask_t<Float> is_interior =
+      active && (knot > 0u) && (knot < kDielectricCdfBins);
+  UInt32 clamped_idx = dr::clip(knot, 1u, kDielectricCdfKnots) - 1u;
+  UInt32 table_offset =
+      state.solid
+          ? dr::select(exit_sparse, UInt32(kCdfOutOff), UInt32(kCdfInOff))
+          : UInt32(kCdfOutOff);
+  UInt32 base = table_offset + state.cdf_eta_offset +
+                state.alpha0 * kDielectricCdfKnots + clamped_idx;
+  Float interior = dr::lerp(
+      DielectricLutFetch(state, base, is_interior),
+      DielectricLutFetch(state, base + kDielectricCdfKnots, is_interior),
+      dr::detach(state.weight_alpha));
   return dr::select(knot == 0u, 0.0f,
-                    dr::select(knot >= kMaxBin, 1.0f, interior));
+                    dr::select(knot >= kDielectricCdfBins, 1.0f, interior));
 }
 
-template <typename Float, typename Spectrum>
+template <typename Float, typename UnpolSpec>
 Vector<Float, 3> SampleDielectricMsDir(
-    const MicrofacetParams<Float, Spectrum>& m,
-    const DielectricMsState<Float, unpolarized_spectrum_t<Spectrum>>& state,
+    const DielectricMsState<Float, UnpolSpec>& state,
     const dr::mask_t<Float>& ms_refl, const Float& cos_i,
     const Point<Float, 2>& u2, const dr::mask_t<Float>& active) {
   using Mask = dr::mask_t<Float>;
   using UInt32 = dr::uint32_array_t<Float>;
-  Mask exit_sparse = UseSolidDielectricMs(m)
+  Mask exit_sparse = state.solid
                          ? dr::select(ms_refl, state.entering, !state.entering)
                          : Mask(true);
   Float u = dr::clip(dr::detach(u2.x()), 0.0f, 1.0f);
   UInt32 bin(0u);
   Float c_lo(0.0f);
   Float c_hi(1.0f);
-  for (uint32_t step = kDielectricCdfBins / 2; step > 0u; step >>= 1u) {
+  for (uint32_t step = kDielectricCdfBins / 2u; step > 0u; step >>= 1u) {
     UInt32 mid = bin + step;
-    Float c_mid = EvalDielectricMsCdfKnot(m, state, exit_sparse, mid, active);
+    Float c_mid = EvalDielectricMsCdfKnot(state, exit_sparse, mid, active);
     Mask go_right = c_mid <= u;
     bin = dr::select(go_right, mid, bin);
     c_lo = dr::select(go_right, c_mid, c_lo);
@@ -847,21 +846,19 @@ Vector<Float, 3> SampleDielectricMsDir(
       dr::mulsign(mu_o, dr::select(ms_refl, cos_i, -cos_i)));
 }
 
-template <typename Float, typename Spectrum>
-Float EvalDielectricMsDirPdf(
-    const MicrofacetParams<Float, Spectrum>& m,
-    const DielectricMsState<Float, unpolarized_spectrum_t<Spectrum>>& state,
-    const dr::mask_t<Float>& exit_sparse, const Float& abs_cos_o,
-    const dr::mask_t<Float>& active) {
+template <typename Float, typename UnpolSpec>
+Float EvalDielectricMsDirPdf(const DielectricMsState<Float, UnpolSpec>& state,
+                             const dr::mask_t<Float>& exit_sparse,
+                             const Float& abs_cos_o,
+                             const dr::mask_t<Float>& active) {
   using UInt32 = dr::uint32_array_t<Float>;
-  Float mu_o = dr::clip(dr::detach(abs_cos_o), 0.0f, 1.0f);
-  Float scaled = mu_o * static_cast<float>(kDielectricCdfBins);
-  UInt32 bin = dr::minimum(UInt32(scaled),
-                           static_cast<uint32_t>(kDielectricCdfBins - 1));
-  Float c_lo = EvalDielectricMsCdfKnot(m, state, exit_sparse, bin, active);
-  Float c_hi = EvalDielectricMsCdfKnot(m, state, exit_sparse, bin + 1u, active);
-  Float mass = dr::maximum(c_hi - c_lo, 0.0f);
-  return mass * (static_cast<float>(kDielectricCdfBins) * dr::InvTwoPi<Float>);
+  UInt32 bin = dr::minimum(UInt32(dr::clip(dr::detach(abs_cos_o), 0.0f, 1.0f) *
+                                  static_cast<float>(kDielectricCdfBins)),
+                           kDielectricCdfBins - 1u);
+  Float c_lo = EvalDielectricMsCdfKnot(state, exit_sparse, bin, active);
+  Float c_hi = EvalDielectricMsCdfKnot(state, exit_sparse, bin + 1u, active);
+  return dr::maximum(c_hi - c_lo, 0.0f) *
+         (static_cast<float>(kDielectricCdfBins) * dr::InvTwoPi<Float>);
 }
 
 // Follows `roughdielectric`: sample visible normals for `wi` flipped into the
@@ -877,14 +874,12 @@ LobeSample<Float> MicrofacetSample(const MicrofacetParams<Float, Spectrum>& m,
   using UInt32 = dr::uint32_array_t<Float>;
   using Vector3f = Vector<Float, 3>;
   Float cos_i = Frame<Float>::cos_theta(wi_l);
-  bool use_solid_ms = UseSolidDielectricMs(m);
-  bool use_kc_ms = m.ms.has_value();
   Mask take_ms(false);
   Mask ms_refl(false);
   Float u1_ss = u1;
-  if (use_kc_ms) {
+  if (m.ms) {
     const auto& ms = *m.ms;
-    take_ms = u1 < ms.sample_prob;
+    take_ms = ms.active && (u1 < ms.sample_prob);
     ms_refl = dr::select(ms.pdf_refl_prob <= ms.pdf_trans_prob,
                          u1 < ms.pdf_refl_prob, !(u1 < ms.pdf_trans_prob));
     if (m.refl_on && m.trans_on) {
@@ -916,13 +911,13 @@ LobeSample<Float> MicrofacetSample(const MicrofacetParams<Float, Spectrum>& m,
       out_eta = dr::select(do_reflect, Float(1.0f), eta_it);
     }
   }
-  if (use_kc_ms && dr::any_or<true>(take_ms)) {
-    Vector3f wo_ms =
-        SampleDielectricMsDir(m, *m.ms, ms_refl, cos_i, u2, take_ms);
+  if (m.ms && dr::any_or<true>(take_ms)) {
+    const auto& ms = *m.ms;
+    Vector3f wo_ms = SampleDielectricMsDir(ms, ms_refl, cos_i, u2, take_ms);
     wo_l = dr::select(take_ms, wo_ms, wo_l);
     do_reflect = dr::select(take_ms, ms_refl, do_reflect);
     trans_ok = dr::select(take_ms, Mask(true), trans_ok);
-    if (use_solid_ms && m.trans_on) {
+    if (ms.solid && m.trans_on) {
       Float eta = dr::select(cos_i > 0.0f, m.ior, dr::rcp(m.ior));
       out_eta =
           dr::select(take_ms, dr::select(ms_refl, Float(1.0f), eta), out_eta);
@@ -957,8 +952,6 @@ std::pair<unpolarized_spectrum_t<Spectrum>, Float> MicrofacetEvalPdf(
     return {0.0f, 0.0f};
   }
   bool solid_trans = m.trans_on && !m.thin_walled;
-  bool use_solid_ms = UseSolidDielectricMs(m);
-  bool use_kc_ms = m.ms.has_value();
   Float n_dot_v = dr::abs(cos_i);
   Vector3f wo_m =
       (m.trans_on && m.thin_walled)
@@ -993,7 +986,7 @@ std::pair<unpolarized_spectrum_t<Spectrum>, Float> MicrofacetEvalPdf(
     Mask use_refl = valid && is_refl;
     if (dr::any_or<true>(use_refl)) {
       UnpolSpec refl_scale = f_c;
-      if (!use_kc_ms) {
+      if (m.ms_mode == DielectricMsMode::None) {
         auto [ndv_eff, ae] = MicrofacetIsoParams(m, wi_l);
         Float k_ms = GgxEnergyCompFactor(ndv_eff, ae);
         refl_scale *= dr::fmadd(f_c, k_ms, 1.0f);
@@ -1030,21 +1023,18 @@ std::pair<unpolarized_spectrum_t<Spectrum>, Float> MicrofacetEvalPdf(
       pdf = dr::select(use_trans, (1.0f - p_r) * trans_pdf, pdf);
     }
   }
-  if (use_kc_ms && dr::any_or<true>(m.ms->active)) {
+  if (m.ms && dr::any_or<true>(m.ms->active)) {
     const auto& ms = *m.ms;
     pdf *= (1.0f - ms.sample_prob);
     Float abs_cos_o = dr::abs(cos_o);
-    auto [mu_eff_o, _alpha] = MicrofacetIsoParams(m, wo_l);
-    Mask exit_sparse = use_solid_ms
-                           ? dr::select(is_refl, ms.entering, !ms.entering)
-                           : Mask(true);
+    Mask exit_sparse =
+        ms.solid ? dr::select(is_refl, ms.entering, !ms.entering) : Mask(true);
     Mask eval_ms = ms.active && ((m.refl_on && m.trans_on)
                                      ? (is_refl || is_trans)
                                      : (m.refl_on ? is_refl : is_trans));
     Float missing_o = EvalDielectricMsMissing(
-        m, ms, dr::clip(mu_eff_o, 0.0f, 1.0f), exit_sparse, eval_ms);
-    Float dir_pdf =
-        EvalDielectricMsDirPdf(m, ms, exit_sparse, abs_cos_o, eval_ms);
+        ms, MicrofacetIsoParams(m, wo_l).first, exit_sparse, eval_ms);
+    Float dir_pdf = EvalDielectricMsDirPdf(ms, exit_sparse, abs_cos_o, eval_ms);
     Float out_factor = missing_o * abs_cos_o;
     if (m.refl_on) {
       Mask add_refl = is_refl && ms.active;
@@ -1055,11 +1045,12 @@ std::pair<unpolarized_spectrum_t<Spectrum>, Float> MicrofacetEvalPdf(
     }
     if (m.trans_on) {
       Mask add_trans = is_trans && ms.active;
-      Float scale = (use_solid_ms && transport_mode == TransportMode::Radiance)
-                        ? dr::rcp(dr::square(eta))
-                        : Float(1.0f);
-      val = dr::select(add_trans,
-                       dr::fmadd(ms.trans_scale, out_factor * scale, val), val);
+      Float trans_factor =
+          (ms.solid && transport_mode == TransportMode::Radiance)
+              ? out_factor / dr::square(eta)
+              : out_factor;
+      val = dr::select(add_trans, dr::fmadd(ms.trans_scale, trans_factor, val),
+                       val);
       pdf = dr::select(add_trans, dr::fmadd(ms.pdf_trans_prob, dir_pdf, pdf),
                        pdf);
     }
