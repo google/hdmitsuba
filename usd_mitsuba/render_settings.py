@@ -38,7 +38,13 @@ _SUPPORTED_AOVS = frozenset([
     'prim_index',
     'shape_index',
 ])
-_AOV_ALIASES = {'normal': 'sh_normal', 'raw': 'color'}
+_AOV_ALIASES = {
+    'normal': 'sh_normal',
+    'raw': 'color',
+    'primId': 'shape_index',
+    'elementId': 'prim_index',
+    'instanceId': 'shape_index',
+}
 
 
 def _parse_aov_var(
@@ -51,7 +57,7 @@ def _parse_aov_var(
     return None
 
   var_name = var_prim.GetName()
-  source_name = render_var.GetSourceNameAttr().Get()
+  source_name = render_var.GetSourceNameAttr().Get() or var_name
   source_name = _AOV_ALIASES.get(source_name, source_name)
   if source_name not in _SUPPORTED_AOVS:
     Tf.Warn(
@@ -85,7 +91,7 @@ def parse_aovs(
     of AOV buffers to render. The aovs are in the format 'name:source'.
   """
   products_rel = render_settings.GetProductsRel()
-  product_targets = products_rel.GetTargets()
+  product_targets = products_rel.GetForwardedTargets()
   if not product_targets:
     return True, []
 
@@ -114,7 +120,7 @@ def parse_aovs(
     render_product = UsdRender.Product(stage.GetPrimAtPath(product_path))
     if not render_product or not render_product.GetPrim().IsActive():
       continue
-    var_targets = render_product.GetOrderedVarsRel().GetTargets()
+    var_targets = render_product.GetOrderedVarsRel().GetForwardedTargets()
     if not var_targets:
       continue
 

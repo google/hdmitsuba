@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from pxr import Usd
+from pxr import UsdRender
 import pytest
 
 from usd_mitsuba import render_settings
@@ -68,3 +69,34 @@ def test_parse_aovs_invalid_render_product_path():
     render_settings.parse_aovs(
         stage, render_settings_prim, "/root/Render/Products/InvalidOutput"
     )
+
+
+def test_parse_aovs_aliases_fallback_and_forwarding():
+  stage = Usd.Stage.CreateInMemory()
+  settings = UsdRender.Settings.Define(stage, "/Render/Settings")
+  product = UsdRender.Product.Define(stage, "/Render/Product")
+  settings.CreateProductsRel().SetTargets([product.GetPath()])
+
+  paths = []
+  for path, source in (
+      ("/Render/Vars/primId", "primId"),
+      ("/Render/Vars/elementId", "elementId"),
+      ("/Render/Vars/instanceId", "instanceId"),
+      ("/Render/Vars/depth", None),  # missing sourceName -> prim name
+  ):
+    var = UsdRender.Var.Define(stage, path)
+    if source is not None:
+      var.CreateSourceNameAttr(source)
+    paths.append(var.GetPath())
+
+  rel = stage.DefinePrim("/Render/Shared").CreateRelationship("sharedVars")
+  rel.SetTargets(paths[2:])
+  product.CreateOrderedVarsRel().SetTargets(paths[:2] + [rel.GetPath()])
+  render_color, aovs = render_settings.parse_aovs(stage, settings)
+  assert not render_color
+  assert aovs == [
+      "primId:shape_index",
+      "elementId:prim_index",
+      "instanceId:shape_index",
+      "depth:depth",
+  ]

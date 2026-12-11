@@ -144,7 +144,7 @@ When requested by the Hydra host, `hdMitsuba` automatically routes and maps stan
 
 Additionally, Mitsuba's native AOV names are also supported (e.g., `albedo`, `diffuse_albedo`, `specular_reflectance`, `specular_transmittance`, `roughness`, `position`, `uv`, `geo_normal`, `sh_normal`, `dp_du`, `dp_dv`).
 
-Wrapping the configured integrator in Mitsuba's `aov` integrator is only supported for `SamplingIntegrator` plugins. For non-`SamplingIntegrator` plugins (such as `ptracer` or custom integrators), both `hdMitsuba` and `usd_mitsuba` skip the `aov` wrapper; `hdMitsuba` passes through any requested standard AOVs emitted directly by the integrator using Mitsuba's standard channel names (e.g., `albedo.{R,G,B}`, `sh_normal.{X,Y,Z}`, `depth.T`, `uv.{U,V}`), and zero-fills any other requested AOV buffers with a one-time warning.
+Wrapping the configured integrator in Mitsuba's `aov` integrator is only supported for `SamplingIntegrator` plugins. For AOV-only renders (without a `color`/`raw` binding), both `hdMitsuba` and `usd_mitsuba` run Mitsuba's `aov` integrator directly without executing the configured color integrator. For color + AOV renders with non-`SamplingIntegrator` plugins (such as `ptracer` or custom integrators), both `hdMitsuba` and `usd_mitsuba` skip the `aov` wrapper; `hdMitsuba` passes through any requested standard AOVs emitted directly by the integrator using Mitsuba's standard channel names (e.g., `albedo.{R,G,B}`, `sh_normal.{X,Y,Z}`, `depth.T`, `uv.{U,V}`), and zero-fills any other requested AOV buffers with a one-time warning.
 
 ## 2. Render Settings Configuration
 

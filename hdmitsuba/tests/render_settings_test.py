@@ -218,19 +218,98 @@ def test_aovs_camera_from_configure():
   assert set(engine.render().keys()) == {"color", "albedo", "normal", "depth"}
 
 
-def test_aovs_duplicate_resolving():
+@pytest.mark.parametrize(
+    "variant", ["llvm_ad_rgb", "cuda_ad_rgb", "metal_ad_rgb"]
+)
+def test_aovs_duplicate_resolving(variant: str):
+  try:
+    mi.set_variant(variant)
+  except ImportError as error:
+    pytest.skip(f"Variant {variant} is not available: {error}")
+
+  # Duplicate/aliased AOVs and multiple color buffers (raw 3f + color 4f)
+  # deduplicate and fan out cleanly on both CPU and GPU.
   stage = test_helpers.open_test_stage("render_settings/aovs.usda")
-  # Internally, both AOVs will request the `shape_index` from Mitsuba. This
-  # test ensures that this is handled correctly.
-  test_helpers.create_aov_render_settings(stage, ("primId", "instanceId"))
+  product = UsdRender.Product.Get(stage, "/root/Render/Products/MainOutput")
+  targets = list(product.GetOrderedVarsRel().GetTargets())
+  for path, source, data_type in (
+      ("/root/Render/Vars/color_rgba", "color", "color4f"),
+      ("/root/Render/Vars/sh_normal", "sh_normal", "normal3f"),
+      ("/root/Render/Vars/depth_half", "depth", "half"),
+      ("/root/Render/Vars/primId", "primId", "int"),
+      ("/root/Render/Vars/instanceId", "instanceId", "int"),
+  ):
+    var = UsdRender.Var.Define(stage, path)
+    var.CreateSourceNameAttr(source)
+    var.CreateDataTypeAttr(data_type)
+    targets.append(var.GetPath())
+  product.GetOrderedVarsRel().SetTargets(targets)
 
   engine = usd_render.RenderEngine(stage)
-  engine.configure(hydra_delegate_id="HdMitsubaRendererPlugin")
-  results = engine.render()
+  engine.configure(
+      hydra_delegate_id="HdMitsubaRendererPlugin",
+      width=32,
+      overrides={"mitsuba:variant": variant, "mitsuba:sampler:sample_count": 1},
+  )
+  out = engine.render()
+  assert np.max(out["color"]) > 0.1
+  np.testing.assert_allclose(
+      out["color_rgba"][..., :3], out["color"], rtol=1e-5, atol=1e-5
+  )
+  assert np.any(out["color_rgba"][..., 3] > 0.5)
+  assert np.any(out["color_rgba"][..., 3] == 0.0)
+  np.testing.assert_array_equal(out["sh_normal"], out["normal"])
+  assert out["depth"].dtype == np.float32 and np.any(out["depth"] > 0.0)
+  assert out["depth_half"].dtype == np.float16
+  np.testing.assert_allclose(
+      out["depth_half"].astype(np.float32), out["depth"], rtol=1e-2, atol=1e-2
+  )
+  assert np.any(out["primId"] != 0)
+  np.testing.assert_array_equal(out["primId"], out["instanceId"])
 
-  assert "primId" in results
-  assert "instanceId" in results
-  np.testing.assert_array_equal(results["primId"], results["instanceId"])
+
+def test_aov_only_skips_color_integrator():
+  stage = test_helpers.open_test_stage("render_settings/aovs.usda")
+  product = UsdRender.Product.Get(stage, "/root/Render/Products/MainOutput")
+  all_vars = list(product.GetOrderedVarsRel().GetTargets())
+  aov_vars = all_vars[1:]
+  product.GetOrderedVarsRel().SetTargets(aov_vars)
+
+  called = [False]
+
+  class _SentinelSamplingIntegrator(mi.SamplingIntegrator):
+
+    def sample(self, scene, sampler, ray, medium=None, active=True):
+      del scene, sampler, ray, medium, active
+      called[0] = True
+      return mi.Spectrum(0.5), mi.Mask(True)
+
+  mi.register_integrator("_test_sentinel_sampling", _SentinelSamplingIntegrator)
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(
+      hydra_delegate_id="HdMitsubaRendererPlugin",
+      width=32,
+      overrides={
+          "mitsuba:variant": mi.variant(),
+          "mitsuba:integrator:type": "_test_sentinel_sampling",
+          "mitsuba:sampler:sample_count": 1,
+      },
+  )
+
+  # Render twice per mode so FrozenRender records and invalidates on toggles.
+  aov_only = [engine.render() for _ in range(2)][-1]
+  assert not called[0] and np.any(aov_only["depth"] > 0.0)
+
+  product.GetOrderedVarsRel().SetTargets(all_vars)
+  with_color = [engine.render() for _ in range(2)][-1]
+  assert called[0]
+  np.testing.assert_allclose(with_color["color"], 0.5, atol=1e-5)
+
+  called[0] = False
+  product.GetOrderedVarsRel().SetTargets(aov_vars)
+  aov_again = [engine.render() for _ in range(2)][-1]
+  assert not called[0]
+  np.testing.assert_allclose(aov_again["depth"], aov_only["depth"], atol=1e-5)
 
 
 def test_crop_rendering():
@@ -1180,7 +1259,8 @@ def test_non_sampling_integrator_aovs():
 
   # Built-in non-SamplingIntegrator (`ptracer`) skips the `aov` wrapper and
   # zero-fills unsupported Hydra AOVs.
-  assert np.any(render("path")["depth"] > 0.0)
+  path_out = render("path")
+  assert np.any(path_out["depth"] > 0.0)
   ptracer_out = render("ptracer")
   assert np.max(ptracer_out["color"][..., :3]) > 0.0
   for name in ("albedo", "normal", "depth"):
@@ -1193,6 +1273,20 @@ def test_non_sampling_integrator_aovs():
   scene_dict = usd_mitsuba.convert_to_mitsuba(stage, variant_name=variant)
   assert scene_dict["integrator"] == {"type": "ptracer"}
   assert isinstance(mi.load_dict(scene_dict).integrator(), mi.AdjointIntegrator)
+
+  # AOV-only pass with `ptracer` runs bare `aov` in both Hydra and offline.
+  product = UsdRender.Product.Get(stage, "/root/Render/Products/MainOutput")
+  orig_vars = list(product.GetOrderedVarsRel().GetTargets())
+  product.GetOrderedVarsRel().SetTargets(orig_vars[1:])
+  ptracer_aov = render("ptracer")
+  for name in ("albedo", "normal", "depth"):
+    test_helpers.robust_assert_close(
+        ptracer_aov[name], path_out[name], atol=0.05
+    )
+  assert usd_mitsuba.convert_to_mitsuba(stage, variant_name=variant)[
+      "integrator"
+  ] == {"type": "aov", "aovs": "albedo:albedo,normal:sh_normal,depth:depth"}
+  product.GetOrderedVarsRel().SetTargets(orig_vars)
 
   # Non-SamplingIntegrator emitting standard Mitsuba AOV channels passes them
   # through while zero-filling any unemitted AOVs.

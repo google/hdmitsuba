@@ -682,37 +682,57 @@ class SceneModel final : public SceneManager {
   void SetAovBindings(
       const HdRenderPass* render_pass,
       const HdRenderPassAovBindingVector& aov_bindings) override {
+    absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
     RenderPassState pass_state;
     pass_state.aov_requests.reserve(aov_bindings.size());
-    std::vector<std::string> aov_strings;
+    std::vector<std::string_view> aov_strings;
     aov_strings.reserve(aov_bindings.size());
+    absl::flat_hash_map<std::string_view, size_t> aov_indices;
     for (const auto& binding : aov_bindings) {
       auto* buf = static_cast<HdMitsubaRenderBuffer*>(binding.renderBuffer);
+      if (buf == nullptr) {
+        TF_WARN("AOV '%s' has no valid render buffer; ignoring.",
+                binding.aovName.GetText());
+        continue;
+      }
       const MitsubaAovSpec* spec = FindMitsubaAovSpec(binding.aovName);
-      if (!TF_VERIFY(spec != nullptr, "Unsupported AOV: %s",
-                     binding.aovName.GetText())) {
-        return;
+      if (spec == nullptr) {
+        TF_WARN("Unsupported AOV '%s'; ignoring.", binding.aovName.GetText());
+        buf->PrepareHostBuffer(/*zero_fill=*/true);
+        buf->SetConverged(true);
+        pass_state.unsupported_buffers.push_back(buf);
+        continue;
       }
       if (spec->mitsuba_aov.empty()) {
-        pass_state.color_buffer = buf;
-      } else {
+        pass_state.color_buffers.push_back(buf);
+      } else if (auto [it, inserted] = aov_indices.emplace(
+                     spec->mitsuba_aov, pass_state.aov_requests.size());
+                 inserted) {
         pass_state.aov_requests.push_back(
-            {spec->mitsuba_aov, buf,
+            {spec->mitsuba_aov,
+             {buf},
              static_cast<int>(HdGetComponentCount(spec->format)),
              spec->channel_names});
         aov_strings.push_back(spec->mitsuba_aov);
+      } else {
+        pass_state.aov_requests[it->second].buffers.push_back(buf);
       }
     }
     pass_state.aov_integrator_keys = absl::StrJoin(aov_strings, ",");
-    absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
     absl::MutexLock state_lock(state_mutex_);
     reset_progressive_ = true;
     RenderPassState& existing = pass_aov_states_[render_pass];
-    if (existing.aov_integrator_keys == pass_state.aov_integrator_keys) {
+    const bool reuse_aov_integrator =
+        existing.aov_integrator_keys == pass_state.aov_integrator_keys &&
+        existing.color_buffers.empty() == pass_state.color_buffers.empty();
+    if (reuse_aov_integrator) {
       pass_state.aov_integrator = std::move(existing.aov_integrator);
       pass_state.warned_unsupported_aovs = existing.warned_unsupported_aovs;
-    } else if (existing.aov_integrator && frozen_render_) {
-      frozen_render_->Clear();
+    } else {
+      denoiser_.Reset();
+      if (frozen_render_) {
+        frozen_render_->Clear();
+      }
     }
     existing = std::move(pass_state);
   }
@@ -726,21 +746,18 @@ class SceneModel final : public SceneManager {
     NewJitScope<Float>();
     auto pass_it = pass_aov_states_.find(render_pass);
     if (pass_it == pass_aov_states_.end() ||
-        (!pass_it->second.color_buffer &&
+        (pass_it->second.color_buffers.empty() &&
          pass_it->second.aov_requests.empty())) {
       TF_WARN("No color buffer or AOV requests for render pass.");
       return;
     }
     RenderPassState& pass_state = pass_it->second;
+    const bool has_color = !pass_state.color_buffers.empty();
 
     // Get dimensions from the first buffer (assuming all match).
     HdMitsubaRenderBuffer* primary_buffer =
-        pass_state.color_buffer ? pass_state.color_buffer
-                                : pass_state.aov_requests[0].buffer;
-    if (!primary_buffer) {
-      TF_WARN("No valid primary buffer found.");
-      return;
-    }
+        has_color ? pass_state.color_buffers[0]
+                  : pass_state.aov_requests[0].buffers[0];
     UpdateExcludedRprims(*render_pass->GetRenderIndex(), render_tags);
     if (scene_dirty_ || !scene_) {
       RebuildScene();
@@ -853,13 +870,18 @@ class SceneModel final : public SceneManager {
       current_progressive_sample_ = static_cast<int>(EffectiveSampleCount());
       reset_progressive_ = false;
       denoiser_.Reset();
-      if (pass_state.color_buffer) {
-        pass_state.color_buffer->PrepareHostBuffer(/*zero_fill=*/true);
-        pass_state.color_buffer->SetConverged(true);
+      for (HdMitsubaRenderBuffer* buf : pass_state.color_buffers) {
+        buf->PrepareHostBuffer(/*zero_fill=*/true);
+        buf->SetConverged(true);
       }
-      for (auto& req : pass_state.aov_requests) {
-        req.buffer->PrepareHostBuffer(/*zero_fill=*/true);
-        req.buffer->SetConverged(true);
+      for (const auto& req : pass_state.aov_requests) {
+        for (HdMitsubaRenderBuffer* buf : req.buffers) {
+          buf->PrepareHostBuffer(/*zero_fill=*/true);
+          buf->SetConverged(true);
+        }
+      }
+      for (HdMitsubaRenderBuffer* buf : pass_state.unsupported_buffers) {
+        buf->SetConverged(true);
       }
       return;
     }
@@ -908,9 +930,11 @@ class SceneModel final : public SceneManager {
     // Only output alpha if a 4-channel color buffer requests it, since the
     // extra film channel can make accumulation significantly more expensive.
     if constexpr (!mitsuba::is_monochromatic_v<Spectrum>) {
-      bool want_alpha =
-          pass_state.color_buffer &&
-          HdGetComponentCount(pass_state.color_buffer->GetFormat()) == 4;
+      bool want_alpha = std::any_of(
+          pass_state.color_buffers.begin(), pass_state.color_buffers.end(),
+          [](const HdMitsubaRenderBuffer* buf) {
+            return HdGetComponentCount(buf->GetFormat()) == 4;
+          });
       if (ref<Film> rebuilt_film = PrimTranslator::RebuildHdrFilmWithAlpha(
               *film, film_spec, want_alpha, target_size)) {
         sensor->set_film(rebuilt_film.get());
@@ -945,7 +969,7 @@ class SceneModel final : public SceneManager {
       denoiser_.Reset();
     }
 
-    if (!integrator_) {
+    if (has_color && !integrator_) {
       TF_DEBUG(HDMITSUBA_LIFECYCLE)
           .Msg("Creating integrator, type: %s\n",
                integrator_spec_.plugin_type.c_str());
@@ -966,14 +990,17 @@ class SceneModel final : public SceneManager {
 
     const bool use_aov_integrator =
         !pass_state.aov_requests.empty() &&
-        dynamic_cast<mitsuba::SamplingIntegrator<Float, Spectrum>*>(
-            integrator_.get()) != nullptr;
+        (!has_color ||
+         dynamic_cast<mitsuba::SamplingIntegrator<Float, Spectrum>*>(
+             integrator_.get()) != nullptr);
     Integrator* render_integrator = integrator_.get();
     if (use_aov_integrator) {
       if (!pass_state.aov_integrator) {
         Properties aov_props("aov");
         aov_props.set("aovs", pass_state.aov_integrator_keys);
-        aov_props.set("integrator", integrator_.get());
+        if (has_color) {
+          aov_props.set("integrator", integrator_.get());
+        }
         pass_state.aov_integrator =
             PluginManager::instance()->create_object<Integrator>(aov_props);
       }
@@ -1003,11 +1030,16 @@ class SceneModel final : public SceneManager {
           accum_buffer_.shape());
     };
     auto set_converged = [&](bool converged) {
-      if (pass_state.color_buffer) {
-        pass_state.color_buffer->SetConverged(converged);
+      for (HdMitsubaRenderBuffer* buf : pass_state.color_buffers) {
+        buf->SetConverged(converged);
       }
-      for (auto& req : pass_state.aov_requests) {
-        req.buffer->SetConverged(converged);
+      for (const auto& req : pass_state.aov_requests) {
+        for (HdMitsubaRenderBuffer* buf : req.buffers) {
+          buf->SetConverged(converged);
+        }
+      }
+      for (HdMitsubaRenderBuffer* buf : pass_state.unsupported_buffers) {
+        buf->SetConverged(converged);
       }
     };
     TensorXf display_result;
@@ -1077,10 +1109,11 @@ class SceneModel final : public SceneManager {
     // 5. Copy the data to the output render buffers.
     size_t base_channels = sensor->film()->base_channels().size();
     std::vector<std::string> integrator_aov_names =
-        integrator_->aov_names(sensor->film());
+        has_color ? integrator_->aov_names(sensor->film())
+                  : std::vector<std::string>{};
     size_t aov_start_channel = base_channels + integrator_aov_names.size();
     TensorXf denoised_rgb_tensor;
-    if (!is_single_pixel_sensor && denoise_ && pass_state.color_buffer &&
+    if (!is_single_pixel_sensor && denoise_ && has_color &&
         base_channels >= 3) {
       const bool allow_temporal_flow =
           !progressive_rendering_ ||
@@ -1104,18 +1137,17 @@ class SceneModel final : public SceneManager {
                    {buffer_height, buffer_width, total_channels});
     }
     destinations_.clear();
-    destinations_.reserve(1 + pass_state.aov_requests.size());
+    destinations_.reserve(pass_state.color_buffers.size() +
+                          pass_state.aov_requests.size());
 
-    if (pass_state.color_buffer) {
-      destinations_.push_back({pass_state.color_buffer, 0,
-                               static_cast<int>(base_channels),
+    for (HdMitsubaRenderBuffer* buf : pass_state.color_buffers) {
+      destinations_.push_back({buf, 0, static_cast<int>(base_channels),
                                /*use_denoised_rgb=*/denoised_rgb != nullptr});
     }
 
     size_t current_offset = aov_start_channel;
     std::vector<std::string_view> unsupported_aovs;
     for (const auto& req : pass_state.aov_requests) {
-      if (!TF_VERIFY(req.buffer, "AOV buffer is null")) continue;
       std::optional<size_t> offset;
       if (use_aov_integrator) {
         if (!TF_VERIFY(current_offset + req.channel_count <= total_channels,
@@ -1133,10 +1165,14 @@ class SceneModel final : public SceneManager {
                                     base_channels, total_channels);
       }
       if (offset.has_value()) {
-        destinations_.push_back(
-            {req.buffer, static_cast<int>(*offset), req.channel_count});
+        for (HdMitsubaRenderBuffer* buf : req.buffers) {
+          destinations_.push_back(
+              {buf, static_cast<int>(*offset), req.channel_count});
+        }
       } else {
-        req.buffer->PrepareHostBuffer(/*zero_fill=*/true);
+        for (HdMitsubaRenderBuffer* buf : req.buffers) {
+          buf->PrepareHostBuffer(/*zero_fill=*/true);
+        }
         if (!pass_state.warned_unsupported_aovs) {
           unsupported_aovs.push_back(req.mitsuba_name);
         }
@@ -2360,7 +2396,8 @@ class SceneModel final : public SceneManager {
     ref<Integrator> aov_integrator = nullptr;
     std::string aov_integrator_keys;
     std::vector<AovRequest> aov_requests;
-    HdMitsubaRenderBuffer* color_buffer = nullptr;
+    std::vector<HdMitsubaRenderBuffer*> color_buffers;
+    std::vector<HdMitsubaRenderBuffer*> unsupported_buffers;
     bool warned_unsupported_aovs = false;
   };
 
