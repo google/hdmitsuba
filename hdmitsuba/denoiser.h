@@ -32,7 +32,7 @@ PXR_NAMESPACE_OPEN_SCOPE
 
 struct AovRequest {
   std::string mitsuba_name;
-  HdMitsubaRenderBuffer* buffer = nullptr;
+  std::vector<HdMitsubaRenderBuffer*> buffers;
   int channel_count = 0;
   absl::Span<const std::string_view> channel_names;
 };

@@ -20,10 +20,12 @@
 #include <pxr/base/tf/token.h>
 #include <pxr/imaging/cameraUtil/framing.h>
 #include <pxr/imaging/hd/aov.h>
+#include <pxr/imaging/hd/renderBuffer.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/renderPass.h>
 #include <pxr/imaging/hd/renderPassState.h>
 #include <pxr/imaging/hd/rprimCollection.h>
+#include <pxr/imaging/hd/tokens.h>
 #include <pxr/pxr.h>
 
 #include "hdmitsuba/render_delegate.h"
@@ -46,9 +48,17 @@ void HdMitsubaRenderPass::_Execute(
   if (aov_bindings.empty()) {
     return;
   }
+  HdRenderIndex* render_index = GetRenderIndex();
+  for (auto& binding : aov_bindings) {
+    if (binding.renderBuffer == nullptr && !binding.renderBufferId.IsEmpty()) {
+      binding.renderBuffer =
+          static_cast<HdRenderBuffer*>(render_index->GetBprim(
+              HdPrimTypeTokens->renderBuffer, binding.renderBufferId));
+    }
+  }
 
   HdMitsubaRenderParam* render_param = static_cast<HdMitsubaRenderParam*>(
-      GetRenderIndex()->GetRenderDelegate()->GetRenderParam());
+      render_index->GetRenderDelegate()->GetRenderParam());
   SceneManager* scene_manager = render_param->GetScene();
   if (aov_bindings != aov_bindings_ || scene_manager != last_scene_manager_) {
     scene_manager->SetAovBindings(this, aov_bindings);

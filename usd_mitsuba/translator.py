@@ -383,11 +383,14 @@ def _convert_render_settings(
       stage, render_settings, render_product_path
   )
   if aovs:
-    if isinstance(mi.load_dict(integrator_dict), mi.SamplingIntegrator):
-      aov_integrator: dict[str, Any] = {'type': 'aov', 'aovs': ','.join(aovs)}
-      if render_color:
-        aov_integrator['integrator'] = integrator_dict
-      integrator_dict = aov_integrator
+    if not render_color:
+      integrator_dict = {'type': 'aov', 'aovs': ','.join(aovs)}
+    elif isinstance(mi.load_dict(integrator_dict), mi.SamplingIntegrator):
+      integrator_dict = {
+          'type': 'aov',
+          'aovs': ','.join(aovs),
+          'integrator': integrator_dict,
+      }
     else:
       Tf.Warn(
           f"Integrator '{integrator_dict['type']}' does not support Mitsuba's"
