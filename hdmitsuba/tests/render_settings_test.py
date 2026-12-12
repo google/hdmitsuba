@@ -33,6 +33,7 @@ from pxr import UsdRender
 import pytest
 
 from hdmitsuba.tests import test_helpers
+from usd_mitsuba import render_settings as usd_render_settings
 from usd_mitsuba import translator as usd_mitsuba
 import usd_render
 
@@ -885,6 +886,20 @@ def test_switch_active_render_settings_prim():
   assert second.shape[:2] == (12, 16)
   assert engine.get_render_stats()["totalSamples"] == 12
 
+  # Deactivating an inactive prim preserves active settings; deactivating the
+  # active prim reverts to defaults without letting another prim take over.
+  first_settings.GetPrim().SetActive(False)
+  engine.render()
+  assert engine.get_render_stats()["totalSamples"] == 12
+
+  second_settings.GetPrim().SetActive(False)
+  first_settings.GetPrim().SetActive(True)
+  sample_count_attr.Set(7)
+  engine.render()
+  assert engine.get_render_stats()["totalSamples"] == 128
+  assert usd_render_settings.get_render_settings(stage) is None
+
+  second_settings.GetPrim().SetActive(True)
   second_settings.GetPrim().RemoveProperty("mitsuba:sampler:sample_count")
   engine.render()
   assert engine.get_render_stats()["totalSamples"] == 128

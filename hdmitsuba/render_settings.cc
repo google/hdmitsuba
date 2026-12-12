@@ -15,12 +15,11 @@
 #include "hdmitsuba/render_settings.h"
 
 #include <pxr/base/tf/diagnostic.h>
-#include <pxr/imaging/hd/renderDelegate.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/renderSettings.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
+#include <pxr/imaging/hd/sceneGlobalsSchema.h>
 #include <pxr/imaging/hd/types.h>
-#include <pxr/imaging/hd/utils.h>
 #include <pxr/pxr.h>
 #include <pxr/usd/sdf/path.h>
 
@@ -29,25 +28,33 @@
 
 PXR_NAMESPACE_OPEN_SCOPE
 
-HdMitsubaRenderSettings::HdMitsubaRenderSettings(const SdfPath& id)
-    : HdRenderSettings(id) {}
+HdMitsubaRenderSettings::HdMitsubaRenderSettings(
+    const SdfPath& id, HdMitsubaRenderDelegate* render_delegate)
+    : HdRenderSettings(id), render_delegate_(render_delegate) {}
+
+void HdMitsubaRenderSettings::Finalize(HdRenderParam* renderParam) {
+  render_delegate_->ClearPrimSettings(GetId());
+  HdRenderSettings::Finalize(renderParam);
+}
 
 void HdMitsubaRenderSettings::_Sync(HdSceneDelegate* sceneDelegate,
                                     HdRenderParam* /*renderParam*/,
                                     const HdDirtyBits* dirtyBits) {
   TF_DEBUG(HDMITSUBA_SYNC).Msg("HdMitsubaRenderSettings::_Sync\n");
-  // If the host specifies the active render settings prim, the others do not
+  // If the host specifies an active render settings prim path (even if that
+  // target prim is currently deactivated), other render settings prims do not
   // apply.
   HdRenderIndex& render_index = sceneDelegate->GetRenderIndex();
-  if (SdfPath active_path;
-      HdUtils::HasActiveRenderSettingsPrim(render_index.GetTerminalSceneIndex(),
-                                           &active_path) &&
-      active_path != GetId()) {
-    return;
+  if (auto active_ds = HdSceneGlobalsSchema::GetFromSceneIndex(
+                           render_index.GetTerminalSceneIndex())
+                           .GetActiveRenderSettingsPrim()) {
+    if (const SdfPath active_path = active_ds->GetTypedValue(0.0f);
+        !active_path.IsEmpty() && active_path != GetId()) {
+      return;
+    }
   }
   if (*dirtyBits & HdRenderSettings::DirtyNamespacedSettings) {
-    static_cast<HdMitsubaRenderDelegate*>(render_index.GetRenderDelegate())
-        ->SyncPrimSettings(GetNamespacedSettings());
+    render_delegate_->SyncPrimSettings(GetId(), GetNamespacedSettings());
   }
 }
 
