@@ -570,7 +570,7 @@ class SceneModel final : public SceneManager {
       shape_sensors_dirty_ = true;
     }
     has_pending_commits_ = true;
-    reset_progressive_ = true;
+    ResetAllPasses();
   }
 
   void SyncMesh(MeshSpec spec) override {
@@ -584,7 +584,7 @@ class SceneModel final : public SceneManager {
     absl::MutexLock lock(state_mutex_);
     UpsertSpec(mesh_specs_, std::move(spec));
     has_pending_commits_ = true;
-    reset_progressive_ = true;
+    ResetAllPasses();
   }
 
   void SyncCurves(CurveSpec spec) override {
@@ -592,7 +592,7 @@ class SceneModel final : public SceneManager {
     absl::MutexLock lock(state_mutex_);
     UpsertSpec(curve_specs_, std::move(spec));
     has_pending_commits_ = true;
-    reset_progressive_ = true;
+    ResetAllPasses();
   }
 
   void SyncParticleField(ParticleFieldSpec spec) override {
@@ -600,7 +600,7 @@ class SceneModel final : public SceneManager {
     absl::MutexLock lock(state_mutex_);
     UpsertSpec(particle_field_specs_, std::move(spec));
     has_pending_commits_ = true;
-    reset_progressive_ = true;
+    ResetAllPasses();
   }
 
   void SyncLight(LightSpec spec) override {
@@ -608,7 +608,7 @@ class SceneModel final : public SceneManager {
     absl::MutexLock lock(state_mutex_);
     UpsertSpec(light_specs_, std::move(spec));
     has_pending_commits_ = true;
-    reset_progressive_ = true;
+    ResetAllPasses();
   }
 
   void SyncMaterial(MaterialSpec spec) override {
@@ -618,7 +618,7 @@ class SceneModel final : public SceneManager {
     material_specs_[spec.id] = std::move(spec);
     texture_cache_.MarkDirty();
     has_pending_commits_ = true;
-    reset_progressive_ = true;
+    ResetAllPasses();
   }
 
   void RemoveShape(const SdfPath& id) override {
@@ -637,7 +637,7 @@ class SceneModel final : public SceneManager {
     if (!was_excluded) {
       scene_dirty_ = true;
       has_pending_commits_ = true;
-      reset_progressive_ = true;
+      ResetAllPasses();
     }
   }
 
@@ -650,7 +650,7 @@ class SceneModel final : public SceneManager {
     emitters_.erase(id);
     scene_dirty_ = true;
     has_pending_commits_ = true;
-    reset_progressive_ = true;
+    ResetAllPasses();
   }
 
   void RemoveMaterial(const SdfPath& id) override {
@@ -676,7 +676,7 @@ class SceneModel final : public SceneManager {
     texture_cache_.MarkDirty();
     scene_dirty_ = true;
     has_pending_commits_ = true;
-    reset_progressive_ = true;
+    ResetAllPasses();
   }
 
   void SetAovBindings(
@@ -720,7 +720,6 @@ class SceneModel final : public SceneManager {
     }
     pass_state.aov_integrator_keys = absl::StrJoin(aov_strings, ",");
     absl::MutexLock state_lock(state_mutex_);
-    reset_progressive_ = true;
     RenderPassState& existing = pass_aov_states_[render_pass];
     const bool reuse_aov_integrator =
         existing.aov_integrator_keys == pass_state.aov_integrator_keys &&
@@ -730,11 +729,27 @@ class SceneModel final : public SceneManager {
       pass_state.warned_unsupported_aovs = existing.warned_unsupported_aovs;
     } else {
       denoiser_.Reset();
-      if (frozen_render_) {
+      if (existing.aov_integrator != nullptr && frozen_render_) {
         frozen_render_->Clear();
       }
     }
     existing = std::move(pass_state);
+  }
+
+  void RemoveRenderPass(const HdRenderPass* render_pass) override {
+    absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
+    absl::MutexLock state_lock(state_mutex_);
+    if (auto it = pass_aov_states_.find(render_pass);
+        it != pass_aov_states_.end()) {
+      const bool had_aov_integrator = it->second.aov_integrator != nullptr;
+      pass_aov_states_.erase(it);
+      if (had_aov_integrator && frozen_render_) {
+        frozen_render_->Clear();
+      }
+      if (last_render_pass_ == render_pass) {
+        last_render_pass_ = nullptr;
+      }
+    }
   }
 
   void Render(const HdRenderPass* render_pass, const HdCamera* camera,
@@ -742,7 +757,6 @@ class SceneModel final : public SceneManager {
               const TfTokenVector& render_tags) override {
     absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
     absl::MutexLock state_lock(state_mutex_);
-    const bool denoise_dirty = std::exchange(denoise_dirty_, false);
     NewJitScope<Float>();
     auto pass_it = pass_aov_states_.find(render_pass);
     if (pass_it == pass_aov_states_.end() ||
@@ -793,14 +807,17 @@ class SceneModel final : public SceneManager {
       }
     }
 
-    if (sensor != last_sensor_) {
-      last_sensor_ = sensor;
-      last_full_size_ = ScalarPoint2u(0, 0);
-      reset_progressive_ = true;
+    if (render_pass != last_render_pass_) {
       denoiser_.Reset();
-      if (frozen_render_) {
-        frozen_render_->Clear();
-      }
+      last_render_pass_ = render_pass;
+    }
+    const bool denoise_dirty = std::exchange(pass_state.denoise_dirty, false);
+
+    if (sensor != pass_state.last_sensor) {
+      pass_state.last_sensor = sensor;
+      pass_state.last_full_size = ScalarPoint2u(0, 0);
+      pass_state.reset_progressive = true;
+      denoiser_.Reset();
     }
 
     SdfPath sensor_id = camera != nullptr ? camera->GetId()
@@ -808,14 +825,14 @@ class SceneModel final : public SceneManager {
     const CameraSpec* active_camera = fallback_sensors_.contains(sensor_id)
                                           ? nullptr
                                           : &camera_specs_.at(sensor_id);
-    size_t previous_sample_count = EffectiveSampleCount();
+    size_t previous_sample_count = EffectiveSampleCount(pass_state);
     auto sample_count_it = camera_sample_counts_.find(sensor_id);
-    active_camera_sample_count_ =
+    pass_state.active_camera_sample_count =
         sample_count_it != camera_sample_counts_.end()
             ? std::optional<size_t>(sample_count_it->second)
             : std::nullopt;
-    if (EffectiveSampleCount() != previous_sample_count) {
-      reset_progressive_ = true;
+    if (EffectiveSampleCount(pass_state) != previous_sample_count) {
+      pass_state.reset_progressive = true;
     }
 
     bool is_single_pixel_sensor = IsSinglePixelSensor(*sensor);
@@ -835,7 +852,8 @@ class SceneModel final : public SceneManager {
         is_single_pixel_sensor ? previous_size
                                : ScalarPoint2u(buffer_width, buffer_height);
     const bool full_size_changed =
-        !is_single_pixel_sensor && dr::any(last_full_size_ != target_size);
+        !is_single_pixel_sensor &&
+        dr::any(pass_state.last_full_size != target_size);
     if (full_size_changed && film_spec != nullptr) {
       std::optional<int64_t> authored_width =
           film_spec->params.contains("width")
@@ -863,12 +881,13 @@ class SceneModel final : public SceneManager {
                                     : FilmCrop{},
                                 buffer_width, buffer_height);
     if (effective_crop_window.has_value() && effective_crop_window->IsEmpty()) {
-      last_full_size_ = target_size;
-      last_full_crop_offset_ = ScalarPoint2u(0, 0);
-      last_full_crop_size_ = ScalarVector2u(0, 0);
-      accum_buffer_ = TensorXf();
-      current_progressive_sample_ = static_cast<int>(EffectiveSampleCount());
-      reset_progressive_ = false;
+      pass_state.last_full_size = target_size;
+      pass_state.last_full_crop_offset = ScalarPoint2u(0, 0);
+      pass_state.last_full_crop_size = ScalarVector2u(0, 0);
+      pass_state.accum_buffer = TensorXf();
+      pass_state.current_progressive_sample =
+          static_cast<int>(EffectiveSampleCount(pass_state));
+      pass_state.reset_progressive = false;
       denoiser_.Reset();
       for (HdMitsubaRenderBuffer* buf : pass_state.color_buffers) {
         buf->PrepareHostBuffer(/*zero_fill=*/true);
@@ -895,17 +914,18 @@ class SceneModel final : public SceneManager {
                                      effective_crop_window->GetHeight());
     }
     if (full_size_changed ||
-        dr::any(last_full_crop_offset_ != new_crop_offset) ||
-        dr::any(last_full_crop_size_ != new_crop_size)) {
-      last_full_size_ = target_size;
-      last_full_crop_offset_ = new_crop_offset;
-      last_full_crop_size_ = new_crop_size;
-      reset_progressive_ = true;
+        dr::any(pass_state.last_full_crop_offset != new_crop_offset) ||
+        dr::any(pass_state.last_full_crop_size != new_crop_size)) {
+      pass_state.last_full_size = target_size;
+      pass_state.last_full_crop_offset = new_crop_offset;
+      pass_state.last_full_crop_size = new_crop_size;
+      pass_state.reset_progressive = true;
       denoiser_.Reset();
     }
 
-    const size_t target_sample_count = EffectiveSampleCount();
-    bool render_coarse = reset_progressive_ && progressive_rendering_ &&
+    const size_t target_sample_count = EffectiveSampleCount(pass_state);
+    bool render_coarse = pass_state.reset_progressive &&
+                         progressive_rendering_ &&
                          interactive_downsample_ > 1 &&
                          !is_single_pixel_sensor && target_sample_count > 0;
     if (render_coarse) {
@@ -929,18 +949,27 @@ class SceneModel final : public SceneManager {
     bool film_changed = false;
     // Only output alpha if a 4-channel color buffer requests it, since the
     // extra film channel can make accumulation significantly more expensive.
+    // Skip on AOV-only passes so they do not thrash the HDRFilm of color passes
+    // sharing this sensor.
     if constexpr (!mitsuba::is_monochromatic_v<Spectrum>) {
-      bool want_alpha = std::any_of(
-          pass_state.color_buffers.begin(), pass_state.color_buffers.end(),
-          [](const HdMitsubaRenderBuffer* buf) {
-            return HdGetComponentCount(buf->GetFormat()) == 4;
-          });
-      if (ref<Film> rebuilt_film = PrimTranslator::RebuildHdrFilmWithAlpha(
-              *film, film_spec, want_alpha, target_size)) {
-        sensor->set_film(rebuilt_film.get());
-        film = sensor->film();
-        if (frozen_render_) frozen_render_->Clear();
-        film_changed = true;
+      if (has_color) {
+        bool want_alpha = std::any_of(
+            pass_state.color_buffers.begin(), pass_state.color_buffers.end(),
+            [](const HdMitsubaRenderBuffer* buf) {
+              return HdGetComponentCount(buf->GetFormat()) == 4;
+            });
+        if (ref<Film> rebuilt_film = PrimTranslator::RebuildHdrFilmWithAlpha(
+                *film, film_spec, want_alpha, target_size)) {
+          sensor->set_film(rebuilt_film.get());
+          film = sensor->film();
+          for (auto& [_, state] : pass_aov_states_) {
+            if (state.last_sensor == sensor) {
+              state.reset_progressive = true;
+            }
+          }
+          if (frozen_render_) frozen_render_->Clear();
+          film_changed = true;
+        }
       }
     }
     if (!is_single_pixel_sensor && dr::any(film->size() != target_size)) {
@@ -1007,27 +1036,28 @@ class SceneModel final : public SceneManager {
       render_integrator = pass_state.aov_integrator.get();
     }
 
-    if (reset_progressive_ || !progressive_rendering_) {
-      accum_buffer_ = TensorXf();
-      current_progressive_sample_ = 0;
-      reset_progressive_ = false;
+    if (pass_state.reset_progressive || !progressive_rendering_) {
+      pass_state.accum_buffer = TensorXf();
+      pass_state.current_progressive_sample = 0;
+      pass_state.reset_progressive = false;
     }
 
     int samples_to_render = static_cast<int>(target_sample_count);
     if (render_coarse) {
       samples_to_render = 1;
     } else if (progressive_rendering_) {
-      int remaining =
-          static_cast<int>(target_sample_count) - current_progressive_sample_;
+      int remaining = static_cast<int>(target_sample_count) -
+                      pass_state.current_progressive_sample;
       samples_to_render =
           std::max(0, std::min(interactive_samples_per_pass_, remaining));
     }
     auto average_accum = [&]() {
       return TensorXf(
-          accum_buffer_.array() *
+          pass_state.accum_buffer.array() *
               dr::opaque<Float>(
-                  1.0f / static_cast<float>(current_progressive_sample_)),
-          accum_buffer_.shape());
+                  1.0f /
+                  static_cast<float>(pass_state.current_progressive_sample)),
+          pass_state.accum_buffer.shape());
     };
     auto set_converged = [&](bool converged) {
       for (HdMitsubaRenderBuffer* buf : pass_state.color_buffers) {
@@ -1049,7 +1079,8 @@ class SceneModel final : public SceneManager {
       uint32_t pass_seed =
           progressive_rendering_
               ? mitsuba::sample_tea_32(
-                    seed_, static_cast<uint32_t>(current_progressive_sample_))
+                    seed_, static_cast<uint32_t>(
+                               pass_state.current_progressive_sample))
                     .first
               : seed_;
       if (frozen_render_) {
@@ -1071,7 +1102,7 @@ class SceneModel final : public SceneManager {
 
       // 4. Accumulate and average
       if (progressive_rendering_ && !render_coarse) {
-        current_progressive_sample_ += samples_to_render;
+        pass_state.current_progressive_sample += samples_to_render;
         // integrator->render() returns the per-pass mean over samples_to_render
         // samples; weight by samples_to_render so passes of different sizes
         // (e.g. 7 spp at 2 spp/pass -> 2, 2, 2, 1) contribute equally per
@@ -1080,25 +1111,25 @@ class SceneModel final : public SceneManager {
           return result.array() *
                  dr::opaque<Float>(static_cast<float>(samples_to_render));
         };
-        if (current_progressive_sample_ == samples_to_render ||
-            accum_buffer_.empty()) {
-          accum_buffer_ = samples_to_render == 1
-                              ? result
-                              : TensorXf(weighted(), result.shape());
+        if (pass_state.current_progressive_sample == samples_to_render ||
+            pass_state.accum_buffer.empty()) {
+          pass_state.accum_buffer = samples_to_render == 1
+                                        ? result
+                                        : TensorXf(weighted(), result.shape());
           display_result = std::move(result);
         } else {
-          accum_buffer_.array() += weighted();
+          pass_state.accum_buffer.array() += weighted();
           display_result = average_accum();
         }
         if constexpr (dr::is_jit_v<Float>) {
-          dr::schedule(accum_buffer_, display_result);
+          dr::schedule(pass_state.accum_buffer, display_result);
           dr::eval();
         }
       } else {
         display_result = std::move(result);
       }
-    } else if (denoise_dirty && !accum_buffer_.empty() &&
-               current_progressive_sample_ > 0) {
+    } else if (denoise_dirty && !pass_state.accum_buffer.empty() &&
+               pass_state.current_progressive_sample > 0) {
       display_result = average_accum();
     } else {
       // Already converged, ensure buffers are marked as converged.
@@ -1119,7 +1150,7 @@ class SceneModel final : public SceneManager {
           !progressive_rendering_ ||
           (target_sample_count <=
                static_cast<size_t>(interactive_samples_per_pass_) &&
-           current_progressive_sample_ <= samples_to_render);
+           pass_state.current_progressive_sample <= samples_to_render);
       denoised_rgb_tensor = denoiser_.Denoise(
           display_result, sensor,
           use_aov_integrator ? absl::MakeConstSpan(pass_state.aov_requests)
@@ -1191,28 +1222,33 @@ class SceneModel final : public SceneManager {
 
     // 6. Set convergence status
     set_converged(!progressive_rendering_ ||
-                  current_progressive_sample_ >=
+                  pass_state.current_progressive_sample >=
                       static_cast<int>(target_sample_count));
   }
 
-  size_t EffectiveSampleCount() const {
-    return active_camera_sample_count_.value_or(sample_count_);
-  }
-
-  bool IsConverged() const override {
-    return !progressive_rendering_ ||
-           (!denoise_dirty_ && !reset_progressive_ &&
-            current_progressive_sample_ >=
-                static_cast<int>(EffectiveSampleCount()));
+  bool IsConverged(const HdRenderPass* render_pass) const override {
+    if (!progressive_rendering_) {
+      return true;
+    }
+    const RenderPassState* pass_state = FindPassState(render_pass);
+    return pass_state != nullptr && !pass_state->denoise_dirty &&
+           !pass_state->reset_progressive &&
+           pass_state->current_progressive_sample >=
+               static_cast<int>(EffectiveSampleCount(*pass_state));
   }
 
   int GetCurrentSampleCount() const override {
-    return progressive_rendering_ ? current_progressive_sample_
-                                  : static_cast<int>(EffectiveSampleCount());
+    if (!progressive_rendering_) {
+      return GetTargetSampleCount();
+    }
+    const RenderPassState* pass_state = FindPassState(last_render_pass_);
+    return pass_state ? pass_state->current_progressive_sample : 0;
   }
 
   int GetTargetSampleCount() const override {
-    return static_cast<int>(EffectiveSampleCount());
+    const RenderPassState* pass_state = FindPassState(last_render_pass_);
+    return static_cast<int>(pass_state ? EffectiveSampleCount(*pass_state)
+                                       : sample_count_);
   }
 
   void UpdateNamespacedSettings(
@@ -1227,7 +1263,7 @@ class SceneModel final : public SceneManager {
         // A change in render mode requires rebuilding the sensors, since
         // this affects the used pixel filter type.
         MarkSensorsForRebuild();
-        reset_progressive_ = true;
+        ResetAllPasses();
       }
     }
     interactive_samples_per_pass_ = std::max(
@@ -1260,9 +1296,9 @@ class SceneModel final : public SceneManager {
       for (auto& [_, pass_state] : pass_aov_states_) {
         pass_state.aov_integrator = nullptr;
         pass_state.warned_unsupported_aovs = false;
+        pass_state.reset_progressive = true;
       }
       if (frozen_render_) frozen_render_->Clear();
-      reset_progressive_ = true;
       denoiser_.Reset();
     }
     PluginSpecNode sampler_spec =
@@ -1279,7 +1315,7 @@ class SceneModel final : public SceneManager {
                sampler_spec_.plugin_type.c_str());
       sampler_spec_ = std::move(sampler_spec);
       MarkSensorsForRebuild();
-      reset_progressive_ = true;
+      ResetAllPasses();
     }
     const size_t clamped_samples = static_cast<size_t>(std::max<int64_t>(
         0,
@@ -1288,7 +1324,7 @@ class SceneModel final : public SceneManager {
             .value_or(static_cast<int64_t>(kDefaultSampleCount))));
     if (clamped_samples != sample_count_) {
       sample_count_ = clamped_samples;
-      reset_progressive_ = true;
+      ResetAllPasses();
     }
     const uint32_t new_seed = static_cast<uint32_t>(
         GetSetting<int64_t>(namespaced_settings,
@@ -1296,7 +1332,7 @@ class SceneModel final : public SceneManager {
             .value_or(0));
     if (new_seed != seed_) {
       seed_ = new_seed;
-      reset_progressive_ = true;
+      ResetAllPasses();
     }
     auto enabled =
         GetSetting<bool>(namespaced_settings,
@@ -1322,7 +1358,9 @@ class SceneModel final : public SceneManager {
             .value_or(false);
     if (new_denoise != denoise_) {
       denoise_ = new_denoise;
-      denoise_dirty_ = true;
+      for (auto& [_, pass_state] : pass_aov_states_) {
+        pass_state.denoise_dirty = true;
+      }
       denoiser_.Reset();
       // Batch sensors switch to the box filter while denoising.
       if (!progressive_rendering_) {
@@ -1587,9 +1625,6 @@ class SceneModel final : public SceneManager {
                          return true;
                        })
                        .rebuild;
-    if (rebuild) {
-      last_full_size_ = ScalarPoint2u(0, 0);
-    }
     if (shape_sensors_dirty_) {
       RebuildShapeSensorMap();
       shape_sensors_dirty_ = false;
@@ -2311,7 +2346,7 @@ class SceneModel final : public SceneManager {
       // pointers may be baked into a frozen kernel, so it must be invalidated
       // even when the Scene itself is not rebuilt.
       if (frozen_render_) frozen_render_->Clear();
-      reset_progressive_ = true;
+      ResetAllPasses();
     }
 
     if (rebuild_scene) {
@@ -2399,7 +2434,31 @@ class SceneModel final : public SceneManager {
     std::vector<HdMitsubaRenderBuffer*> color_buffers;
     std::vector<HdMitsubaRenderBuffer*> unsupported_buffers;
     bool warned_unsupported_aovs = false;
+    int current_progressive_sample = 0;
+    TensorXf accum_buffer;
+    bool reset_progressive = true;
+    bool denoise_dirty = false;
+    ScalarPoint2u last_full_size{0, 0};
+    ScalarPoint2u last_full_crop_offset{0, 0};
+    ScalarVector2u last_full_crop_size{0, 0};
+    const Sensor* last_sensor = nullptr;  // identity-only comparison
+    std::optional<size_t> active_camera_sample_count;
   };
+
+  size_t EffectiveSampleCount(const RenderPassState& pass_state) const {
+    return pass_state.active_camera_sample_count.value_or(sample_count_);
+  }
+
+  const RenderPassState* FindPassState(const HdRenderPass* render_pass) const {
+    auto it = pass_aov_states_.find(render_pass);
+    return it != pass_aov_states_.end() ? &it->second : nullptr;
+  }
+
+  void ResetAllPasses() {
+    for (auto& [_, pass_state] : pass_aov_states_) {
+      pass_state.reset_progressive = true;
+    }
+  }
 
   bool scene_dirty_ = true;
   bool python_variant_synced_ = false;
@@ -2409,21 +2468,14 @@ class SceneModel final : public SceneManager {
   bool warned_hide_emitters_ = false;
   PluginSpecNode sampler_spec_;
   absl::flat_hash_map<const HdRenderPass*, RenderPassState> pass_aov_states_;
+  const HdRenderPass* last_render_pass_ = nullptr;
   size_t sample_count_ = 0;
-  std::optional<size_t> active_camera_sample_count_;
   uint32_t seed_ = 0;
   int interactive_samples_per_pass_ = 0;
   int interactive_downsample_ = kDefaultInteractiveDownsample;
 
   // Progressive rendering state
   bool progressive_rendering_ = false;
-  int current_progressive_sample_ = 0;
-  TensorXf accum_buffer_;
-  bool reset_progressive_ = true;
-  ScalarPoint2u last_full_size_{0, 0};
-  ScalarPoint2u last_full_crop_offset_{0, 0};
-  ScalarVector2u last_full_crop_size_{0, 0};
-  const Sensor* last_sensor_ = nullptr;  // identity-only comparison
   TfTokenVector last_render_tags_;
   unsigned last_render_tag_version_ = 0;
   bool excluded_rprims_dirty_ = true;
@@ -2463,7 +2515,6 @@ class SceneModel final : public SceneManager {
   TextureCache<Float, Spectrum> texture_cache_;
   std::unique_ptr<FrozenRender<Float, Spectrum>> frozen_render_ = nullptr;
   bool denoise_ = false;
-  bool denoise_dirty_ = false;
   Denoiser<Float, Spectrum> denoiser_;
 
   void UpdateExcludedRprims(const HdRenderIndex& render_index,
@@ -2528,7 +2579,10 @@ class SceneModel final : public SceneManager {
     TF_DEBUG(HDMITSUBA_LIFECYCLE).Msg("Instantiating new scene\n");
     scene_ = nullptr;
     if (frozen_render_) frozen_render_->Clear();
-    reset_progressive_ = true;
+    for (auto& [_, pass_state] : pass_aov_states_) {
+      pass_state.last_sensor = nullptr;
+      pass_state.reset_progressive = true;
+    }
     denoiser_.Reset();
     Properties props;
     for (auto& [id, shape] : shapes_) {

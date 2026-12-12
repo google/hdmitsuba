@@ -17,8 +17,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <iterator>
 #include <memory>
+#include <tuple>
 #include <vector>
 
 #include <drjit-core/jit.h>
@@ -301,46 +303,73 @@ TEST(HdMitsubaRenderDelegateTest, ExposesRenderSettingDefaults) {
             VtValue(2));
 }
 
+float ReadFloat(HdMitsubaRenderBuffer* buf) {
+  const float v = *static_cast<const float*>(buf->Map());
+  buf->Unmap();
+  return v;
+}
+
+// Minimal single-quad USD/Hydra fixture with deterministic reverse teardown.
+struct QuadTestFixture {
+  std::unique_ptr<HdMitsubaRenderDelegate> delegate;
+  std::unique_ptr<HdRenderIndex> index;
+  std::unique_ptr<UsdImagingDelegate> scene_delegate;
+  HdMitsubaRenderParam* param = nullptr;
+  UsdStageRefPtr stage;
+  std::vector<HdMitsubaCamera> cameras;
+  HdMitsubaMesh mesh{SdfPath("/quad")};
+
+  QuadTestFixture() : stage(UsdStage::CreateInMemory()) {
+    UsdGeomCamera::Define(stage, SdfPath("/cam"));
+    UsdGeomMesh quad = UsdGeomMesh::Define(stage, SdfPath("/quad"));
+    quad.CreatePointsAttr(
+        VtValue(VtVec3fArray{GfVec3f(-10, -10, -5), GfVec3f(10, -10, -5),
+                             GfVec3f(10, 10, -5), GfVec3f(-10, 10, -5)}));
+    quad.CreateFaceVertexCountsAttr(VtValue(VtIntArray{4}));
+    quad.CreateFaceVertexIndicesAttr(VtValue(VtIntArray{0, 1, 2, 3}));
+    std::tie(delegate, index, scene_delegate, std::ignore, param) =
+        CreateRenderDelegateStateObjects<Scene>();
+  }
+
+  void PopulateAndSync(std::initializer_list<const char*> cam_paths) {
+    delegate->CommitResources(nullptr);
+    scene_delegate->Populate(stage->GetPseudoRoot());
+    cameras.clear();
+    cameras.reserve(cam_paths.size());
+    for (const char* path : cam_paths) {
+      cameras.emplace_back(SdfPath(path));
+      HdDirtyBits dirty = HdCamera::AllDirty;
+      cameras.back().Sync(scene_delegate.get(), param, &dirty);
+    }
+    HdDirtyBits dirty = HdChangeTracker::AllDirty;
+    mesh.Sync(scene_delegate.get(), param, &dirty, HdReprTokens->hull);
+    param->GetScene()->CommitResources();
+  }
+
+  void Reset() {
+    scene_delegate.reset();
+    index.reset();
+    delegate.reset();
+  }
+  ~QuadTestFixture() { Reset(); }
+};
+
 TEST(HdMitsubaRenderDelegateTest, AovBindingFallbackAndUnknownAov) {
-  UsdStageRefPtr stage = UsdStage::CreateInMemory();
-  UsdGeomCamera::Define(stage, SdfPath("/cam"));
-  UsdGeomMesh quad = UsdGeomMesh::Define(stage, SdfPath("/quad"));
-  quad.CreatePointsAttr(
-      VtValue(VtVec3fArray{GfVec3f(-10, -10, -5), GfVec3f(10, -10, -5),
-                           GfVec3f(10, 10, -5), GfVec3f(-10, 10, -5)}));
-  quad.CreateFaceVertexCountsAttr(VtValue(VtIntArray{4}));
-  quad.CreateFaceVertexIndicesAttr(VtValue(VtIntArray{0, 1, 2, 3}));
-
-  auto [render_delegate, render_index, scene_delegate, scene_manager,
-        render_param] = CreateRenderDelegateStateObjects<Scene>();
-  render_delegate->SetRenderSetting(HdRenderSettingsTokens->enableInteractive,
-                                    VtValue(false));
-  render_delegate->SetRenderSetting(
+  QuadTestFixture env;
+  env.delegate->SetRenderSetting(HdRenderSettingsTokens->enableInteractive,
+                                 VtValue(false));
+  env.delegate->SetRenderSetting(
       HdMitsubaRenderSettingsTokens->sampler_sample_count, VtValue(1));
-  render_delegate->CommitResources(nullptr);
-  scene_delegate->Populate(stage->GetPseudoRoot());
-
-  HdMitsubaCamera cam(SdfPath("/cam"));
-  HdMitsubaMesh mesh(SdfPath("/quad"));
-  HdDirtyBits dirty = HdCamera::AllDirty;
-  cam.Sync(scene_delegate.get(), render_param, &dirty);
-  dirty = HdChangeTracker::AllDirty;
-  mesh.Sync(scene_delegate.get(), render_param, &dirty, HdReprTokens->hull);
-  scene_manager->CommitResources();
+  env.PopulateAndSync({"/cam"});
 
   const SdfPath depth_id("/buf/depth");
-  auto alloc_depth = [ri = render_index.get(), sd = scene_delegate.get(),
-                      &depth_id]() {
-    ri->InsertBprim(HdPrimTypeTokens->renderBuffer, sd, depth_id);
+  auto alloc_depth = [&]() {
+    env.index->InsertBprim(HdPrimTypeTokens->renderBuffer,
+                           env.scene_delegate.get(), depth_id);
     auto* buf = static_cast<HdMitsubaRenderBuffer*>(
-        ri->GetBprim(HdPrimTypeTokens->renderBuffer, depth_id));
+        env.index->GetBprim(HdPrimTypeTokens->renderBuffer, depth_id));
     EXPECT_TRUE(buf->Allocate(GfVec3i(1, 1, 1), HdFormatFloat32, false));
     return buf;
-  };
-  auto read_f32 = [](HdMitsubaRenderBuffer* buf) {
-    const float v = *static_cast<const float*>(buf->Map());
-    buf->Unmap();
-    return v;
   };
   HdMitsubaRenderBuffer* depth_buf = alloc_depth();
   HdMitsubaRenderBuffer unknown_buf(SdfPath("/buf/unknown"));
@@ -350,7 +379,7 @@ TEST(HdMitsubaRenderDelegateTest, AovBindingFallbackAndUnknownAov) {
 
   // Unknown AOV + null binding must not drop valid AOVs; `renderBuffer ==
   // nullptr` resolves via `renderBufferId` including across Bprim replacement.
-  HdMitsubaRenderPass pass(render_index.get(), HdRprimCollection());
+  HdMitsubaRenderPass pass(env.index.get(), HdRprimCollection());
   auto pass_state = std::make_shared<HdRenderPassState>();
   HdRenderPassAovBinding unknown_b, null_b, depth_b;
   unknown_b.aovName = TfToken("unsupported_aov");
@@ -366,27 +395,100 @@ TEST(HdMitsubaRenderDelegateTest, AovBindingFallbackAndUnknownAov) {
   EXPECT_TRUE(depth_buf->IsConverged());
   EXPECT_TRUE(unknown_buf.IsConverged());
   // Default UsdGeomCamera near_clip is 1.0, so the quad at z=-5 has t ~= 4.0.
-  EXPECT_NEAR(read_f32(depth_buf), 4.0f, 0.5f);
-  EXPECT_EQ(read_f32(&unknown_buf), 0.0f);
+  EXPECT_NEAR(ReadFloat(depth_buf), 4.0f, 0.5f);
+  EXPECT_EQ(ReadFloat(&unknown_buf), 0.0f);
 
   const auto* old_depth_buf = depth_buf;
-  render_index->RemoveBprim(HdPrimTypeTokens->renderBuffer, depth_id);
-  auto pin = std::make_unique<HdMitsubaRenderBuffer>(SdfPath("/buf/pin"));
+  env.index->RemoveBprim(HdPrimTypeTokens->renderBuffer, depth_id);
+  const SdfPath pin_id("/buf/pin");
+  env.index->InsertBprim(HdPrimTypeTokens->renderBuffer,
+                         env.scene_delegate.get(), pin_id);
   depth_buf = alloc_depth();
   EXPECT_NE(depth_buf, old_depth_buf);
   pass.Execute(pass_state, {});
   EXPECT_TRUE(depth_buf->IsConverged());
-  EXPECT_NEAR(read_f32(depth_buf), 4.0f, 0.5f);
+  EXPECT_NEAR(ReadFloat(depth_buf), 4.0f, 0.5f);
 
   // Reallocating (resizing) an unsupported AOV re-converges without rebinding.
   ASSERT_TRUE(unknown_buf.Allocate(GfVec3i(1, 1, 1), HdFormatFloat32, false));
   pass.Execute(pass_state, {});
   EXPECT_TRUE(unknown_buf.IsConverged());
 
-  render_index->RemoveBprim(HdPrimTypeTokens->renderBuffer, depth_id);
-  scene_delegate.reset();
-  render_index.reset();
-  render_delegate.reset();
+  env.index->RemoveBprim(HdPrimTypeTokens->renderBuffer, pin_id);
+  env.index->RemoveBprim(HdPrimTypeTokens->renderBuffer, depth_id);
+}
+
+TEST(HdMitsubaRenderDelegateTest, MultiPassProgressiveAndLifecycle) {
+  QuadTestFixture env;
+  // Distinct `near_clip` (host scalar) tests `FrozenRender::CacheKey` sensor
+  // isolation even when JIT inputs match.
+  UsdGeomCamera::Define(env.stage, SdfPath("/cam_clip"))
+      .GetClippingRangeAttr()
+      .Set(GfVec2f(2.5f, 100.0f));
+  env.delegate->SetRenderSetting(HdMitsubaRenderSettingsTokens->variant,
+                                 VtValue(std::string("llvm_ad_rgb")));
+  env.delegate->SetRenderSetting(
+      HdMitsubaRenderSettingsTokens->use_kernel_freezing, VtValue(true));
+  env.delegate->SetRenderSetting(HdRenderSettingsTokens->enableInteractive,
+                                 VtValue(true));
+  env.delegate->SetRenderSetting(
+      HdMitsubaRenderSettingsTokens->sampler_sample_count, VtValue(3));
+  env.delegate->SetRenderSetting(
+      HdMitsubaRenderSettingsTokens->interactive_samples_per_pass, VtValue(1));
+  env.delegate->SetRenderSetting(
+      HdMitsubaRenderSettingsTokens->interactive_downsample, VtValue(1));
+  env.PopulateAndSync({"/cam", "/cam_clip"});
+
+  HdMitsubaRenderBuffer buf_a(SdfPath("/buf/a"));
+  HdMitsubaRenderBuffer buf_b(SdfPath("/buf/b"));
+  ASSERT_TRUE(buf_a.Allocate(GfVec3i(2, 2, 1), HdFormatFloat32, false));
+  ASSERT_TRUE(buf_b.Allocate(GfVec3i(2, 2, 1), HdFormatFloat32, false));
+  auto make_state = [](const HdCamera* cam, HdMitsubaRenderBuffer* buf) {
+    auto s = std::make_shared<HdRenderPassState>();
+    s->SetCamera(cam);
+    HdRenderPassAovBinding b;
+    b.aovName = HdAovTokens->depth;
+    b.renderBuffer = buf;
+    s->SetAovBindings({b});
+    return s;
+  };
+  auto state_a = make_state(&env.cameras[0], &buf_a);
+  auto state_b = make_state(&env.cameras[1], &buf_b);
+  auto pass_a = std::make_unique<HdMitsubaRenderPass>(env.index.get(),
+                                                      HdRprimCollection());
+  auto pass_b = std::make_unique<HdMitsubaRenderPass>(env.index.get(),
+                                                      HdRprimCollection());
+
+  for (int i = 0; i < 2; ++i) {
+    pass_a->Execute(state_a, {});
+    pass_b->Execute(state_b, {});
+    EXPECT_FALSE(pass_a->IsConverged());
+    EXPECT_FALSE(pass_b->IsConverged());
+  }
+  pass_a->Execute(state_a, {});
+  EXPECT_TRUE(pass_a->IsConverged());
+  EXPECT_FALSE(pass_b->IsConverged());
+  EXPECT_NEAR(ReadFloat(&buf_a), 4.0f, 0.5f);
+
+  pass_b->Execute(state_b, {});
+  EXPECT_TRUE(pass_b->IsConverged());
+  EXPECT_NEAR(ReadFloat(&buf_b), 2.5f, 0.5f);
+
+  // Rebuilding the scene on one pass (e.g. render tag change) invalidates
+  // convergence for other passes too.
+  pass_a->Execute(state_a, {HdRenderTagTokens->proxy});
+  EXPECT_FALSE(pass_b->IsConverged());
+
+  // Pass destruction cleans up state and survives variant switches / teardown.
+  SceneManager* old_scene = env.param->GetScene();
+  pass_a.reset();
+  env.delegate->SetRenderSetting(HdMitsubaRenderSettingsTokens->variant,
+                                 VtValue(std::string("scalar_rgb")));
+  env.delegate->CommitResources(nullptr);
+  EXPECT_NE(env.param->GetScene(), old_scene);
+  EXPECT_EQ(env.delegate->GetRenderStats()["totalSamples"], VtValue(3));
+  env.Reset();
+  pass_b.reset();
 }
 
 }  // namespace

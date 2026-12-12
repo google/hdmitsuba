@@ -142,7 +142,7 @@ HdMitsubaRenderDelegate::HdMitsubaRenderDelegate(
                          .Cast<std::string>()
                          .GetWithDefault<std::string>(config.variant);
   scene_impl_ = SceneManager::CreateSceneManager(current_variant_);
-  render_param_ = std::make_unique<HdMitsubaRenderParam>(scene_impl_.get());
+  render_param_ = std::make_unique<HdMitsubaRenderParam>(scene_impl_);
   settings_dirty_ = true;
   for (const auto& [key, _] : settingsMap) {
     delegate_settings_.insert(key);
@@ -201,7 +201,7 @@ HdBprim* HdMitsubaRenderDelegate::CreateBprim(const TfToken& typeId,
   if (typeId == HdPrimTypeTokens->renderBuffer) {
     return new HdMitsubaRenderBuffer(bprimId);
   } else if (typeId == HdPrimTypeTokens->renderSettings) {
-    return new HdMitsubaRenderSettings(bprimId);
+    return new HdMitsubaRenderSettings(bprimId, this);
   }
   return nullptr;
 }
@@ -271,7 +271,7 @@ void HdMitsubaRenderDelegate::CommitResources(HdChangeTracker* /*tracker*/) {
     auto new_scene = SceneManager::CreateSceneManager(target_variant);
     new_scene->TransferSpecsFrom(*scene_impl_);
     scene_impl_ = std::move(new_scene);
-    render_param_->SetScene(scene_impl_.get());
+    render_param_->SetScene(scene_impl_);
     current_variant_ = target_variant;
   }
 
@@ -321,7 +321,7 @@ void HdMitsubaRenderDelegate::SetRenderSetting(const TfToken& key,
 }
 
 void HdMitsubaRenderDelegate::SyncPrimSettings(
-    const VtDictionary& namespaced_settings) {
+    const SdfPath& prim_id, const VtDictionary& namespaced_settings) {
   for (const auto& [key, value] : prim_settings_) {
     auto it = namespaced_settings.find(key);
     if ((it == namespaced_settings.end() || it->second != value) &&
@@ -329,7 +329,17 @@ void HdMitsubaRenderDelegate::SyncPrimSettings(
       delegate_settings_.erase(TfToken(key));
     }
   }
+  active_settings_prim_ = prim_id;
   prim_settings_ = namespaced_settings;
+  settings_dirty_ = true;
+}
+
+void HdMitsubaRenderDelegate::ClearPrimSettings(const SdfPath& prim_id) {
+  if (active_settings_prim_ != prim_id) {
+    return;
+  }
+  active_settings_prim_ = SdfPath();
+  prim_settings_.clear();
   settings_dirty_ = true;
 }
 
