@@ -485,7 +485,7 @@ def test_vector_and_channel_ops() -> None:
   )
 
   # Channel packing (`combine2_vector4VV`), multi-output separation (`separate4`),
-  # legacy `swizzle` upgrade, and 1.39 `ND_convert_integer_boolean`.
+  # 1.39 `ND_convert_integer_boolean`, and compile-time condition folding.
   sep4 = mtlx.define_shader(
       stage, 'Sep4', 'ND_separate4_color4', in_=(0.15, 0.35, 0.65, 0.85)
   )
@@ -516,13 +516,6 @@ def test_vector_and_channel_ops() -> None:
           },
       ),
       (
-          'ND_swizzle_color4_color3',
-          (0.9, 0.8, 0.2),
-          {'in_': (0.1, 0.2, 0.8, 0.9), 'channels': 'abg'},
-      ),
-      # Compile-time boolean/integer condition folding (`B` and `I` variants),
-      # plus 10-input 1.39 vs 5-input 1.38 `switch`.
-      (
           'ND_ifequal_color4B',
           (0.5, 0.6, 0.7, 0.8),
           {
@@ -542,13 +535,32 @@ def test_vector_and_channel_ops() -> None:
           (0.0, 1.0, 0.0),
           {'in1': (1.0, 0.0, 0.0), 'in6': (0.0, 1.0, 0.0), 'which': 5},
       ),
+  ]:
+    _check_op(stage, node_id, expected, **inputs)
+
+  # Unversioned USD materials default to MaterialX 1.38 (`MaterialXConfigAPI`),
+  # upgrading legacy `swizzle` and 5-input `switch` (`which >= 5` -> `in1`).
+  for node_id, expected, inputs in [
+      (
+          'ND_swizzle_color4_color3',
+          (0.9, 0.8, 0.2),
+          {'in_': (0.1, 0.2, 0.8, 0.9), 'channels': 'abg'},
+      ),
       (
           'ND_switch_color3I',
           (1.0, 0.0, 0.0),
           {'in1': (1.0, 0.0, 0.0), 'in5': (0.0, 1.0, 0.0), 'which': 5},
       ),
   ]:
-    _check_op(stage, node_id, expected, **inputs)
+    np.testing.assert_allclose(
+        mtlx.eval_emission_expr(
+            (node_id, inputs), stage=stage, mtlx_version=None
+        ),
+        expected,
+        rtol=1e-4,
+        atol=1e-4,
+        err_msg=node_id,
+    )
 
 
 def test_colorspace_and_cycle_handling(

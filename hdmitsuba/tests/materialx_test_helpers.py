@@ -225,10 +225,19 @@ def _author_mtlx_material(
     stage: Usd.Stage,
     mat_path: str,
     shader_id: str,
+    mtlx_version: str | None = '1.39',
+    /,
     **inputs: Any,
 ) -> tuple[UsdShade.Material, UsdShade.Shader]:
   """Authors a MaterialX surface material at `mat_path`."""
   material = UsdShade.Material.Define(stage, mat_path)
+  prim = material.GetPrim()
+  if mtlx_version is not None:
+    prim.CreateAttribute('config:mtlx:version', Sdf.ValueTypeNames.String).Set(
+        mtlx_version
+    )
+  elif prim.HasProperty('config:mtlx:version'):
+    prim.RemoveProperty('config:mtlx:version')
   shader = define_shader(stage, f'{mat_path}/Shader', shader_id, **inputs)
   material.CreateSurfaceOutput('mtlx').ConnectToSource(
       shader.CreateOutput('out', Sdf.ValueTypeNames.Token)
@@ -313,6 +322,7 @@ def eval_emission_expr(
     stage: Usd.Stage | None = None,
     si: mi.SurfaceInteraction3f | None = None,
     channels: int = 3,
+    mtlx_version: str | None = '1.39',
 ) -> np.ndarray:
   """Evaluates a MaterialX expression plugged into an area light's emission.
 
@@ -323,6 +333,7 @@ def eval_emission_expr(
     stage: Optional USD stage to reuse.
     si: Optional `mi.SurfaceInteraction3f` (1-point or `N`-lane batch).
     channels: Number of output channels to return (`1`..`4`).
+    mtlx_version: `config:mtlx:version` attribute value, or `None` to omit.
 
   Returns:
     Float64 numpy array of shape `(channels,)` for 1-point `si`, or `(N,)` /
@@ -337,9 +348,14 @@ def eval_emission_expr(
   n_lanes = max(dr.width(si.p), dr.width(si.uv), dr.width(si.wi), 1)
 
   def _eval(color: Any) -> np.ndarray:
-    _, emitter = compile_mtlx_material(
-        'ND_surface_unlit', stage=stage, emission_color=color
+    material, _ = _author_mtlx_material(
+        stage,
+        '/mesh/Material',
+        'ND_surface_unlit',
+        mtlx_version,
+        emission_color=color,
     )
+    _, emitter = usd_mitsuba_material.convert_material(material.GetPrim())[:2]
     if emitter is None:
       return np.zeros((n_lanes, 3))
     c = emitter.eval(si)

@@ -401,29 +401,6 @@ BuiltNode BuildDocumentNode(DocBuildCtx& ctx, const SdfPath& path) {
   return {mx_node, nd};
 }
 
-// Upgrades `doc` while preserving constant `which >= 5` on 10-input 1.39
-// `switch` nodes (`in6`..`in10` authored) when `mtlx:version` was not set.
-void UpgradeMaterialXDocument(const mx::DocumentPtr& doc,
-                              bool has_explicit_version) {
-  std::vector<std::pair<mx::InputPtr, std::string>> saved_switch_which;
-  if (!has_explicit_version) {
-    for (const mx::NodePtr& node : doc->getNodes("switch")) {
-      mx::InputPtr which = node->getInput("which");
-      if (!which || !which->hasValueString()) continue;
-      for (int i = 6; i <= 10; ++i) {
-        if (node->getInput(absl::StrCat("in", i))) {
-          saved_switch_which.emplace_back(which, which->getValueString());
-          break;
-        }
-      }
-    }
-  }
-  doc->upgradeVersion();
-  for (const auto& [which, val_str] : saved_switch_which) {
-    which->setValueString(val_str);
-  }
-}
-
 }  // namespace
 
 namespace mtlx_detail {
@@ -441,6 +418,8 @@ std::pair<mx::DocumentPtr, bool> BuildMaterialXDocument(
   const mx::ConstDocumentPtr& std_libs = GetMaterialXStdLibraries();
   const std::string* version = GetMtlxVersion(network);
   DocBuildCtx ctx{network, std_libs, mx::createDocument()};
+  // Match OpenUSD's `MaterialXConfigAPI` / `hdMtlx` default for unversioned
+  // materials so legacy 1.38 graphs upgrade via `upgradeVersion()`.
   ctx.doc->setVersionString(version ? *version : "1.38");
   auto add_terminal = [&](const char* out_name,
                           const HdMaterialConnection2* conn) {
@@ -456,7 +435,7 @@ std::pair<mx::DocumentPtr, bool> BuildMaterialXDocument(
   if (!ok) return {};
 
   // Upgrade the small standalone user graph BEFORE attaching `std_libs`.
-  UpgradeMaterialXDocument(ctx.doc, version != nullptr);
+  ctx.doc->upgradeVersion();
 
   if (ctx.custom_libs.empty()) {
     ctx.doc->setDataLibrary(std_libs);
