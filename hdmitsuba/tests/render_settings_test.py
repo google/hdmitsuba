@@ -33,6 +33,7 @@ from pxr import UsdRender
 import pytest
 
 from hdmitsuba.tests import test_helpers
+from usd_mitsuba import render_settings as usd_render_settings
 from usd_mitsuba import translator as usd_mitsuba
 import usd_render
 
@@ -870,7 +871,10 @@ def test_switch_active_render_settings_prim():
   )
 
   engine = usd_render.RenderEngine(stage)
-  engine.configure(hydra_delegate_id="HdMitsubaRendererPlugin")
+  engine.configure(
+      hydra_delegate_id="HdMitsubaRendererPlugin",
+      overrides={"enableInteractive": True},
+  )
   # Edits between configure() and the first render() are not shadowed.
   sample_count_attr.Set(6)
   first = engine.render()["color"]
@@ -885,7 +889,49 @@ def test_switch_active_render_settings_prim():
   assert second.shape[:2] == (12, 16)
   assert engine.get_render_stats()["totalSamples"] == 12
 
-  second_settings.GetPrim().RemoveProperty("mitsuba:sampler:sample_count")
+  # Deactivating an inactive prim preserves active settings; deactivating the
+  # active prim reverts to defaults (including resolution) without letting
+  # another prim take over.
+  first_settings.GetPrim().SetActive(False)
+  engine.render()
+  assert engine.get_render_stats()["totalSamples"] == 12
+
+  second_settings.GetPrim().SetActive(False)
+  first_settings.GetPrim().SetActive(True)
+  sample_count_attr.Set(7)
+  deactivated = engine.render()["color"]
+  assert deactivated.shape[:2] != (12, 16)
+  assert engine.get_render_stats()["totalSamples"] == 128
+  assert usd_render_settings.get_render_settings(stage) is None
+
+  # Switching from an active prim to a deactivated prim clears stale settings.
+  stage.SetMetadata(
+      UsdRender.Tokens.renderSettingsPrimPath, "/Render/FirstSettings"
+  )
+  assert engine.render()["color"].shape[:2] == (8, 8)
+  assert engine.get_render_stats()["totalSamples"] == 7
+  stage.SetMetadata(
+      UsdRender.Tokens.renderSettingsPrimPath, "/Render/SecondSettings"
+  )
+  engine.render()
+  assert engine.get_render_stats()["totalSamples"] == 128
+  assert usd_render_settings.get_render_settings(stage) is None
+
+  # Removing the active prim reverts to defaults without letting another prim
+  # take over.
+  second_settings.GetPrim().SetActive(True)
+  assert engine.render()["color"].shape[:2] == (12, 16)
+  assert engine.get_render_stats()["totalSamples"] == 12
+  stage.RemovePrim("/Render/SecondSettings")
+  engine.render()
+  assert engine.get_render_stats()["totalSamples"] == 128
+  assert usd_render_settings.get_render_settings(stage) is None
+
+  # Removing an authored property on the active prim restores its default.
+  stage.SetMetadata(
+      UsdRender.Tokens.renderSettingsPrimPath, "/Render/FirstSettings"
+  )
+  first_settings.GetPrim().RemoveProperty("mitsuba:sampler:sample_count")
   engine.render()
   assert engine.get_render_stats()["totalSamples"] == 128
 

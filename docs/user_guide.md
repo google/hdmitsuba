@@ -272,3 +272,5 @@ To render this scene using the CLI or `usdrecord`, ensure the `RenderSettings` p
     renderSettingsPrimPath = "/Render/MitsubaSettings"
 )
 ```
+
+If the prim referenced by `renderSettingsPrimPath` is deactivated or removed, the default settings apply; other `RenderSettings` prims do not take over.

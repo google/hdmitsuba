@@ -29,6 +29,7 @@
 #include <pxr/imaging/hd/rprimCollection.h>
 #include <pxr/imaging/hd/types.h>
 #include <pxr/pxr.h>
+#include <pxr/usd/sdf/path.h>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -115,9 +116,11 @@ class HdMitsubaRenderDelegate final : public HdRenderDelegate {
 
   void SetRenderSetting(const TfToken& key, const VtValue& value) override;
 
-  // Stores the settings authored on the render settings prim, which
-  // CommitResources() applies.
-  void SyncPrimSettings(const VtDictionary& namespaced_settings);
+  // Stores or clears the settings authored on the active render settings prim,
+  // which CommitResources() applies.
+  void SyncPrimSettings(const SdfPath& prim_id,
+                        const VtDictionary& namespaced_settings);
+  void ClearPrimSettings(const SdfPath& prim_id);
 
   bool HasPendingSettings() const {
     return settings_dirty_ ||
@@ -142,7 +145,8 @@ class HdMitsubaRenderDelegate final : public HdRenderDelegate {
   std::unique_ptr<HdMitsubaRenderParam> render_param_;
   std::string current_variant_;
   unsigned int last_settings_version_ = 0;
-  // The settings last synced from the render settings prim.
+  // The path and settings last synced from the active render settings prim.
+  SdfPath active_settings_prim_;
   VtDictionary prim_settings_;
   // The settings set on the render delegate that the render settings prim has
   // not changed since.
