@@ -141,7 +141,7 @@ class HdMitsubaRenderDelegate final : public HdRenderDelegate {
   HdMitsubaRenderDelegate(const HdMitsubaRenderDelegate&) = delete;
   HdMitsubaRenderDelegate& operator=(const HdMitsubaRenderDelegate&) = delete;
 
-  std::unique_ptr<SceneManager> scene_impl_;
+  std::shared_ptr<SceneManager> scene_impl_;
   std::unique_ptr<HdMitsubaRenderParam> render_param_;
   std::string current_variant_;
   unsigned int last_settings_version_ = 0;

@@ -14,7 +14,7 @@
 
 #pragma once
 
-#include <atomic>
+#include <memory>
 #include <utility>
 
 #include <pxr/base/vt/value.h>
@@ -48,10 +48,14 @@ class ScopedResolverCache {
 
 class HdMitsubaRenderParam final : public HdRenderParam {
  public:
-  explicit HdMitsubaRenderParam(SceneManager* scene) : scene_(scene) {}
+  explicit HdMitsubaRenderParam(std::shared_ptr<SceneManager> scene)
+      : scene_(std::move(scene)) {}
 
-  SceneManager* GetScene() const { return scene_.load(); }
-  void SetScene(SceneManager* scene) { scene_.store(scene); }
+  SceneManager* GetScene() const { return scene_.get(); }
+  const std::shared_ptr<SceneManager>& GetSceneShared() const { return scene_; }
+  void SetScene(std::shared_ptr<SceneManager> scene) {
+    scene_ = std::move(scene);
+  }
 
   // Replaces the resolver cache shared by the Hydra sync and commit stages of
   // a frame (see `ScopedResolverCache`) with a fresh one, or with the cache of
@@ -73,7 +77,7 @@ class HdMitsubaRenderParam final : public HdRenderParam {
   }
 
  private:
-  std::atomic<SceneManager*> scene_;
+  std::shared_ptr<SceneManager> scene_;
   VtValue resolver_cache_data_;
 };
 

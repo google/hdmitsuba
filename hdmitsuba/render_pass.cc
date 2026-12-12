@@ -14,6 +14,7 @@
 
 #include "hdmitsuba/render_pass.h"
 
+#include <memory>
 #include <optional>
 
 #include <pxr/base/tf/diagnostic.h>
@@ -38,6 +39,12 @@ HdMitsubaRenderPass::HdMitsubaRenderPass(HdRenderIndex* index,
                                          const HdRprimCollection& collection)
     : HdRenderPass(index, collection) {}
 
+HdMitsubaRenderPass::~HdMitsubaRenderPass() {
+  if (std::shared_ptr<SceneManager> scene = last_scene_manager_.lock()) {
+    scene->RemoveRenderPass(this);
+  }
+}
+
 void HdMitsubaRenderPass::_Execute(
     const HdRenderPassStateSharedPtr& renderPassState,
     const TfTokenVector& renderTags) {
@@ -59,8 +66,10 @@ void HdMitsubaRenderPass::_Execute(
 
   HdMitsubaRenderParam* render_param = static_cast<HdMitsubaRenderParam*>(
       render_index->GetRenderDelegate()->GetRenderParam());
-  SceneManager* scene_manager = render_param->GetScene();
-  if (aov_bindings != aov_bindings_ || scene_manager != last_scene_manager_) {
+  const std::shared_ptr<SceneManager>& scene_manager =
+      render_param->GetSceneShared();
+  if (aov_bindings != aov_bindings_ ||
+      scene_manager != last_scene_manager_.lock()) {
     scene_manager->SetAovBindings(this, aov_bindings);
     aov_bindings_ = aov_bindings;
     last_scene_manager_ = scene_manager;
