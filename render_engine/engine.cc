@@ -437,15 +437,18 @@ pxr::HdRenderPassAovBindingVector RenderEngine::CreateAovBindings() {
 
 UsdRenderSettings RenderEngine::GetUsdRenderSettings(
     const std::optional<SdfPath>& path) const {
+  UsdRenderSettings settings;
   if (path.has_value()) {
-    UsdRenderSettings settings = UsdRenderSettings::Get(stage_, path.value());
+    settings = UsdRenderSettings::Get(stage_, path.value());
     if (!settings) {
       throw std::invalid_argument(absl::StrCat(
           "Invalid render settings prim path: ", path.value().GetText()));
     }
-    return settings;
+  } else {
+    settings = UsdRenderSettings::GetStageRenderSettings(stage_);
   }
-  return UsdRenderSettings::GetStageRenderSettings(stage_);
+  return settings && settings.GetPrim().IsActive() ? settings
+                                                   : UsdRenderSettings();
 }
 
 void RenderEngine::Configure(
@@ -596,8 +599,20 @@ void RenderEngine::SetCamera(const SdfPath& camera) {
 void RenderEngine::UpdateAovsAndBuffers() {
   UsdRenderSettings render_settings =
       GetUsdRenderSettings(render_settings_prim_path_);
+  SdfPath active_settings_path =
+      render_settings ? render_settings.GetPath() : SdfPath::EmptyPath();
+  if (active_settings_path.IsEmpty()) {
+    if (render_settings_prim_path_.has_value()) {
+      active_settings_path = *render_settings_prim_path_;
+    } else if (std::string path_str;
+               stage_->GetMetadata(UsdRenderTokens->renderSettingsPrimPath,
+                                   &path_str) &&
+               SdfPath::IsValidPathString(path_str)) {
+      active_settings_path = SdfPath(path_str);
+    }
+  }
   scene_globals_scene_index_->SetActiveRenderSettingsPrimPath(
-      render_settings ? render_settings.GetPath() : SdfPath::EmptyPath());
+      active_settings_path);
 
   const SdfPath resolved_camera = ResolveCameraPath(
       stage_, render_settings, configured_camera_path_, settings_map_);

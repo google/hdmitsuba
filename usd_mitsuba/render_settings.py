@@ -154,9 +154,13 @@ def get_render_settings(stage: Usd.Stage) -> UsdRender.Settings | None:
   """
 
   # 1. Primary check using the native USD schema API.
-  render_settings = UsdRender.Settings.GetStageRenderSettings(stage)
-  if render_settings:
-    return render_settings
+  if stage.GetMetadata(UsdRender.Tokens.renderSettingsPrimPath):
+    render_settings = UsdRender.Settings.GetStageRenderSettings(stage)
+    return (
+        render_settings
+        if render_settings and render_settings.GetPrim().IsActive()
+        else None
+    )
 
   # 2. Optimized Fallback: Check the standard pipeline /Render scope first.
   render_root = stage.GetPrimAtPath('/Render')

@@ -22,14 +22,22 @@
 
 PXR_NAMESPACE_OPEN_SCOPE
 
+class HdMitsubaRenderDelegate;
+
 class HdMitsubaRenderSettings final : public HdRenderSettings {
  public:
-  explicit HdMitsubaRenderSettings(const SdfPath& id);
+  HdMitsubaRenderSettings(const SdfPath& id,
+                          HdMitsubaRenderDelegate* render_delegate);
   ~HdMitsubaRenderSettings() override = default;
+
+  void Finalize(HdRenderParam* renderParam) override;
 
  protected:
   void _Sync(HdSceneDelegate* sceneDelegate, HdRenderParam* renderParam,
              const HdDirtyBits* dirtyBits) override;
+
+ private:
+  HdMitsubaRenderDelegate* render_delegate_;
 };
 
 PXR_NAMESPACE_CLOSE_SCOPE

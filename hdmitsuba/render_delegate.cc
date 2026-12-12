@@ -201,7 +201,7 @@ HdBprim* HdMitsubaRenderDelegate::CreateBprim(const TfToken& typeId,
   if (typeId == HdPrimTypeTokens->renderBuffer) {
     return new HdMitsubaRenderBuffer(bprimId);
   } else if (typeId == HdPrimTypeTokens->renderSettings) {
-    return new HdMitsubaRenderSettings(bprimId);
+    return new HdMitsubaRenderSettings(bprimId, this);
   }
   return nullptr;
 }
@@ -321,7 +321,7 @@ void HdMitsubaRenderDelegate::SetRenderSetting(const TfToken& key,
 }
 
 void HdMitsubaRenderDelegate::SyncPrimSettings(
-    const VtDictionary& namespaced_settings) {
+    const SdfPath& prim_id, const VtDictionary& namespaced_settings) {
   for (const auto& [key, value] : prim_settings_) {
     auto it = namespaced_settings.find(key);
     if ((it == namespaced_settings.end() || it->second != value) &&
@@ -329,7 +329,17 @@ void HdMitsubaRenderDelegate::SyncPrimSettings(
       delegate_settings_.erase(TfToken(key));
     }
   }
+  active_settings_prim_ = prim_id;
   prim_settings_ = namespaced_settings;
+  settings_dirty_ = true;
+}
+
+void HdMitsubaRenderDelegate::ClearPrimSettings(const SdfPath& prim_id) {
+  if (active_settings_prim_ != prim_id) {
+    return;
+  }
+  active_settings_prim_ = SdfPath();
+  prim_settings_.clear();
   settings_dirty_ = true;
 }
 
