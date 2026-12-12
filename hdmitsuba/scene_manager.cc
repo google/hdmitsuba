@@ -737,6 +737,19 @@ class SceneModel final : public SceneManager {
     existing = std::move(pass_state);
   }
 
+  void RemoveRenderPass(const HdRenderPass* render_pass) override {
+    absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
+    absl::MutexLock state_lock(state_mutex_);
+    if (auto it = pass_aov_states_.find(render_pass);
+        it != pass_aov_states_.end()) {
+      const bool had_aov_integrator = it->second.aov_integrator != nullptr;
+      pass_aov_states_.erase(it);
+      if (had_aov_integrator && frozen_render_) {
+        frozen_render_->Clear();
+      }
+    }
+  }
+
   void Render(const HdRenderPass* render_pass, const HdCamera* camera,
               const std::optional<GfRect2i>& crop_window,
               const TfTokenVector& render_tags) override {

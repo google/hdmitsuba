@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include <pxr/base/tf/token.h>
 #include <pxr/imaging/hd/aov.h>
 #include <pxr/imaging/hd/renderPass.h>
@@ -27,7 +29,7 @@ class HdMitsubaRenderPass final : public HdRenderPass {
  public:
   HdMitsubaRenderPass(HdRenderIndex* index,
                       const HdRprimCollection& collection);
-  ~HdMitsubaRenderPass() override = default;
+  ~HdMitsubaRenderPass() override;
 
   bool IsConverged() const override;
 
@@ -36,7 +38,7 @@ class HdMitsubaRenderPass final : public HdRenderPass {
                 const TfTokenVector& renderTags) override;
 
  private:
-  SceneManager* last_scene_manager_ = nullptr;
+  std::weak_ptr<SceneManager> last_scene_manager_;
   HdRenderPassAovBindingVector aov_bindings_;
 };
 

@@ -142,7 +142,7 @@ HdMitsubaRenderDelegate::HdMitsubaRenderDelegate(
                          .Cast<std::string>()
                          .GetWithDefault<std::string>(config.variant);
   scene_impl_ = SceneManager::CreateSceneManager(current_variant_);
-  render_param_ = std::make_unique<HdMitsubaRenderParam>(scene_impl_.get());
+  render_param_ = std::make_unique<HdMitsubaRenderParam>(scene_impl_);
   settings_dirty_ = true;
   for (const auto& [key, _] : settingsMap) {
     delegate_settings_.insert(key);
@@ -271,7 +271,7 @@ void HdMitsubaRenderDelegate::CommitResources(HdChangeTracker* /*tracker*/) {
     auto new_scene = SceneManager::CreateSceneManager(target_variant);
     new_scene->TransferSpecsFrom(*scene_impl_);
     scene_impl_ = std::move(new_scene);
-    render_param_->SetScene(scene_impl_.get());
+    render_param_->SetScene(scene_impl_);
     current_variant_ = target_variant;
   }
 
