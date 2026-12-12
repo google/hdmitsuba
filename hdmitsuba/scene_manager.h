@@ -68,10 +68,11 @@ class SceneManager {
                       const std::optional<GfRect2i>& crop_window = std::nullopt,
                       const TfTokenVector& render_tags = {}) = 0;
 
-  virtual bool IsConverged() const = 0;
+  virtual bool IsConverged(const HdRenderPass* render_pass) const = 0;
 
   // Samples accumulated so far for the current frame vs. the target sample
-  // count; used to populate Hydra render stats.
+  // count of the most recently rendered pass; used to populate Hydra render
+  // stats.
   virtual int GetCurrentSampleCount() const = 0;
   virtual int GetTargetSampleCount() const = 0;
 

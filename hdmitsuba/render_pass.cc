@@ -90,7 +90,7 @@ bool HdMitsubaRenderPass::IsConverged() const {
   }
   return static_cast<HdMitsubaRenderParam*>(render_delegate->GetRenderParam())
       ->GetScene()
-      ->IsConverged();
+      ->IsConverged(this);
 }
 
 PXR_NAMESPACE_CLOSE_SCOPE
