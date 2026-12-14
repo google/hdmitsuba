@@ -32,6 +32,7 @@
 #include <pxr/base/gf/vec4d.h>
 #include <pxr/base/gf/vec4f.h>
 #include <pxr/base/tf/diagnostic.h>
+#include <pxr/base/tf/notice.h>
 #include <pxr/base/tf/pyLock.h>
 #include <pxr/base/tf/staticTokens.h>
 #include <pxr/base/tf/token.h>
@@ -59,6 +60,7 @@
 #include <pxr/usd/sdf/types.h>
 #include <pxr/usd/sdf/valueTypeName.h>
 #include <pxr/usd/usd/common.h>
+#include <pxr/usd/usd/notice.h>
 #include <pxr/usd/usd/primRange.h>
 #include <pxr/usd/usd/timeCode.h>
 #include <pxr/usd/usdGeom/camera.h>
@@ -391,10 +393,17 @@ RenderEngine::RenderEngine(UsdStagePtr stage)
     : stage_(stage),
       data_window_ndc_(GfVec2f(0.0f, 0.0f), GfVec2f(1.0f, 1.0f)) {
   engine_ = std::make_unique<HdEngine>();
+  if (stage_) {
+    objects_changed_key_ = TfNotice::Register(
+        TfCreateWeakPtr(this), &RenderEngine::OnObjectsChanged, stage);
+  }
 }
 
-// Defined here since EngineSceneDelegate is forward-declared in the header.
-RenderEngine::~RenderEngine() = default;
+RenderEngine::~RenderEngine() { TfNotice::RevokeAndWait(objects_changed_key_); }
+
+void RenderEngine::OnObjectsChanged(const UsdNotice::ObjectsChanged&) {
+  stage_version_.fetch_add(1, std::memory_order_release);
+}
 
 void RenderEngine::CreateRenderBuffers() {
   for (auto& aov : aov_ids_) {
@@ -573,6 +582,7 @@ void RenderEngine::Configure(
     }
   }
 
+  resolved_version_ = 0;
   configured_width_ = width;
   configured_camera_path_ = camera_path;
   render_settings_prim_path_ = render_settings_prim_path;
@@ -597,6 +607,7 @@ void RenderEngine::SetCamera(const SdfPath& camera) {
 }
 
 void RenderEngine::UpdateAovsAndBuffers() {
+  const uint64_t version = stage_version_.load(std::memory_order_acquire);
   UsdRenderSettings render_settings =
       GetUsdRenderSettings(render_settings_prim_path_);
   SdfPath active_settings_path =
@@ -653,6 +664,7 @@ void RenderEngine::UpdateAovsAndBuffers() {
         render_task_id_, HdChangeTracker::DirtyParams);
     data_window_ndc_ = resolved_ndc;
   }
+  resolved_version_ = version;
 }
 
 absl::flat_hash_map<pxr::TfToken, RenderEngine::OutputBuffer,
@@ -664,7 +676,9 @@ RenderEngine::Render(UsdTimeCode time_code) {
   if (it != settings_map_.end()) {
     enable_interactive = it->second.GetWithDefault<bool>(false);
   }
-  UpdateAovsAndBuffers();
+  if (stage_version_.load(std::memory_order_acquire) != resolved_version_) {
+    UpdateAovsAndBuffers();
+  }
   scene_globals_scene_index_->SetCurrentFrame(time_code.GetValue());
   stage_scene_index_->ApplyPendingUpdates();
   stage_scene_index_->SetTime(time_code);

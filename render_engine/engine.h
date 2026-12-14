@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -24,7 +25,9 @@
 
 #include <absl/container/flat_hash_map.h>
 #include <pxr/base/gf/vec2i.h>
+#include <pxr/base/tf/notice.h>
 #include <pxr/base/tf/token.h>
+#include <pxr/base/tf/weakBase.h>
 #include <pxr/base/vt/dictionary.h>
 #include <pxr/imaging/hd/aov.h>
 #include <pxr/imaging/hd/engine.h>
@@ -38,6 +41,7 @@
 #include <pxr/pxr.h>
 #include <pxr/usd/sdf/path.h>
 #include <pxr/usd/usd/common.h>
+#include <pxr/usd/usd/notice.h>
 #include <pxr/usd/usd/timeCode.h>
 #include <pxr/usd/usdRender/settings.h>
 #include <pxr/usd/usdRender/spec.h>
@@ -53,7 +57,7 @@ namespace hdmitsuba {
 
 class EngineSceneDelegate;
 
-class RenderEngine {
+class RenderEngine : public pxr::TfWeakBase {
  public:
   struct OutputBuffer {
     size_t width = 0;
@@ -102,6 +106,7 @@ class RenderEngine {
   const std::vector<AovInfo>& GetAovInfos() const { return aov_ids_; }
 
  private:
+  void OnObjectsChanged(const pxr::UsdNotice::ObjectsChanged& notice);
   void UpdateAovsAndBuffers();
   void CreateRenderBuffers();
   void ClearRenderBuffers();
@@ -135,6 +140,11 @@ class RenderEngine {
   pxr::HdRenderSettingsMap settings_map_;
   pxr::GfRange2f data_window_ndc_;
   pxr::TfTokenVector render_tags_;
+  // Incremented by stage edits, which may change the resolved render settings,
+  // camera, resolution or AOVs.
+  std::atomic<uint64_t> stage_version_{1};
+  uint64_t resolved_version_ = 0;
+  pxr::TfNotice::Key objects_changed_key_;
 };
 
 }  // namespace hdmitsuba
