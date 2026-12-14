@@ -385,9 +385,24 @@ void PerformBatchedCopy(
         continue;
       }
       const uint32_t src_off = static_cast<uint32_t>(dest.src_offset);
+      const bool use_denoised =
+          !is_int && dest.use_denoised_rgb && denoised_rgb != nullptr;
+      // Full-frame copies of all tensor channels are a row flip, done with a
+      // single flat gather instead of per-channel gathers and scatters.
+      const bool flat_copy =
+          !use_denoised && src_w == dst_width && src_h == dst_height &&
+          src_off == 0 && dest.channels == dst_channels &&
+          src_channels == static_cast<uint32_t>(dst_channels);
 
       PlainFloat vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      if (!is_int && dest.use_denoised_rgb && denoised_rgb != nullptr) {
+      if (flat_copy) {
+        const UInt32 row_stride = op_u32(dst_width * dst_channels);
+        const UInt32 idx = dr::arange<UInt32>(dst_pixel_count * dst_channels);
+        const UInt32 row = idx / row_stride;
+        vals[0] = dr::gather<PlainFloat>(
+            tensor_arr,
+            ((h_op - 1u) - row) * row_stride + (idx - row * row_stride));
+      } else if (use_denoised) {
         const uint32_t denoised_channels =
             static_cast<uint32_t>(denoised_rgb->shape()[2]);
         const UInt32 denoised_base = src_pixel_idx * denoised_channels;
@@ -420,6 +435,12 @@ void PerformBatchedCopy(
       const size_t out_elements = dst_pixel_count * dst_channels;
       auto emit = [&](auto tag) {
         using DstArray = decltype(tag);
+        if (flat_copy) {
+          DstArray out(vals[0]);
+          dr::schedule(out);
+          device_outputs.push_back({dest.buffer, std::move(out)});
+          return;
+        }
         DstArray out = dr::empty<DstArray>(out_elements);
         DstArray converted[4];
         for (int c = 0; c < dst_channels; ++c) {
