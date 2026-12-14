@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import gc
+
 import numpy as np
 from pxr import Usd
 from pxr import UsdGeom
@@ -191,3 +193,39 @@ def test_render_purposes(delegate_id: str):
 
   assert visible() == [True, True, False]
   assert visible(purposes=['default', 'proxy']) == [True, False, True]
+
+
+def test_converged_interactive_render_shares_read_only_pixels():
+  stage = _create_stage()
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(
+      hydra_delegate_id='HdMitsubaRendererPlugin',
+      width=100,
+      overrides={'enableInteractive': True, 'mitsuba:sampler:sample_count': 1},
+  )
+  frame = engine.render()['color']
+  while not engine.is_converged():
+    frame = engine.render()['color']
+  saved = frame.copy()
+  # Re-rendering a converged frame returns its pixels without copying them.
+  assert np.shares_memory(frame, engine.render()['color'])
+  with pytest.raises(ValueError):
+    frame[0, 0, 0] = 1.0
+
+  # Moving the camera renders into fresh storage without overwriting `frame`.
+  UsdGeom.Xformable.Get(stage, '/World/camera').AddTranslateOp(
+      opSuffix='shift'
+  ).Set((1.0, 0.0, 0.0))
+  moved = engine.render()['color']
+  while not engine.is_converged():
+    moved = engine.render()['color']
+  assert not np.shares_memory(frame, moved)
+  assert np.array_equal(frame, saved)
+  assert not np.allclose(frame, moved)
+
+  # Returned arrays remain valid after the engine is destroyed.
+  saved_moved = moved.copy()
+  del engine
+  gc.collect()
+  assert np.array_equal(frame, saved)
+  assert np.array_equal(moved, saved_moved)

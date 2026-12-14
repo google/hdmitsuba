@@ -679,10 +679,19 @@ RenderEngine::Render(UsdTimeCode time_code) {
     const auto& aov = aov_ids_[i];
     HdRenderBuffer* buffer = GetRenderBuffer(i);
     buffer->Resolve();
-    OutputBuffer output_buffer(buffer->GetWidth(), buffer->GetHeight(),
-                               buffer->GetFormat());
-    memcpy(output_buffer.data.get(), buffer->Map(), output_buffer.size);
-    buffer->Unmap();
+    OutputBuffer output_buffer{
+        buffer->GetWidth(), buffer->GetHeight(), buffer->GetFormat(),
+        buffer->GetResource(false)
+            .GetWithDefault<std::shared_ptr<uint8_t[]>>()};
+    if (!output_buffer.data) {
+      const size_t size = output_buffer.width * output_buffer.height *
+                          HdDataSizeOfFormat(output_buffer.format);
+      output_buffer.data.reset(new uint8_t[size]);
+      if (size > 0) {
+        memcpy(output_buffer.data.get(), buffer->Map(), size);
+        buffer->Unmap();
+      }
+    }
     result.insert({TfToken(aov.channel_name), std::move(output_buffer)});
   }
 

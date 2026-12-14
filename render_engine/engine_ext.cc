@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -45,7 +46,8 @@
 
 namespace nb = nanobind;
 
-using Array = nb::ndarray<nb::numpy, nb::ndim<3>>;
+// Read-only since a converged interactive re-render can return the same pixels.
+using Array = nb::ndarray<nb::numpy, nb::ndim<3>, nb::ro>;
 
 namespace {
 
@@ -69,19 +71,24 @@ nb::dlpack::dtype GetDtype(pxr::HdFormat format) {
 }
 
 // Creates a nb::ndarray from a RenderEngine::OutputBuffer.
-// The ownership of the data is transferred to the array.
+// The array shares ownership of the data.
 // The array is in the format (height, width, channels).
 // This function flips the input buffer to match Numpy's conventions.
 Array CreateArray(hdmitsuba::RenderEngine::OutputBuffer& buffer) {
-  uint8_t* data = buffer.data.release();
+  uint8_t* data = buffer.data.get();
   const size_t channels = pxr::HdGetComponentCount(buffer.format);
   pxr::HdFormat component_format = pxr::HdGetComponentFormat(buffer.format);
   const size_t component_size = pxr::HdDataSizeOfFormat(component_format);
   nb::dlpack::dtype dtype = GetDtype(component_format);
-  nb::capsule owner(data, [](void* p) noexcept { delete[] (uint8_t*)p; });
+  nb::capsule owner(new std::shared_ptr<uint8_t[]>(std::move(buffer.data)),
+                    [](void* p) noexcept {
+                      delete static_cast<std::shared_ptr<uint8_t[]>*>(p);
+                    });
   const int64_t y_stride = static_cast<int64_t>(buffer.width * channels);
-  return Array(data + (buffer.height - 1) * y_stride * component_size,
-               {buffer.height, buffer.width, channels}, owner,
+  uint8_t* start = buffer.height > 0
+                       ? data + (buffer.height - 1) * y_stride * component_size
+                       : data;
+  return Array(start, {buffer.height, buffer.width, channels}, owner,
                {-y_stride, static_cast<int64_t>(channels), 1}, dtype);
 }
 
