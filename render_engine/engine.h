@@ -59,20 +59,9 @@ class RenderEngine {
     size_t width = 0;
     size_t height = 0;
     pxr::HdFormat format = pxr::HdFormatInvalid;
-    std::unique_ptr<uint8_t[]> data;
-    size_t size = 0;
-
-    OutputBuffer() = default;
-    OutputBuffer(const OutputBuffer&) = delete;
-    OutputBuffer& operator=(const OutputBuffer&) = delete;
-    OutputBuffer(OutputBuffer&&) = default;
-    OutputBuffer& operator=(OutputBuffer&&) = default;
-
-    OutputBuffer(size_t width, size_t height, pxr::HdFormat format)
-        : width(width), height(height), format(format) {
-      size = width * height * pxr::HdDataSizeOfFormat(format);
-      data = std::make_unique<uint8_t[]>(size);
-    }
+    // Pixels shared with the render buffer when it exposes them through
+    // `GetResource()`, which never overwrites them while referenced here.
+    std::shared_ptr<uint8_t[]> data;
   };
   struct AovInfo {
     pxr::UsdRenderSpec::RenderVar render_var;

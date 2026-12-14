@@ -17,10 +17,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <vector>
+#include <memory>
 
 #include <drjit-core/jit.h>
 #include <pxr/base/gf/declare.h>
+#include <pxr/base/vt/value.h>
 #include <pxr/imaging/hd/renderBuffer.h>
 #include <pxr/imaging/hd/types.h>
 #include <pxr/pxr.h>
@@ -50,18 +51,21 @@ class HdMitsubaRenderBuffer final : public HdRenderBuffer {
   bool IsConverged() const override;
   void SetConverged(bool converged) { converged_ = converged; }
 
-  // Prepares host backing storage (skipping zero-fill if already sized and
-  // `zero_fill` is false) or a CPU-readable Dr.Jit shared allocation for async
-  // GPU readbacks. `PrepareSharedBuffer` requires an active Dr.Jit thread state
-  // for `backend`.
+  // Prepares host backing storage (zero-filled if `zero_fill`) or a
+  // CPU-readable Dr.Jit shared allocation for async GPU readbacks.
+  // `PrepareSharedBuffer` requires an active Dr.Jit thread state for `backend`.
   void* PrepareHostBuffer(bool zero_fill);
   void* PrepareSharedBuffer(JitBackend backend);
+
+  // Returns the rendered pixels as a `std::shared_ptr<uint8_t[]>`, which later
+  // frames never overwrite while held.
+  VtValue GetResource(bool multiSampled) const override;
 
  protected:
   void _Deallocate() override;
 
  private:
-  void FreeSharedBuffer(bool flush = true);
+  void* PreparePixels(JitBackend backend, bool zero_fill);
 
   unsigned int width_ = 0;
   unsigned int height_ = 0;
@@ -69,11 +73,11 @@ class HdMitsubaRenderBuffer final : public HdRenderBuffer {
   size_t byte_size_ = 0;
   std::atomic<bool> mapped_{false};
   std::atomic<bool> converged_{false};
-  std::vector<uint8_t> host_buffer_;
-  void* shared_ptr_ = nullptr;
-  JitBackend shared_backend_ = JitBackend::None;
-  size_t shared_size_ = 0;
-  bool shared_valid_ = false;
+  // Host memory (`pixels_backend_ == None`) or a Dr.Jit shared allocation.
+  std::shared_ptr<uint8_t[]> pixels_;
+  JitBackend pixels_backend_ = JitBackend::None;
+  size_t pixels_size_ = 0;
+  bool pixels_valid_ = false;
 };
 
 PXR_NAMESPACE_CLOSE_SCOPE
