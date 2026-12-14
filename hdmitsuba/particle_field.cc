@@ -68,7 +68,11 @@ void HdMitsubaParticleField::Sync(HdSceneDelegate* sceneDelegate,
       GetPrimDataSource(sceneDelegate, id);
 
   // 1. Visibility & Transform
-  if (!GetPrimVisible(prim_source)) {
+  const bool visible = GetPrimVisible(prim_source);
+  if ((*dirtyBits & HdChangeTracker::DirtyVisibility) && visible) {
+    *dirtyBits |= HdChangeTracker::AllDirty;
+  }
+  if (!visible) {
     auto* mitsuba_render_param =
         static_cast<HdMitsubaRenderParam*>(renderParam);
     RemoveFromScene(mitsuba_render_param->GetScene());
@@ -78,9 +82,6 @@ void HdMitsubaParticleField::Sync(HdSceneDelegate* sceneDelegate,
 
   const size_t previous_count = points_.size();
   const size_t previous_sh_size = sh_coeffs_.size();
-  // Only refetch everything when we hold no data yet; a prim that was removed
-  // for being invisible still has valid cached primvars.
-  const bool refetch_all = points_.empty();
 
   // "geometry" is what the plugin packs into its "data" parameter; SH coeffs
   // can be swapped without re-deriving the proxy mesh, while opacities trigger
@@ -104,24 +105,23 @@ void HdMitsubaParticleField::Sync(HdSceneDelegate* sceneDelegate,
     auto fetch_primvar = [&](const TfToken& name, auto& target,
                              bool& dirty_flag) {
       using T = std::decay_t<decltype(target)>;
-      if (!refetch_all &&
-          !HdChangeTracker::IsPrimvarDirty(*dirtyBits, id, name)) {
+      if (!HdChangeTracker::IsPrimvarDirty(*dirtyBits, id, name)) {
         return;
       }
-      auto pv = primvars_schema.GetPrimvar(name);
-      if (!pv || !pv.GetPrimvarValue()) {
-        return;
+      // Blocked or removed primvars reset the cached value.
+      T typed{};
+      if (auto value_ds = primvars_schema.GetPrimvar(name).GetPrimvarValue()) {
+        // UsdImaging serves the half `*h` attributes under the float primvar
+        // names. Vt casts half arrays to float, except for quaternions.
+        VtValue value = value_ds->GetValue(0.0f);
+        if (value.IsHolding<VtQuathArray>()) {
+          const auto& quats = value.UncheckedGet<VtQuathArray>();
+          value = VtQuatfArray(quats.cbegin(), quats.cend());
+        }
+        value.Cast<T>();
+        typed = value.GetWithDefault<T>();
       }
-      // UsdImaging serves the half `*h` attributes under the float primvar
-      // names. Vt casts half arrays to float, except for quaternions.
-      VtValue value = pv.GetPrimvarValue()->GetValue(0.0f);
-      if (value.IsHolding<VtQuathArray>()) {
-        const auto& quats = value.UncheckedGet<VtQuathArray>();
-        value = VtQuatfArray(quats.cbegin(), quats.cend());
-      }
-      value.Cast<T>();
-      T typed = value.Get<T>();
-      if (!refetch_all && typed == target) {
+      if (typed == target) {
         return;
       }
       target = std::move(typed);
@@ -144,10 +144,14 @@ void HdMitsubaParticleField::Sync(HdSceneDelegate* sceneDelegate,
   }
 
   // The proxy mesh and the attribute buffers are sized from the particle count
-  // and the SH layout, so a change to either has to go through a full rebuild.
-  // Anything else can be pushed into the existing shape.
+  // and the SH layout, so a change to either (or invalid primvar sizes) has to
+  // go through a full rebuild. Anything else can be pushed into the existing
+  // shape.
   const bool needs_rebuild = !in_scene_ || points_.size() != previous_count ||
-                             sh_coeffs_.size() != previous_sh_size;
+                             sh_coeffs_.size() != previous_sh_size ||
+                             scales_.size() != points_.size() ||
+                             orientations_.size() != points_.size() ||
+                             opacities_.size() != points_.size();
 
   // 3. Scene Sync
   auto* mitsuba_render_param = static_cast<HdMitsubaRenderParam*>(renderParam);

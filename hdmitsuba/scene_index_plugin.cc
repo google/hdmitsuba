@@ -239,6 +239,7 @@ class HdMitsuba_MotionIntervalSceneIndex final
       if (HdPrimTypeIsLight(type) || type == HdPrimTypeTokens->mesh ||
           type == HdPrimTypeTokens->sphere ||
           type == HdPrimTypeTokens->cylinder ||
+          type == HdPrimTypeTokens->points ||
           type == HdPrimTypeTokens->instancer) {
         dirtied.emplace_back(path, HdXformSchema::GetDefaultLocator());
       }
