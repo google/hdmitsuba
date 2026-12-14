@@ -37,6 +37,7 @@
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/base/gf/vec3i.h>
 #include <pxr/base/tf/errorMark.h>
+#include <pxr/base/tf/stringUtils.h>
 #include <pxr/base/vt/types.h>
 #include <pxr/imaging/hd/aov.h>
 #include <pxr/imaging/hd/camera.h>
@@ -268,6 +269,12 @@ TEST(FramebufferCopyTest, Float16CropAndErrorSafety) {
   EXPECT_EQ((std::array<size_t, 4>{clamped.x, clamped.y, clamped.w, clamped.h}),
             (std::array<size_t, 4>{0, 0, 4, 6}));
 
+  // Unallocated render buffers return null from Map() and empty GetResource().
+  HdMitsubaRenderBuffer unalloc(SdfPath("/unalloc"));
+  EXPECT_EQ(unalloc.Map(), nullptr);
+  unalloc.Unmap();
+  EXPECT_TRUE(unalloc.GetResource(false).IsEmpty());
+
   HdMitsubaRenderBuffer buf(SdfPath("/buf"));
   ASSERT_TRUE(buf.Allocate(GfVec3i(2, 2, 1), HdFormatFloat32, false));
   const float fill[] = {1.f, 2.f, 3.f, 4.f};
@@ -397,13 +404,17 @@ TEST(HdMitsubaRenderDelegateTest, AovBindingFallbackAndUnknownAov) {
   EXPECT_NEAR(ReadFloat(depth_buf), 4.0f, 0.5f);
   EXPECT_EQ(ReadFloat(&unknown_buf), 0.0f);
 
+  // Pin freed slots until the replacement gets a new address (macOS malloc
+  // may reuse it).
   const auto* old_depth_buf = depth_buf;
-  env.index->RemoveBprim(HdPrimTypeTokens->renderBuffer, depth_id);
-  const SdfPath pin_id("/buf/pin");
-  env.index->InsertBprim(HdPrimTypeTokens->renderBuffer,
-                         env.scene_delegate.get(), pin_id);
-  depth_buf = alloc_depth();
-  EXPECT_NE(depth_buf, old_depth_buf);
+  SdfPathVector pins;
+  while (depth_buf == old_depth_buf) {
+    env.index->RemoveBprim(HdPrimTypeTokens->renderBuffer, depth_id);
+    pins.emplace_back(TfStringPrintf("/buf/pin%zu", pins.size()));
+    env.index->InsertBprim(HdPrimTypeTokens->renderBuffer,
+                           env.scene_delegate.get(), pins.back());
+    depth_buf = alloc_depth();
+  }
   pass.Execute(pass_state, {});
   EXPECT_TRUE(depth_buf->IsConverged());
   EXPECT_NEAR(ReadFloat(depth_buf), 4.0f, 0.5f);
@@ -413,7 +424,9 @@ TEST(HdMitsubaRenderDelegateTest, AovBindingFallbackAndUnknownAov) {
   pass.Execute(pass_state, {});
   EXPECT_TRUE(unknown_buf.IsConverged());
 
-  env.index->RemoveBprim(HdPrimTypeTokens->renderBuffer, pin_id);
+  for (const SdfPath& pin : pins) {
+    env.index->RemoveBprim(HdPrimTypeTokens->renderBuffer, pin);
+  }
   env.index->RemoveBprim(HdPrimTypeTokens->renderBuffer, depth_id);
 }
 

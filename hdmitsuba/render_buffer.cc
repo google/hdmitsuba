@@ -14,13 +14,16 @@
 
 #include "hdmitsuba/render_buffer.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <memory>
 
 #include <drjit-core/jit.h>
 #include <pxr/base/gf/vec3i.h>
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/base/tf/stringUtils.h>
+#include <pxr/base/vt/value.h>
 #include <pxr/imaging/hd/renderBuffer.h>
 #include <pxr/imaging/hd/types.h>
 #include <pxr/pxr.h>
@@ -64,62 +67,80 @@ bool HdMitsubaRenderBuffer::Allocate(const GfVec3i& dimensions, HdFormat format,
   mapped_ = false;
   converged_ = false;
   // Defer allocation/zeroing until either a render writes the buffer or a
-  // caller maps it. Keep any existing Dr.Jit shared buffer to be reused or
-  // freed on the render thread (Allocate may run on a parallel Hydra sync
-  // thread).
-  host_buffer_.clear();
-  shared_valid_ = false;
+  // caller maps it. Keep any existing pixel storage to be reused or freed on
+  // the render thread (Allocate may run on a parallel Hydra sync thread).
+  pixels_valid_ = false;
   return true;
 }
 
 void* HdMitsubaRenderBuffer::PrepareHostBuffer(bool zero_fill) {
-  FreeSharedBuffer();
-  if (byte_size_ == 0) {
-    return nullptr;
-  }
-  if (host_buffer_.size() != byte_size_) {
-    host_buffer_.assign(byte_size_, 0);
-  } else if (zero_fill) {
-    std::memset(host_buffer_.data(), 0, byte_size_);
-  }
-  return host_buffer_.data();
+  return PreparePixels(JitBackend::None, zero_fill);
 }
 
 void* HdMitsubaRenderBuffer::PrepareSharedBuffer(JitBackend backend) {
-  host_buffer_.clear();
-  host_buffer_.shrink_to_fit();
+  return PreparePixels(backend, /*zero_fill=*/false);
+}
+
+void* HdMitsubaRenderBuffer::PreparePixels(JitBackend backend, bool zero_fill) {
+  pixels_valid_ = false;
   if (byte_size_ == 0) {
-    FreeSharedBuffer();
+    pixels_.reset();
+    pixels_backend_ = JitBackend::None;
+    pixels_size_ = 0;
     return nullptr;
   }
-  if (shared_ptr_ != nullptr && shared_backend_ == backend &&
-      shared_size_ == byte_size_) {
-    shared_valid_ = true;
-    return shared_ptr_;
+  // Write into fresh storage while a `GetResource()` caller holds the pixels.
+  const long refs = pixels_.use_count();
+  if (refs == 1) {
+    // Pair with the releasing thread's acq_rel decrement before reusing or
+    // freeing `pixels_`.
+    std::atomic_thread_fence(std::memory_order_acquire);
   }
-  // PerformBatchedCopy immediately enqueues jit_memcpy_async + dr::sync_thread
-  // on `backend`, draining any deferred free; flush eagerly only when switching
-  // GPU backends.
-  FreeSharedBuffer(/*flush=*/shared_backend_ != backend);
-  shared_ptr_ = jit_malloc(backend, byte_size_, /*shared=*/1);
-  shared_backend_ = backend;
-  shared_size_ = byte_size_;
-  shared_valid_ = true;
-  return shared_ptr_;
+  if (refs != 1 || pixels_backend_ != backend || pixels_size_ != byte_size_) {
+    pixels_.reset();
+    pixels_backend_ = JitBackend::None;
+    pixels_size_ = 0;
+    if (backend == JitBackend::None) {
+      pixels_.reset(new uint8_t[byte_size_]);
+    } else {
+      pixels_.reset(
+          static_cast<uint8_t*>(jit_malloc(backend, byte_size_, /*shared=*/1)),
+          [backend](uint8_t* ptr) {
+            // May run after this buffer is gone (or Dr.Jit shut down), on
+            // whichever thread drops the last reference (including from
+            // `noexcept` destructors). `jit_free` leaks shared allocations on
+            // threads without a Dr.Jit thread state for `backend`, and only
+            // returns them to Dr.Jit's pool on a later sync, which Metal skips
+            // until a command buffer was committed.
+            try {
+              if (!jit_has_backend(backend)) {
+                return;
+              }
+              if (backend == JitBackend::Metal) {
+                jit_enqueue_host_func(JitBackend::Metal, [](void*) {}, nullptr);
+                jit_flush_thread();
+              } else {
+                (void)jit_scope(backend);
+              }
+              jit_free(ptr);
+              jit_sync_thread();
+            } catch (...) {
+            }
+          });
+    }
+    pixels_backend_ = backend;
+    pixels_size_ = byte_size_;
+  }
+  if (zero_fill) {
+    std::memset(pixels_.get(), 0, byte_size_);
+  }
+  pixels_valid_ = true;
+  return pixels_.get();
 }
 
 void* HdMitsubaRenderBuffer::Map() {
   mapped_ = true;
-  if (shared_valid_ && shared_ptr_ != nullptr) {
-    return shared_ptr_;
-  }
-  if (byte_size_ == 0) {
-    return nullptr;
-  }
-  if (host_buffer_.size() != byte_size_) {
-    host_buffer_.assign(byte_size_, 0);
-  }
-  return host_buffer_.data();
+  return pixels_valid_ ? pixels_.get() : PrepareHostBuffer(/*zero_fill=*/true);
 }
 
 void HdMitsubaRenderBuffer::Unmap() { mapped_ = false; }
@@ -130,42 +151,15 @@ void HdMitsubaRenderBuffer::Resolve() {
 
 bool HdMitsubaRenderBuffer::IsConverged() const { return converged_; }
 
-void HdMitsubaRenderBuffer::FreeSharedBuffer(bool flush) {
-  if (shared_ptr_ != nullptr) {
-    if (jit_has_backend(shared_backend_)) {
-      try {
-        // `jit_free` drops shared allocations (leaking them) when the calling
-        // thread has no Dr.Jit thread state for `shared_backend_`, and defers
-        // returning them to Dr.Jit's pool until a command buffer/stream sync.
-        if (flush && shared_backend_ == JitBackend::Metal) {
-          // Metal only drains `free_later` on sync when a command buffer has
-          // been committed (`metal_last_cb != nullptr`); commit an empty one
-          // before freeing so `jit_sync_thread()` releases synchronously.
-          jit_enqueue_host_func(JitBackend::Metal, [](void*) {}, nullptr);
-          jit_flush_thread();
-          jit_free(shared_ptr_);
-          jit_sync_thread();
-        } else {
-          (void)jit_scope(shared_backend_);
-          jit_free(shared_ptr_);
-          if (flush) {
-            jit_sync_thread();
-          }
-        }
-      } catch (...) {
-      }
-    }
-    shared_ptr_ = nullptr;
-    shared_backend_ = JitBackend::None;
-    shared_size_ = 0;
-    shared_valid_ = false;
-  }
+VtValue HdMitsubaRenderBuffer::GetResource(bool /*multiSampled*/) const {
+  return pixels_valid_ ? VtValue(pixels_) : VtValue();
 }
 
 void HdMitsubaRenderBuffer::_Deallocate() {
-  FreeSharedBuffer();
-  host_buffer_.clear();
-  host_buffer_.shrink_to_fit();
+  pixels_.reset();
+  pixels_backend_ = JitBackend::None;
+  pixels_size_ = 0;
+  pixels_valid_ = false;
   width_ = 0;
   height_ = 0;
   format_ = HdFormatInvalid;
