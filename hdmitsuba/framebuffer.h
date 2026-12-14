@@ -313,39 +313,61 @@ void PerformBatchedCopy(
 
     // Keep resolution and crop parameters as opaque 32-bit scalars to avoid
     // 64-bit GPU integer division/modulo and per-resize/crop shader recompiles.
-    const UInt32 w_op = op_u32(dst_width);
     const UInt32 h_op = op_u32(dst_height);
-    const UInt32 cx = op_u32(crop.x);
-    const UInt32 cy = op_u32(crop.y);
-    const UInt32 cw = op_u32(crop.w);
-    const UInt32 ch = op_u32(crop.h);
 
-    const UInt32 dst_pixel_idx = dr::arange<UInt32>(dst_pixel_count);
-    const UInt32 dst_row = dst_pixel_idx / w_op;
-    const UInt32 dst_x = dst_pixel_idx - dst_row * w_op;
-    const UInt32 r_topdown = (h_op - 1u) - dst_row;
-    const Mask in_crop = (dst_x >= cx) && (dst_x < cx + cw) &&
-                         (r_topdown >= cy) && (r_topdown < cy + ch);
-    UInt32 local_x = dst_x - cx;
-    UInt32 local_y = r_topdown - cy;
-    UInt32 src_stride_x = cw;
-    if (src_w != crop.w || src_h != crop.h) {
-      src_stride_x = op_u32(src_w);
-      local_x = (local_x * src_stride_x) / cw;
-      local_y = (local_y * op_u32(src_h)) / ch;
-    }
-    const UInt32 src_pixel_idx =
-        dr::select(in_crop, local_y * src_stride_x + local_x, 0u);
-    const PlainFloat padded_alpha =
-        dr::select(in_crop, PlainFloat(1.0f), PlainFloat(0.0f));
-    const UInt32 src_base = src_pixel_idx * src_channels;
+    // Lazily trace per-pixel crop/upscale indices only if a destination needs
+    // the general scatter path instead of `flat_copy`.
+    struct GeneralIndex {
+      UInt32 dst_pixel_idx;
+      Mask in_crop;
+      UInt32 src_pixel_idx;
+      PlainFloat padded_alpha;
+      UInt32 src_base;
+    };
+    std::optional<GeneralIndex> general;
+    auto get_general = [&]() -> const GeneralIndex& {
+      if (!general.has_value()) {
+        const UInt32 w_op = op_u32(dst_width);
+        const UInt32 cx = op_u32(crop.x);
+        const UInt32 cy = op_u32(crop.y);
+        const UInt32 cw = op_u32(crop.w);
+        const UInt32 ch = op_u32(crop.h);
+
+        const UInt32 dst_pixel_idx = dr::arange<UInt32>(dst_pixel_count);
+        const UInt32 dst_row = dst_pixel_idx / w_op;
+        const UInt32 dst_x = dst_pixel_idx - dst_row * w_op;
+        const UInt32 r_topdown = (h_op - 1u) - dst_row;
+        const Mask in_crop = (dst_x >= cx) && (dst_x < cx + cw) &&
+                             (r_topdown >= cy) && (r_topdown < cy + ch);
+        UInt32 local_x = dst_x - cx;
+        UInt32 local_y = r_topdown - cy;
+        UInt32 src_stride_x = cw;
+        if (src_w != crop.w || src_h != crop.h) {
+          src_stride_x = op_u32(src_w);
+          local_x = (local_x * src_stride_x) / cw;
+          local_y = (local_y * op_u32(src_h)) / ch;
+        }
+        const UInt32 src_pixel_idx =
+            dr::select(in_crop, local_y * src_stride_x + local_x, 0u);
+        general.emplace(GeneralIndex{
+            dst_pixel_idx,
+            in_crop,
+            src_pixel_idx,
+            dr::select(in_crop, PlainFloat(1.0f), PlainFloat(0.0f)),
+            src_pixel_idx * src_channels,
+        });
+      }
+      return *general;
+    };
 
     auto read_src = [&](uint32_t offset) -> PlainFloat {
-      return dr::gather<PlainFloat>(tensor_arr, src_base + offset, in_crop);
+      const GeneralIndex& g = get_general();
+      return dr::gather<PlainFloat>(tensor_arr, g.src_base + offset, g.in_crop);
     };
     auto scatter_channels = [&](auto& dst, const auto(&vals)[4], int count) {
       using T = std::decay_t<decltype(dst)>;
-      auto put = [&](const auto& v) { dr::scatter(dst, v, dst_pixel_idx); };
+      const GeneralIndex& g = get_general();
+      auto put = [&](const auto& v) { dr::scatter(dst, v, g.dst_pixel_idx); };
       if (count == 1) {
         put(vals[0]);
       } else if (count == 2) {
@@ -387,47 +409,71 @@ void PerformBatchedCopy(
         continue;
       }
       const uint32_t src_off = static_cast<uint32_t>(dest.src_offset);
+      const bool use_denoised =
+          !is_int && dest.use_denoised_rgb && denoised_rgb != nullptr;
+      // Full-frame copies of all tensor channels are a row flip, done with a
+      // single flat gather instead of per-channel gathers and scatters.
+      const bool flat_copy =
+          !use_denoised && src_w == dst_width && src_h == dst_height &&
+          src_off == 0 && dest.channels == dst_channels &&
+          src_channels == static_cast<uint32_t>(dst_channels);
 
+      const size_t out_elements = dst_pixel_count * dst_channels;
       PlainFloat vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      if (!is_int && dest.use_denoised_rgb && denoised_rgb != nullptr) {
+      if (flat_copy) {
+        const UInt32 row_stride = op_u32(dst_width * dst_channels);
+        const UInt32 idx = dr::arange<UInt32>(out_elements);
+        const UInt32 row = idx / row_stride;
+        vals[0] = dr::gather<PlainFloat>(
+            tensor_arr,
+            ((h_op - 1u) - row) * row_stride + (idx - row * row_stride));
+      } else if (use_denoised) {
+        const GeneralIndex& g = get_general();
         const uint32_t denoised_channels =
             static_cast<uint32_t>(denoised_rgb->shape()[2]);
-        const UInt32 denoised_base = src_pixel_idx * denoised_channels;
+        const UInt32 denoised_base = g.src_pixel_idx * denoised_channels;
         for (int c = 0; c < std::min(3, dst_channels); ++c) {
           vals[c] = dr::gather<PlainFloat>(
-              denoised_arr, denoised_base + static_cast<uint32_t>(c), in_crop);
+              denoised_arr, denoised_base + static_cast<uint32_t>(c),
+              g.in_crop);
         }
         if (dst_channels == 4) {
           vals[3] = denoised_channels >= 4
                         ? dr::gather<PlainFloat>(denoised_arr,
-                                                 denoised_base + 3u, in_crop)
+                                                 denoised_base + 3u, g.in_crop)
                         : (dest.channels >= 4 ? read_src(src_off + 3u)
-                                              : padded_alpha);
+                                              : g.padded_alpha);
         }
       } else if (detail::IsLuminanceToColor(dest.channels, dst_channels,
                                             is_int)) {
         vals[0] = vals[1] = vals[2] = read_src(src_off);
         if (dst_channels == 4) {
-          vals[3] = dest.channels == 2 ? read_src(src_off + 1u) : padded_alpha;
+          vals[3] = dest.channels == 2 ? read_src(src_off + 1u)
+                                       : get_general().padded_alpha;
         }
       } else {
         for (int c = 0; c < std::min(dest.channels, dst_channels); ++c) {
           vals[c] = read_src(src_off + static_cast<uint32_t>(c));
         }
         if (dst_channels == 4 && dest.channels == 3) {
-          vals[3] = padded_alpha;
+          vals[3] = get_general().padded_alpha;
         }
       }
 
-      const size_t out_elements = dst_pixel_count * dst_channels;
       auto emit = [&](auto tag) {
         using DstArray = decltype(tag);
-        DstArray out = dr::empty<DstArray>(out_elements);
-        DstArray converted[4];
-        for (int c = 0; c < dst_channels; ++c) {
-          converted[c] = DstArray(vals[c]);
+        DstArray out;
+        if (flat_copy) {
+          out = DstArray(vals[0]);
+          dr::schedule(out);
+        } else {
+          out = dr::empty<DstArray>(out_elements);
+          DstArray converted[4];
+          for (int c = 0; c < dst_channels; ++c) {
+            converted[c] = DstArray(vals[c]);
+          }
+          scatter_channels(out, converted, dst_channels);
         }
-        scatter_channels(out, converted, dst_channels);
         device_outputs.push_back({dest.buffer, std::move(out)});
       };
       if (component_format == HdFormatFloat32) {
