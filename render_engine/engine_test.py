@@ -163,6 +163,33 @@ def test_render_resolution_updates_on_camera_aspect_ratio_change(
   assert engine.render()['color'].shape == (300, 300, 3)
 
 
+def test_render_picks_up_render_settings_edits(delegate_id: str):
+  stage = _create_stage()
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(
+      hydra_delegate_id=delegate_id,
+      width=100,
+      render_settings_path=_RENDER_SETTINGS_PATH,
+  )
+  assert engine.render()['color'].shape == (73, 100, 3)
+
+  # Camera and RenderVar edits apply without reconfiguring the engine.
+  camera = UsdGeom.Camera.Get(stage, '/World/camera')
+  camera.GetVerticalApertureAttr().Set(camera.GetHorizontalApertureAttr().Get())
+  product = UsdRender.Product.Define(stage, '/Render/Product')
+  for name, data_type in (('color', 'color4f'), ('depth', 'float')):
+    var = UsdRender.Var.Define(stage, f'/Render/Vars/{name}')
+    var.CreateSourceNameAttr(name)
+    var.CreateDataTypeAttr(data_type)
+    product.GetOrderedVarsRel().AddTarget(var.GetPath())
+  UsdRender.Settings.Get(
+      stage, _RENDER_SETTINGS_PATH
+  ).CreateProductsRel().SetTargets([product.GetPath()])
+  images = engine.render()
+  assert images['color'].shape == (100, 100, 4)
+  assert images['depth'].shape == (100, 100, 1)
+
+
 def test_invalid_camera_throws():
   stage = Usd.Stage.CreateInMemory()
   engine = usd_render.RenderEngine(stage)
