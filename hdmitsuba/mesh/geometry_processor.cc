@@ -402,6 +402,7 @@ VtVec3fArray GeometryProcessor::ComputeFaceNormals(
   int index = 0;
   for (size_t face = 0; face < face_vertex_counts.size(); ++face) {
     const int count = face_vertex_counts[face];
+    if (count == 0) continue;
     const GfVec3f& p0 = points[face_vertex_indices[index]];
     GfVec3f n(0.f);
     for (int j = 1; j + 1 < count; ++j) {

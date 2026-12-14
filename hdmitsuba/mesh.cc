@@ -340,11 +340,20 @@ void HdMitsubaMesh::UpdateScene(HdSceneDelegate* sceneDelegate,
     }
   }
 
+  MeshSpec spec;
+  spec.id = id;
+  spec.geometry = geometry_;
+  GeometryProcessor::RemoveTruncatedPrimvars(
+      id, spec.geometry.primvars,
+      points_it->second.value.UncheckedGet<VtVec3fArray>().size(),
+      spec.geometry.face_vertex_counts.size(),
+      spec.geometry.face_vertex_indices.size());
+
   static const TfToken kSt("st");
   auto has_primvar = [&](const TfToken& name, auto elem_tag) {
     using Elem = decltype(elem_tag);
-    auto it = geometry_.primvars.find(name);
-    if (it == geometry_.primvars.end()) return false;
+    auto it = spec.geometry.primvars.find(name);
+    if (it == spec.geometry.primvars.end()) return false;
     const VtValue& val = it->second.value;
     if (val.IsHolding<VtArray<Elem>>()) {
       return !val.UncheckedGet<VtArray<Elem>>().empty();
@@ -372,9 +381,6 @@ void HdMitsubaMesh::UpdateScene(HdSceneDelegate* sceneDelegate,
         ParsePluginSpec(mitsuba_ds, kMitsubaShapeNamespace), id);
   }
 
-  MeshSpec spec;
-  spec.id = id;
-  spec.geometry = geometry_;
   spec.transform = transform;
   spec.emitter_spec = std::move(emitter_spec);
   spec.mitsuba_emitter_spec = mitsuba_emitter_spec_;

@@ -173,6 +173,10 @@ void SubdivisionEvaluator::Initialize(const PxOsdMeshTopology& topology,
 
   auto refiner =
       PxOsdRefinerFactory::Create(topology, fvar_topologies, mesh_name);
+  if (!refiner) {
+    Clear();
+    return;
+  }
   refiner->RefineUniform(
       OpenSubdiv::Far::TopologyRefiner::UniformOptions(refine_level));
   refiner_ = std::move(refiner);
