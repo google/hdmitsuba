@@ -1900,7 +1900,7 @@ class SceneModel final : public SceneManager {
   // Builds the `ellipsoids` shape of the points of `spec` into `res.meshes`,
   // or updates its BSDF in place. Instance prototypes are identified by a
   // non-empty `key_prefix`.
-  void CommitPointsWork(const MeshSpec& spec, std::string_view key_prefix,
+  void CommitPointsWork(MeshSpec& spec, std::string_view key_prefix,
                         CommittedMesh& res) {
     const ImplicitSurface& points = *spec.implicit_surface;
     const SdfPath& material_id = spec.geometry.material_ids[0];
@@ -1910,11 +1910,14 @@ class SceneModel final : public SceneManager {
                          ? ResolveBsdf(material_id, spec.geometry.primvars)
                          : nullptr;
     const std::string id_str = spec.id.GetAsString();
+    // Per-point colors are baked into the shape, so losing the BSDF (e.g. by
+    // removing the bound material) requires a rebuild.
+    spec.needs_rebuild |= !bsdf;
     if (!spec.needs_rebuild) {
       // Geometry changes rebuild the shape (see HdMitsubaImplicitSurface).
       auto it = shapes_.find(absl::StrCat(key_prefix, id_str));
-      if (bsdf && TF_VERIFY(it != shapes_.end(), "Points not found: %s",
-                            id_str.c_str())) {
+      if (TF_VERIFY(it != shapes_.end(), "Points not found: %s",
+                    id_str.c_str())) {
         it->second->set_bsdf(bsdf.get());
       }
       return;
@@ -2249,6 +2252,9 @@ class SceneModel final : public SceneManager {
     return ParallelCommit<decltype(particle_field_specs_), mitsuba::ref<Shape>>(
         particle_field_specs_,
         [&](ParticleFieldSpec* spec, mitsuba::ref<Shape>& res) {
+          // A failed rebuild (e.g. on mismatched primvar sizes) left no shape.
+          auto it = shapes_.find(spec->id.GetAsString());
+          spec->needs_rebuild |= it == shapes_.end();
           if (spec->needs_rebuild) {
             res = PrimTranslator::BuildParticleField(*spec);
             return;
@@ -2256,11 +2262,6 @@ class SceneModel final : public SceneManager {
           // Particle count and SH layout are unchanged, so the existing shape
           // can absorb the new values without being rebuilt (and without
           // forcing a scene rebuild - ParallelCommit only merges rebuilds).
-          auto it = shapes_.find(spec->id.GetAsString());
-          if (!TF_VERIFY(it != shapes_.end(), "Particle field not found: %s",
-                         spec->id.GetText())) {
-            return;
-          }
           TF_DEBUG(HDMITSUBA_SYNC)
               .Msg(
                   "UpdateParticleFieldInPlace: %s (geometry: %d, "
@@ -2271,9 +2272,10 @@ class SceneModel final : public SceneManager {
         },
         [&](ParticleFieldSpec* spec, mitsuba::ref<Shape>& res) {
           if (res) {
-            shapes_[spec->id.GetAsString()] = res;
+            shapes_[spec->id.GetAsString()] = std::move(res);
+            return true;
           }
-          return true;
+          return shapes_.erase(spec->id.GetAsString()) > 0;
         });
   }
 

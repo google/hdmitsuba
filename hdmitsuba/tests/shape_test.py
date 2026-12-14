@@ -21,6 +21,7 @@ from pxr import Gf
 from pxr import Sdf
 from pxr import Usd
 from pxr import UsdGeom
+from pxr import UsdShade
 from pxr import UsdSkel
 from pxr import UsdVol
 from pxr import Vt
@@ -660,3 +661,80 @@ def test_failed_shape_plugin_keeps_fallback_bsdf():
   prim.RemoveProperty('mitsuba:shape:bsdf:type')
   gray_rgb = engine.render()['color'][16, 16, :3]
   assert np.min(gray_rgb) > 0.15
+
+
+def test_gaussian_splat_lifecycle():
+  stage = test_helpers.open_test_stage('shapes/gaussian_splats.usda')
+  test_helpers.create_render_settings(stage, resolution=(64, 64), spp=16)
+  prim = stage.GetPrimAtPath('/World/gaussian_splats')
+  splat = UsdVol.ParticleField3DGaussianSplat(prim)
+  xform = UsdGeom.Xformable(prim).AddTranslateOp()
+  xform.Set(Gf.Vec3f(0.0, 0.0, 0.0))
+
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
+  engine.render()
+
+  def assert_matches_offline(name: str) -> None:
+    test_helpers.assert_hydra_equal_to_offline(
+        stage,
+        output_prefix=f'test_gaussian_splat_{name}',
+        spp=16,
+        atol=0.02,
+        engine=engine,
+    )
+
+  # Editing the transform while hidden takes effect when shown again.
+  UsdGeom.Imageable(prim).MakeInvisible()
+  xform.Set(Gf.Vec3f(1.5, 0.0, 0.0))
+  engine.render()
+  UsdGeom.Imageable(prim).MakeVisible()
+  assert_matches_offline('reshow_moved')
+
+  # Blocking sh_coeffs clears the cached values (white DC fallback).
+  xform.Set(Gf.Vec3f(0.0, 0.0, 0.0))
+  splat.GetRadianceSphericalHarmonicsCoefficientsAttr().Set(Sdf.ValueBlock())
+  assert_matches_offline('sh_blocked')
+
+  # Mismatched scales remove the shape; fixing them restores it.
+  scales_attr = splat.GetScalesAttr()
+  scales = scales_attr.Get()
+  scales_attr.Set(scales[:2])
+  assert np.max(engine.render()['color'][..., :3]) == 0.0
+  scales_attr.Set(scales)
+  assert_matches_offline('recovered')
+
+
+def test_points_removed_material_restores_display_color():
+  stage = Usd.Stage.CreateInMemory()
+  test_helpers.create_render_settings(stage, resolution=(32, 32), spp=64)
+  UsdGeom.Camera.Define(stage, '/Camera').AddTranslateOp().Set((0.0, 0.0, 4.0))
+  stage.DefinePrim('/Light', 'DomeLight')
+  pts = UsdGeom.Points.Define(stage, '/Points')
+  pts.CreatePointsAttr([(-0.5, 0.0, 0.0), (0.5, 0.0, 0.0)])
+  pts.CreateDisplayColorAttr([(0.9, 0.05, 0.05), (0.05, 0.05, 0.9)])
+  pts.GetDisplayColorPrimvar().SetInterpolation(UsdGeom.Tokens.vertex)
+  mat = UsdShade.Material.Define(stage, '/Mat')
+  shader = UsdShade.Shader.Define(stage, '/Mat/Preview')
+  shader.CreateIdAttr('UsdPreviewSurface')
+  mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), 'surface')
+  UsdShade.MaterialBindingAPI.Apply(pts.GetPrim()).Bind(mat)
+
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(
+      hydra_delegate_id='HdMitsubaRendererPlugin', camera_path='/Camera'
+  )
+  engine.render()
+
+  # Deactivating the bound material (without changing the binding on `/Points`)
+  # must rebuild the shape and restore per-point displayColor (red/blue).
+  mat.GetPrim().SetActive(False)
+  img, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_points_removed_mat_display_color',
+      spp=64,
+      atol=0.05,
+      engine=engine,
+  )
+  assert img[16, 12, 0] > 3.0 * img[16, 12, 1]
+  assert img[16, 20, 2] > 3.0 * img[16, 20, 1]

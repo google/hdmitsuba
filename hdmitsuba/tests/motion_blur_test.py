@@ -181,7 +181,15 @@ def test_interactive_motion_updates():
   ).Set(2)
   _assert_hydra_equal_to_offline(stage, engine, 'test_updates_motion_samples')
 
-  # Adding another camera widens the scene motion interval.
+  # Adding another camera widens the scene motion interval (including Points).
+  points = UsdGeom.Points.Define(stage, '/root/Points')
+  points.CreatePointsAttr([(0.0, 0.0, 0.2)])
+  points.CreateWidthsAttr([0.5])
+  _set_keyframes(
+      stage, '/root/Points.xformOp:translate', (-0.8, 0.0, 0.0), (0.8, 0.0, 0.0)
+  )
+  _set_shutter(stage, (0.0, 0.0))
+  engine.render(time_code=_TIME)
   _set_shutter(stage, (0.0, 0.5))
   camera_2 = UsdGeom.Camera.Define(stage, '/camera2')
   _set_shutter(stage, (-1.0, 0.5), '/camera2')
