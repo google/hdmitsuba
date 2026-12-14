@@ -21,16 +21,21 @@
 #include <pxr/base/gf/vec3i.h>
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/base/tf/stringUtils.h>
+#include <pxr/base/vt/value.h>
 #include <pxr/imaging/hd/renderBuffer.h>
 #include <pxr/imaging/hd/types.h>
+#include <pxr/imaging/hgi/enums.h>
+#include <pxr/imaging/hgi/hgi.h>
+#include <pxr/imaging/hgi/texture.h>
+#include <pxr/imaging/hgi/types.h>
 #include <pxr/pxr.h>
 
 #include "hdmitsuba/debug_codes.h"
 
 PXR_NAMESPACE_OPEN_SCOPE
 
-HdMitsubaRenderBuffer::HdMitsubaRenderBuffer(const SdfPath& id)
-    : HdRenderBuffer(id) {}
+HdMitsubaRenderBuffer::HdMitsubaRenderBuffer(const SdfPath& id, Hgi* hgi)
+    : HdRenderBuffer(id), hgi_(hgi) {}
 
 HdMitsubaRenderBuffer::~HdMitsubaRenderBuffer() { _Deallocate(); }
 
@@ -69,11 +74,13 @@ bool HdMitsubaRenderBuffer::Allocate(const GfVec3i& dimensions, HdFormat format,
   // thread).
   host_buffer_.clear();
   shared_valid_ = false;
+  texture_valid_ = false;
   return true;
 }
 
 void* HdMitsubaRenderBuffer::PrepareHostBuffer(bool zero_fill) {
   FreeSharedBuffer();
+  texture_valid_ = false;
   if (byte_size_ == 0) {
     return nullptr;
   }
@@ -130,6 +137,52 @@ void HdMitsubaRenderBuffer::Resolve() {
 
 bool HdMitsubaRenderBuffer::IsConverged() const { return converged_; }
 
+VtValue HdMitsubaRenderBuffer::GetResource(bool /*multiSampled*/) const {
+  if (hgi_ == nullptr) {
+    return VtValue();
+  }
+  texture_requested_ = true;
+  return texture_valid_ ? VtValue(texture_) : VtValue();
+}
+
+HgiTextureHandle HdMitsubaRenderBuffer::PrepareTexture() {
+  const HgiFormat format = format_ == HdFormatFloat32Vec4 ? HgiFormatFloat32Vec4
+                           : format_ == HdFormatFloat16Vec4
+                               ? HgiFormatFloat16Vec4
+                               : HgiFormatInvalid;
+  if (hgi_ == nullptr || !texture_requested_ || width_ == 0 || height_ == 0 ||
+      format == HgiFormatInvalid) {
+    DestroyTexture();
+    return {};
+  }
+  const GfVec3i dimensions(width_, height_, 1);
+  if (!texture_ || texture_->GetDescriptor().format != format ||
+      texture_->GetDescriptor().dimensions != dimensions) {
+    DestroyTexture();
+    TF_DEBUG(HDMITSUBA_LIFECYCLE)
+        .Msg("Creating Hgi texture for render buffer %s\n", GetId().GetText());
+    HgiTextureDesc desc;
+    desc.debugName = GetId().GetString();
+    desc.usage = HgiTextureUsageBitsColorTarget | HgiTextureUsageBitsShaderRead;
+    desc.format = format;
+    desc.dimensions = dimensions;
+    texture_ = hgi_->CreateTexture(desc);
+    if (!texture_ || texture_->GetRawResource() == 0) {
+      DestroyTexture();
+      return {};
+    }
+  }
+  texture_valid_ = false;
+  return texture_;
+}
+
+void HdMitsubaRenderBuffer::DestroyTexture() {
+  if (texture_) {
+    hgi_->DestroyTexture(&texture_);
+  }
+  texture_valid_ = false;
+}
+
 void HdMitsubaRenderBuffer::FreeSharedBuffer(bool flush) {
   if (shared_ptr_ != nullptr) {
     if (jit_has_backend(shared_backend_)) {
@@ -164,6 +217,7 @@ void HdMitsubaRenderBuffer::FreeSharedBuffer(bool flush) {
 
 void HdMitsubaRenderBuffer::_Deallocate() {
   FreeSharedBuffer();
+  DestroyTexture();
   host_buffer_.clear();
   host_buffer_.shrink_to_fit();
   width_ = 0;

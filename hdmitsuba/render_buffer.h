@@ -21,16 +21,20 @@
 
 #include <drjit-core/jit.h>
 #include <pxr/base/gf/declare.h>
+#include <pxr/base/vt/value.h>
 #include <pxr/imaging/hd/renderBuffer.h>
 #include <pxr/imaging/hd/types.h>
+#include <pxr/imaging/hgi/texture.h>
 #include <pxr/pxr.h>
 #include <pxr/usd/sdf/path.h>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
+class Hgi;
+
 class HdMitsubaRenderBuffer final : public HdRenderBuffer {
  public:
-  explicit HdMitsubaRenderBuffer(const SdfPath& id);
+  explicit HdMitsubaRenderBuffer(const SdfPath& id, Hgi* hgi = nullptr);
   ~HdMitsubaRenderBuffer() override;
 
   bool Allocate(const GfVec3i& dimensions, HdFormat format,
@@ -57,12 +61,33 @@ class HdMitsubaRenderBuffer final : public HdRenderBuffer {
   void* PrepareHostBuffer(bool zero_fill);
   void* PrepareSharedBuffer(JitBackend backend);
 
+  // Returns the Hgi texture holding the last rendered pixels, if any, which
+  // hosts (e.g. `HdxAovInputTask`) use instead of mapping and re-uploading the
+  // buffer. A texture is only written once a host has asked for one.
+  VtValue GetResource(bool multiSampled) const override;
+
+  // Returns the texture to copy this frame's pixels into, (re)created to match
+  // the buffer, or a null handle if no Hgi driver is attached, no host asked
+  // for a texture, or the buffer format has no texture equivalent. Callers must
+  // call `MarkTextureValid()` after copying pixels into the returned texture.
+  HgiTextureHandle PrepareTexture();
+  void MarkTextureValid() { texture_valid_ = true; }
+  Hgi* GetHgi() const { return hgi_; }
+  // Returns the valid Dr.Jit Metal shared pixel buffer, or `nullptr` if the
+  // current pixels live on another backend or are invalid.
+  const void* GetMetalPixels() const {
+    return shared_valid_ && shared_backend_ == JitBackend::Metal ? shared_ptr_
+                                                                 : nullptr;
+  }
+
  protected:
   void _Deallocate() override;
 
  private:
   void FreeSharedBuffer(bool flush = true);
+  void DestroyTexture();
 
+  Hgi* hgi_ = nullptr;
   unsigned int width_ = 0;
   unsigned int height_ = 0;
   HdFormat format_ = HdFormatInvalid;
@@ -74,6 +99,9 @@ class HdMitsubaRenderBuffer final : public HdRenderBuffer {
   JitBackend shared_backend_ = JitBackend::None;
   size_t shared_size_ = 0;
   bool shared_valid_ = false;
+  HgiTextureHandle texture_;
+  bool texture_valid_ = false;
+  mutable bool texture_requested_ = false;
 };
 
 PXR_NAMESPACE_CLOSE_SCOPE

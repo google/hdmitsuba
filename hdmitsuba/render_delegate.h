@@ -64,6 +64,7 @@ struct MitsubaAovSpec {
 
 const MitsubaAovSpec* FindMitsubaAovSpec(const TfToken& name);
 
+class Hgi;
 class HdMitsubaRenderParam;
 class SceneManager;
 
@@ -87,6 +88,10 @@ class HdMitsubaRenderDelegate final : public HdRenderDelegate {
 
   HdBprim* CreateBprim(const TfToken& typeId, const SdfPath& bprimId) override;
   void DestroyBprim(HdBprim* bPrim) override;
+
+  // Captures the host's Hgi, into whose textures render buffers are copied on
+  // the GPU (see `HdMitsubaRenderBuffer::GetResource`).
+  void SetDrivers(const HdDriverVector& drivers) override;
 
   HdRenderPassSharedPtr CreateRenderPass(
       HdRenderIndex* index, const HdRprimCollection& collection) override;
@@ -143,6 +148,7 @@ class HdMitsubaRenderDelegate final : public HdRenderDelegate {
 
   std::shared_ptr<SceneManager> scene_impl_;
   std::unique_ptr<HdMitsubaRenderParam> render_param_;
+  Hgi* hgi_ = nullptr;
   std::string current_variant_;
   unsigned int last_settings_version_ = 0;
   // The path and settings last synced from the active render settings prim.

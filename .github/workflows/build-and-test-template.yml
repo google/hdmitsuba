@@ -220,7 +220,7 @@ jobs:
 
     - name: Check C++ Formatting
       run: |
-        git ls-files '*.cc' '*.h' | xargs clang-format --dry-run --Werror
+        git ls-files '*.cc' '*.h' '*.mm' | xargs clang-format --dry-run --Werror
 
     - name: Upload macOS Crash Reports
       if: failure() && runner.os == 'macOS'

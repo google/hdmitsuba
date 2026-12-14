@@ -12,8 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-cmake_minimum_required(VERSION 3.15)
+cmake_minimum_required(VERSION 3.16)
 project(hdmitsuba VERSION 0.1.0 LANGUAGES CXX)
+if(APPLE)
+  # Metal interop between Dr.Jit and Hgi (hdmitsuba/metal_interop.mm).
+  enable_language(OBJCXX)
+  set(CMAKE_OBJCXX_STANDARD 17)
+  set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+endif()
 
 # Suppress FetchContent timestamp warning on CMake >= 3.24
 if(POLICY CMP0135)

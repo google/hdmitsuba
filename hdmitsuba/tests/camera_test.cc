@@ -14,12 +14,14 @@
 
 #include "hdmitsuba/camera.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <iterator>
 #include <memory>
+#include <numeric>
 #include <tuple>
 #include <vector>
 
@@ -41,10 +43,17 @@
 #include <pxr/imaging/hd/aov.h>
 #include <pxr/imaging/hd/camera.h>
 #include <pxr/imaging/hd/changeTracker.h>
+#include <pxr/imaging/hd/driver.h>
 #include <pxr/imaging/hd/renderPassState.h>
 #include <pxr/imaging/hd/rprimCollection.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/imaging/hd/types.h>
+#include <pxr/imaging/hgi/blitCmds.h>
+#include <pxr/imaging/hgi/blitCmdsOps.h>
+#include <pxr/imaging/hgi/enums.h>
+#include <pxr/imaging/hgi/hgi.h>
+#include <pxr/imaging/hgi/texture.h>
+#include <pxr/imaging/hgi/tokens.h>
 #include <pxr/pxr.h>
 #include <pxr/usd/sdf/path.h>
 #include <pxr/usd/usd/common.h>
@@ -56,6 +65,7 @@
 
 #include "hdmitsuba/framebuffer.h"
 #include "hdmitsuba/mesh.h"
+#include "hdmitsuba/metal_interop.h"
 #include "hdmitsuba/render_buffer.h"
 #include "hdmitsuba/render_delegate.h"
 #include "hdmitsuba/render_pass.h"
@@ -286,6 +296,117 @@ TEST(FramebufferCopyTest, Float16CropAndErrorSafety) {
   EXPECT_FALSE(mark.IsClean());
   mark.Clear();
 }
+
+#if defined(__APPLE__)
+TEST(FramebufferCopyTest, MetalCopiesIntoRequestedHgiTexture) {
+  jit_init(1u << static_cast<uint32_t>(JitBackend::Metal));
+  HgiUniquePtr hgi = Hgi::CreatePlatformDefaultHgi();
+  if (!jit_has_backend(JitBackend::Metal) || !SharesMetalDevice(hgi.get())) {
+    GTEST_SKIP() << "Requires a Metal device shared by Dr.Jit and Hgi.";
+  }
+  using Float = drjit::MetalArray<float>;
+
+  // Exercise SetDrivers() -> CreateBprim() plumbing.
+  HdMitsubaRenderDelegate delegate;
+  HdDriver hgi_driver{HgiTokens->renderDriver, VtValue(hgi.get())};
+  delegate.SetDrivers({&hgi_driver});
+  auto* buf = static_cast<HdMitsubaRenderBuffer*>(
+      delegate.CreateBprim(HdPrimTypeTokens->renderBuffer, SdfPath("/color")));
+  ASSERT_NE(buf, nullptr);
+  EXPECT_EQ(buf->GetHgi(), hgi.get());
+  ASSERT_TRUE(buf->Allocate(GfVec3i(3, 2, 1), HdFormatFloat32Vec4, false));
+
+  auto read_texture = [&](HgiTextureHandle tex, void* dst, size_t byte_size) {
+    HgiTextureGpuToCpuOp op;
+    op.gpuSourceTexture = tex;
+    op.cpuDestinationBuffer = dst;
+    op.destinationBufferByteSize = byte_size;
+    HgiBlitCmdsUniquePtr blit = hgi->CreateBlitCmds();
+    blit->CopyTextureGpuToCpu(op);
+    hgi->SubmitCmds(blit.get(), HgiSubmitWaitTypeWaitUntilCompleted);
+  };
+
+  // 2 rows x 3 cols x 4 channels (exercises width > 1 sourceBytesPerRow).
+  std::array<float, 24> src;
+  std::iota(src.begin(), src.end(), 1.0f);
+  const std::array<size_t, 3> shape = {2, 3, 4};
+  const drjit::Tensor<Float> tensor(drjit::load<Float>(src.data(), src.size()),
+                                    3, shape.data());
+
+  // First frame before any GetResource() call: no texture yet.
+  PerformBatchedCopy<Float>(tensor, {{buf, 0, 4}});
+  EXPECT_TRUE(buf->GetResource(false).IsEmpty());
+
+  // Second frame writes the requested Hgi texture.
+  PerformBatchedCopy<Float>(tensor, {{buf, 0, 4}});
+  const VtValue resource = buf->GetResource(false);
+  ASSERT_TRUE(resource.IsHolding<HgiTextureHandle>());
+  HgiTextureHandle tex = resource.UncheckedGet<HgiTextureHandle>();
+
+  std::array<float, 24> pixels{};
+  read_texture(tex, pixels.data(), sizeof(pixels));
+  // Rows are stored bottom-up, preserving horizontal order within each row.
+  std::array<float, 24> expected;
+  std::copy(src.begin() + 12, src.end(), expected.begin());
+  std::copy(src.begin(), src.begin() + 12, expected.begin() + 12);
+  EXPECT_EQ(pixels, expected);
+  const auto* mapped = static_cast<const float*>(buf->Map());
+  EXPECT_TRUE(std::equal(expected.begin(), expected.end(), mapped));
+  buf->Unmap();
+
+  // Simulate downstream Hdx task mutating the texture in-place; converged-frame
+  // SyncMetalHgiTextures restores the clean pixels from the shared buffer.
+  std::array<float, 24> dirty{};
+  dirty.fill(-99.0f);
+  {
+    HgiTextureCpuToGpuOp upload;
+    upload.cpuSourceBuffer = dirty.data();
+    upload.bufferByteSize = sizeof(dirty);
+    upload.gpuDestinationTexture = tex;
+    HgiBlitCmdsUniquePtr blit = hgi->CreateBlitCmds();
+    blit->CopyTextureCpuToGpu(upload);
+    hgi->SubmitCmds(blit.get(), HgiSubmitWaitTypeNoWait);
+  }
+  SyncMetalHgiTextures({buf});
+  pixels.fill(0.0f);
+  read_texture(tex, pixels.data(), sizeof(pixels));
+  EXPECT_EQ(pixels, expected);
+
+  // Resize + Float16Vec4 format transition recreates the texture.
+  ASSERT_TRUE(buf->Allocate(GfVec3i(2, 2, 1), HdFormatFloat16Vec4, false));
+  const std::array<float, 16> src16 = {
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+  };
+  const std::array<size_t, 3> shape16 = {2, 2, 4};
+  const drjit::Tensor<Float> tensor16(
+      drjit::load<Float>(src16.data(), src16.size()), 3, shape16.data());
+  PerformBatchedCopy<Float>(tensor16, {{buf, 0, 4}});
+  const VtValue res16 = buf->GetResource(false);
+  ASSERT_TRUE(res16.IsHolding<HgiTextureHandle>());
+  std::array<GfHalf, 16> half_pixels{};
+  read_texture(res16.UncheckedGet<HgiTextureHandle>(), half_pixels.data(),
+               sizeof(half_pixels));
+  const std::array<GfHalf, 16> expected16 = {
+      9, 10, 11, 12, 13, 14, 15, 16, 1, 2, 3, 4, 5, 6, 7, 8,
+  };
+  EXPECT_EQ(half_pixels, expected16);
+
+  // CPU fallback invalidates the Hgi texture.
+  buf->PrepareHostBuffer(/*zero_fill=*/true);
+  EXPECT_TRUE(buf->GetResource(false).IsEmpty());
+
+  // Unsupported non-RGBA format destroys the texture and returns empty.
+  ASSERT_TRUE(buf->Allocate(GfVec3i(2, 2, 1), HdFormatFloat32Vec3, false));
+  const std::array<float, 12> src_rgb = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  const std::array<size_t, 3> shape_rgb = {2, 2, 3};
+  const drjit::Tensor<Float> tensor_rgb(
+      drjit::load<Float>(src_rgb.data(), src_rgb.size()), 3, shape_rgb.data());
+  PerformBatchedCopy<Float>(tensor_rgb, {{buf, 0, 3}});
+  EXPECT_TRUE(buf->GetResource(false).IsEmpty());
+
+  delegate.DestroyBprim(buf);
+}
+#endif
 
 TEST(HdMitsubaRenderDelegateTest, ExposesRenderSettingDefaults) {
   HdMitsubaRenderDelegate delegate;

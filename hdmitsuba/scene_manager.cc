@@ -30,6 +30,7 @@
 #include <absl/container/btree_map.h>
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
+#include <absl/container/inlined_vector.h>
 #include <absl/strings/match.h>
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_join.h>
@@ -93,6 +94,7 @@
 #include "hdmitsuba/kernel_freezing.h"
 #include "hdmitsuba/mesh/displacement.h"
 #include "hdmitsuba/mesh/geometry_processor.h"
+#include "hdmitsuba/metal_interop.h"
 #include "hdmitsuba/plugin_builder.h"
 #include "hdmitsuba/prim_translator.h"
 #include "hdmitsuba/render_buffer.h"
@@ -1140,7 +1142,27 @@ class SceneModel final : public SceneManager {
                pass_state.current_progressive_sample > 0) {
       display_result = average_accum();
     } else {
-      // Already converged, ensure buffers are marked as converged.
+      // Already converged, ensure buffers are marked as converged. Refresh any
+      // Metal Hgi textures from the clean shared buffers since downstream Hydra
+      // tasks (e.g. selection highlight, bounding boxes) may draw onto them.
+      if constexpr (dr::is_metal_v<Float>) {
+        absl::InlinedVector<HdMitsubaRenderBuffer*, 8> buffers;
+        for (HdMitsubaRenderBuffer* buf : pass_state.color_buffers) {
+          if (buf->GetHgi() != nullptr) {
+            buffers.push_back(buf);
+          }
+        }
+        for (const auto& req : pass_state.aov_requests) {
+          for (HdMitsubaRenderBuffer* buf : req.buffers) {
+            if (buf->GetHgi() != nullptr) {
+              buffers.push_back(buf);
+            }
+          }
+        }
+        if (!buffers.empty()) {
+          SyncMetalHgiTextures(buffers);
+        }
+      }
       set_converged(true);
       return;
     }

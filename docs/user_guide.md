@@ -146,6 +146,8 @@ Additionally, Mitsuba's native AOV names are also supported (e.g., `albedo`, `di
 
 Wrapping the configured integrator in Mitsuba's `aov` integrator is only supported for `SamplingIntegrator` plugins. For AOV-only renders (without a `color`/`raw` binding), both `hdMitsuba` and `usd_mitsuba` run Mitsuba's `aov` integrator directly without executing the configured color integrator. For color + AOV renders with non-`SamplingIntegrator` plugins (such as `ptracer` or custom integrators), both `hdMitsuba` and `usd_mitsuba` skip the `aov` wrapper; `hdMitsuba` passes through any requested standard AOVs emitted directly by the integrator using Mitsuba's standard channel names (e.g., `albedo.{R,G,B}`, `sh_normal.{X,Y,Z}`, `depth.T`, `uv.{U,V}`), and zero-fills any other requested AOV buffers with a one-time warning.
 
+On `metal_*` variants, hosts that display render buffers through `GetResource()` (e.g., `usdview`/`HdxAovInputTask`) with an `HgiMetal` render driver on Dr.Jit's GPU receive the RGBA (`float` or `half`) buffers as Metal textures copied on the GPU, instead of mapping and re-uploading them each frame. The first frame after a buffer is created still goes through `Map()`, and the CPU-readable buffer remains populated for `Map()` callers.
+
 ## 2. Render Settings Configuration
 
 You can configure the render delegate by authoring a `RenderSettings` prim inside your USD stage, or by passing settings programmatically. The most recent change to a setting applies, and settings passed programmatically (e.g., as overrides) take precedence over the values initially authored on the `RenderSettings` prim.

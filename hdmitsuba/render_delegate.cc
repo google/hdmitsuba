@@ -31,6 +31,7 @@
 #include <pxr/base/vt/value.h>
 #include <pxr/imaging/hd/aov.h>
 #include <pxr/imaging/hd/bprim.h>
+#include <pxr/imaging/hd/driver.h>
 #include <pxr/imaging/hd/extComputation.h>
 #include <pxr/imaging/hd/instancer.h>
 #include <pxr/imaging/hd/perfLog.h>
@@ -41,6 +42,8 @@
 #include <pxr/imaging/hd/sprim.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/imaging/hd/types.h>
+#include <pxr/imaging/hgi/hgi.h>
+#include <pxr/imaging/hgi/tokens.h>
 #include <pxr/pxr.h>
 #include <pxr/usd/sdf/path.h>
 
@@ -199,7 +202,7 @@ HdBprim* HdMitsubaRenderDelegate::CreateBprim(const TfToken& typeId,
   TF_DEBUG(HDMITSUBA_LIFECYCLE)
       .Msg("CreateBprim: %s %s\n", bprimId.GetText(), typeId.GetText());
   if (typeId == HdPrimTypeTokens->renderBuffer) {
-    return new HdMitsubaRenderBuffer(bprimId);
+    return new HdMitsubaRenderBuffer(bprimId, hgi_);
   } else if (typeId == HdPrimTypeTokens->renderSettings) {
     return new HdMitsubaRenderSettings(bprimId, this);
   }
@@ -207,6 +210,16 @@ HdBprim* HdMitsubaRenderDelegate::CreateBprim(const TfToken& typeId,
 }
 
 void HdMitsubaRenderDelegate::DestroyBprim(HdBprim* bPrim) { delete bPrim; }
+
+void HdMitsubaRenderDelegate::SetDrivers(const HdDriverVector& drivers) {
+  hgi_ = nullptr;
+  for (const HdDriver* driver : drivers) {
+    if (driver->name == HgiTokens->renderDriver &&
+        driver->driver.IsHolding<Hgi*>()) {
+      hgi_ = driver->driver.UncheckedGet<Hgi*>();
+    }
+  }
+}
 
 HdRenderPassSharedPtr HdMitsubaRenderDelegate::CreateRenderPass(
     HdRenderIndex* index, const HdRprimCollection& collection) {
@@ -239,7 +252,7 @@ HdBprim* HdMitsubaRenderDelegate::CreateFallbackBprim(const TfToken& typeId) {
   TF_DEBUG(HDMITSUBA_LIFECYCLE)
       .Msg("CreateFallbackBprim: %s\n", typeId.GetText());
   if (typeId == HdPrimTypeTokens->renderBuffer) {
-    return new HdMitsubaRenderBuffer(SdfPath());
+    return new HdMitsubaRenderBuffer(SdfPath(), hgi_);
   }
   return nullptr;
 }

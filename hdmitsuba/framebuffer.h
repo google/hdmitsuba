@@ -24,6 +24,7 @@
 #include <variant>
 #include <vector>
 
+#include <absl/container/inlined_vector.h>
 #include <drjit-core/jit.h>
 #include <drjit/array.h>
 #include <drjit/array_router.h>
@@ -35,6 +36,7 @@
 #include <pxr/imaging/hd/types.h>
 #include <pxr/pxr.h>
 
+#include "hdmitsuba/metal_interop.h"
 #include "hdmitsuba/render_buffer.h"
 
 PXR_NAMESPACE_OPEN_SCOPE
@@ -443,7 +445,9 @@ void PerformBatchedCopy(
 
     // Copy exact byte counts asynchronously directly into each render buffer's
     // CPU-readable shared allocation (avoiding power-of-2 over-copy in
-    // dr::migrate and the extra CPU memcpy).
+    // dr::migrate and the extra CPU memcpy). On Metal, after synchronizing
+    // Dr.Jit, also blit them into any requested Hgi textures on HgiMetal's own
+    // queue so hosts display them without a CPU upload.
     constexpr JitBackend kBackend = dr::backend_v<Float>;
     for (const auto& output : device_outputs) {
       void* dst_ptr = output.buffer->PrepareSharedBuffer(kBackend);
@@ -456,6 +460,17 @@ void PerformBatchedCopy(
           output.array);
     }
     dr::sync_thread();
+    if constexpr (dr::is_metal_v<Float>) {
+      absl::InlinedVector<HdMitsubaRenderBuffer*, 8> metal_buffers;
+      for (const auto& output : device_outputs) {
+        if (output.buffer->GetHgi() != nullptr) {
+          metal_buffers.push_back(output.buffer);
+        }
+      }
+      if (!metal_buffers.empty()) {
+        SyncMetalHgiTextures(metal_buffers);
+      }
+    }
   } else {
     if constexpr (dr::is_jit_v<Float>) {
       dr::schedule(tensor.array());

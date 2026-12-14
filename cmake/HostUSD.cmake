@@ -16,8 +16,11 @@
 include_guard()
 
 set(HDMITSUBA_USD_LIBS
-  ar arch cameraUtil gf hd hdsi hdx hio pxOsd sdf sdr tf trace
+  ar arch cameraUtil gf hd hdsi hdx hgi hio pxOsd sdf sdr tf trace
   usd usdGeom usdImaging usdLux usdRender usdShade usdSkel usdVol vt)
+if(APPLE)
+  list(APPEND HDMITSUBA_USD_LIBS hgiMetal)
+endif()
 
 macro(hdmitsuba_parse_pxr_version pxr_h_path)
   file(READ "${pxr_h_path}" _pxr_h)

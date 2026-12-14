@@ -80,6 +80,7 @@ target_link_libraries(hdMitsuba
     absl::flat_hash_set
     absl::inlined_vector
     absl::node_hash_map
+    absl::span
     absl::strings
     absl::time
     ar
@@ -88,6 +89,7 @@ target_link_libraries(hdMitsuba
     hd
     hdsi
     hdx
+    hgi
     pxOsd
     sdf
     tf
@@ -130,6 +132,11 @@ endif()
 # We need -rdynamic for mitsuba plugins to resolve symbols from the host binary
 if(NOT MSVC)
   target_link_options(hdMitsuba PRIVATE "-rdynamic")
+endif()
+
+if(APPLE)
+  target_sources(hdMitsuba PRIVATE metal_interop.mm)
+  target_link_libraries(hdMitsuba PRIVATE hgiMetal "-framework Metal")
 endif()
 set_target_properties(hdMitsuba PROPERTIES
   INSTALL_RPATH "${PLATFORM_ORIGIN}/../../lib"
