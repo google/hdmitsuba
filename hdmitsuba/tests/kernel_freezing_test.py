@@ -21,6 +21,7 @@ from collections.abc import Callable
 import drjit as dr
 import mitsuba as mi
 import numpy as np
+from pxr import Gf
 from pxr import Sdf
 from pxr import Usd
 from pxr import UsdGeom
@@ -400,6 +401,16 @@ def test_kernel_freezing_camera_fast_path() -> None:
     # Simultaneous transform and intrinsic update.
     translate_op.Set((1.5, 2.0, 5.0))
     focal_length.Set(60.0)
+    frames.append(render(expect_replay=True))
+    # Clipping-plane updates (`near_clip`/`far_clip` are host scalars baked into
+    # frozen kernels) must re-record rather than replay stale clip distances.
+    clipping_range = camera.GetClippingRangeAttr()
+    clipping_range.Set(Gf.Vec2f(5.0, 100.0))
+    frames.append(render())
+    clipping_range.Set(Gf.Vec2f(0.1, 5.0))
+    frames.append(render())
+    # Returning to a previously recorded clip range reuses its cached kernel.
+    clipping_range.Set(Gf.Vec2f(5.0, 100.0))
     frames.append(render(expect_replay=True))
     return frames
 
