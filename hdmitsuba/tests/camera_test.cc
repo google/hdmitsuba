@@ -222,32 +222,57 @@ TEST(FramebufferCopyTest, UpscalingNearestNeighbor) {
 
 template <typename Float, typename TensorFloat>
 void VerifyBatchedFloat16AndErrors() {
-  const std::array<float, 6> src = {-0.25f, 0.5f, 1.5f, 0.0f, 0.25f, 1.0f};
-  const std::array<size_t, 3> shape = {2, 1, 3};
+  // 2 rows x 3 cols x 3 channels (exercises width > 1 row-stride in flat_copy).
+  const std::array<float, 18> src = {
+      -0.25f, 0.5f,  1.5f, 1.0f,  2.0f,  3.0f, 4.0f, 5.0f, 6.0f,
+      0.0f,   0.25f, 1.0f, -1.0f, -0.5f, 0.0f, 7.0f, 8.0f, 9.0f,
+  };
+  const std::array<size_t, 3> shape = {2, 3, 3};
   drjit::Tensor<TensorFloat> tensor(
       drjit::load<TensorFloat>(src.data(), src.size()), 3, shape.data());
 
   HdMitsubaRenderBuffer f16(SdfPath("/f16"));
+  HdMitsubaRenderBuffer f16_rgb(SdfPath("/f16_rgb"));
+  HdMitsubaRenderBuffer f32_rgb(SdfPath("/f32_rgb"));
   HdMitsubaRenderBuffer bad_size(SdfPath("/bad_size"));
   HdMitsubaRenderBuffer bad_fmt(SdfPath("/bad_fmt"));
   HdMitsubaRenderBuffer bad_int(SdfPath("/bad_int"));
-  ASSERT_TRUE(f16.Allocate(GfVec3i(1, 2, 1), HdFormatFloat16Vec4, false));
-  ASSERT_TRUE(bad_size.Allocate(GfVec3i(3, 3, 1), HdFormatFloat16Vec3, false));
-  ASSERT_TRUE(bad_fmt.Allocate(GfVec3i(1, 2, 1), HdFormatUNorm8Vec4, false));
-  ASSERT_TRUE(bad_int.Allocate(GfVec3i(1, 2, 1), HdFormatInt32Vec4, false));
+  ASSERT_TRUE(f16.Allocate(GfVec3i(3, 2, 1), HdFormatFloat16Vec4, false));
+  ASSERT_TRUE(f16_rgb.Allocate(GfVec3i(3, 2, 1), HdFormatFloat16Vec3, false));
+  ASSERT_TRUE(f32_rgb.Allocate(GfVec3i(3, 2, 1), HdFormatFloat32Vec3, false));
+  ASSERT_TRUE(bad_size.Allocate(GfVec3i(4, 3, 1), HdFormatFloat16Vec3, false));
+  ASSERT_TRUE(bad_fmt.Allocate(GfVec3i(3, 2, 1), HdFormatUNorm8Vec4, false));
+  ASSERT_TRUE(bad_int.Allocate(GfVec3i(3, 2, 1), HdFormatInt32Vec4, false));
 
   TfErrorMark mark;
-  PerformBatchedCopy<Float>(
-      tensor,
-      {{&f16, 0, 3}, {&bad_size, 0, 3}, {&bad_fmt, 0, 3}, {&bad_int, 0, 3}});
+  PerformBatchedCopy<Float>(tensor, {{&f16, 0, 3},
+                                     {&f16_rgb, 0, 3},
+                                     {&f32_rgb, 0, 3},
+                                     {&bad_size, 0, 3},
+                                     {&bad_fmt, 0, 3},
+                                     {&bad_int, 0, 3}});
   EXPECT_EQ(std::distance(mark.begin(), mark.end()), 3);
   mark.Clear();
 
   const auto* fh = static_cast<const GfHalf*>(f16.Map());
-  EXPECT_EQ(
-      (std::vector<GfHalf>(fh, fh + 8)),
-      (std::vector<GfHalf>{0.0f, 0.25f, 1.0f, 1.0f, -0.25f, 0.5f, 1.5f, 1.0f}));
+  EXPECT_EQ((std::vector<GfHalf>(fh, fh + 24)),
+            (std::vector<GfHalf>{
+                0.0f, 0.25f, 1.0f, 1.0f, -1.0f,  -0.5f, 0.0f, 1.0f,
+                7.0f, 8.0f,  9.0f, 1.0f, -0.25f, 0.5f,  1.5f, 1.0f,
+                1.0f, 2.0f,  3.0f, 1.0f, 4.0f,   5.0f,  6.0f, 1.0f,
+            }));
   f16.Unmap();
+  const std::vector<float> expected_f32 = {
+      0.0f,   0.25f, 1.0f, -1.0f, -0.5f, 0.0f, 7.0f, 8.0f, 9.0f,
+      -0.25f, 0.5f,  1.5f, 1.0f,  2.0f,  3.0f, 4.0f, 5.0f, 6.0f,
+  };
+  const auto* rgb = static_cast<const GfHalf*>(f16_rgb.Map());
+  EXPECT_EQ(std::vector<GfHalf>(rgb, rgb + 18),
+            std::vector<GfHalf>(expected_f32.begin(), expected_f32.end()));
+  f16_rgb.Unmap();
+  const auto* rgb32 = static_cast<const float*>(f32_rgb.Map());
+  EXPECT_EQ(std::vector<float>(rgb32, rgb32 + 18), expected_f32);
+  f32_rgb.Unmap();
 }
 
 TEST(FramebufferCopyTest, Float16CropAndErrorSafety) {
