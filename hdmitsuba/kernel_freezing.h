@@ -391,6 +391,14 @@ JitInputs GatherAllJitInputs(mitsuba::Scene<Float, Spectrum>* scene,
 
     dr::traverse_fn(scene, &payload, visitor);
     dr::traverse_fn(sensor, &payload, visitor);
+    if (const auto* proj =
+            dynamic_cast<const mitsuba::ProjectiveCamera<Float, Spectrum>*>(
+                sensor)) {
+      // `ProjectiveCamera` stores `m_near_clip`/`m_far_clip` as host scalars
+      // outside `MI_TRAVERSE_CB`, so frozen kernels bake them as constants.
+      inputs.Append(proj->near_clip());
+      inputs.Append(proj->far_clip());
+    }
     dr::traverse_fn(integrator, &payload, visitor);
     if constexpr (mitsuba::is_spectral_v<Spectrum>) {
       using Float32 = dr::float32_array_t<Float>;
