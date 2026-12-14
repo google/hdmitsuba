@@ -576,6 +576,11 @@ def test_invalid_topology(subdivision_level: int):
   assert _render_aovs(stage)['depth'][_HALF, _HALF] == 0.0
   mesh.GetPointsAttr().Set(points)
   assert _render_aovs(stage)['depth'][_HALF, _HALF] > 0.0
+  # Invalid OpenSubdiv topologies (e.g., loop on quads) fall back cleanly.
+  if subdivision_level > 0:
+    mesh.GetSubdivisionSchemeAttr().Set(UsdGeom.Tokens.loop)
+    assert _render_aovs(stage)['depth'][_HALF, _HALF] > 0.0
+    mesh.GetSubdivisionSchemeAttr().Set(UsdGeom.Tokens.catmullClark)
   # Face vertex counts not summing to the number of face vertex indices.
   mesh.GetFaceVertexCountsAttr().Set([4, 4, 4])
   assert _render_aovs(stage)['depth'][_HALF, _HALF] == 0.0
@@ -605,18 +610,40 @@ def test_huge_face_vertex_index_with_face_varying_primvar():
     [UsdGeom.Tokens.uniform, UsdGeom.Tokens.vertex, UsdGeom.Tokens.faceVarying],
 )
 def test_truncated_primvar(interpolation: str, subdivision_level: int):
-  """Primvars with too few values are ignored."""
+  """Primvars with too few values are ignored, and applied once fixed."""
   stage = _create_stage()
   mesh = _create_grid(stage, resolution=4, subdivision_level=subdivision_level)
-  without_st = _render_aovs(stage)
-  _set_primvar(
+  pv = _set_primvar(
       mesh,
       'st',
       Sdf.ValueTypeNames.TexCoord2fArray,
       interpolation,
       [(0.5,) * 2],
   )
-  _assert_all_aovs_close(_render_aovs(stage), without_st)
+  truncated = _render_aovs(stage)
+  assert not np.allclose(truncated['uv'], (0.5, 0.5))
+
+  # Fixing the truncated `st` primvar in-place must rebuild the mesh with UVs,
+  # and truncating it again must drop them again.
+  expected_count = {
+      UsdGeom.Tokens.uniform: len(mesh.GetFaceVertexCountsAttr().Get()),
+      UsdGeom.Tokens.vertex: len(mesh.GetPointsAttr().Get()),
+      UsdGeom.Tokens.faceVarying: len(mesh.GetFaceVertexIndicesAttr().Get()),
+  }[interpolation]
+  pv.Set([(0.25, 0.75)] * expected_count)
+  _assert_close(_render_aovs(stage)['uv'], (0.25, 0.25))
+
+  # Temporarily adding an unused point (making vertex `st` truncated) and
+  # removing it again must not permanently lose the cached `st` primvar.
+  if interpolation == UsdGeom.Tokens.vertex and subdivision_level == 0:
+    points = mesh.GetPointsAttr().Get()
+    mesh.GetPointsAttr().Set(list(points) + [(0.0, 0.0, 0.0)])
+    _assert_all_aovs_close(_render_aovs(stage), truncated)
+    mesh.GetPointsAttr().Set(points)
+    _assert_close(_render_aovs(stage)['uv'], (0.25, 0.25))
+
+  pv.Set([(0.5,) * 2])
+  _assert_all_aovs_close(_render_aovs(stage), truncated)
 
 
 @pytest.mark.parametrize(
