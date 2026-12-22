@@ -142,7 +142,9 @@ void HdMitsubaCamera::Sync(HdSceneDelegate* sceneDelegate,
   if (need_sensor_spec) {
     PluginSpecNode parsed_spec = ParsePluginSpec(
         GetMitsubaDataSource(prim_source), kMitsubaSensorNamespace,
-        aperture_radius > 0.0f ? "thinlens" : "perspective");
+        GetProjection() == HdCamera::Orthographic
+            ? "orthographic"
+            : (aperture_radius > 0.0f ? "thinlens" : "perspective"));
     StripUnsupportedTransformKeys(&parsed_spec, GetId());
     std::optional<SdfPath> parsed_target_shape_id =
         ExtractTargetShapeId(&parsed_spec, GetId());
@@ -162,6 +164,19 @@ void HdMitsubaCamera::Sync(HdSceneDelegate* sceneDelegate,
   CameraSpec spec;
   spec.id = GetId();
   spec.transform = transform_;
+  if (sensor_spec_.plugin_type == "orthographic") {
+    // Mitsuba's orthographic sensor spans [-1, 1] horizontally (+X left), so
+    // the USD aperture and its offsets are encoded in `to_world`.
+    using ScalarVector3f = mitsuba::Vector<float, 3>;
+    float half_width = 0.5f * _horizontalAperture;
+    ScalarAffineTransform4f aperture =
+        ScalarAffineTransform4f::translate(ScalarVector3f(
+            -_horizontalApertureOffset, _verticalApertureOffset, 0.0f)) *
+        ScalarAffineTransform4f::scale(
+            ScalarVector3f(half_width, half_width, 1.0f));
+    spec.transform = transform_.Map(
+        [&](const ScalarAffineTransform4f& m) { return m * aperture; });
+  }
   spec.shutter = shutter;
   spec.sensor_spec = sensor_spec_;
   spec.fov = GetHorizontalFieldOfView();
@@ -175,7 +190,8 @@ void HdMitsubaCamera::Sync(HdSceneDelegate* sceneDelegate,
   spec.target_shape_id = target_shape_id_;
   spec.film_crop = film_crop_;
 
-  bool has_usd_dof = aperture_radius > 0.0f;
+  bool has_usd_dof =
+      aperture_radius > 0.0f && sensor_spec_.plugin_type == "thinlens";
   spec.needs_rebuild =
       !is_instantiated_ || sensor_spec_changed || has_usd_dof != has_usd_dof_ ||
       transform_.IsAnimated() != was_animated || shutter != shutter_;

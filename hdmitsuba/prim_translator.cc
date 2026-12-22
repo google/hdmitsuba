@@ -1562,7 +1562,10 @@ MI_VARIANT bool PrimTranslator<Float, Spectrum>::UpdateSensorInPlace(
   }
 
   const bool traverse_transform = update_transform && !fast_scalar_transform;
-  const bool update_params = spec.params_dirty && is_projective;
+  // `OrthographicCamera` caches a pixel width that depends on `to_world`.
+  const bool update_params =
+      is_projective && (spec.params_dirty ||
+                        (update_transform && sensor_type == "orthographic"));
   if (!traverse_transform && !update_params) {
     return true;
   }
@@ -1584,8 +1587,8 @@ MI_VARIANT bool PrimTranslator<Float, Spectrum>::UpdateSensorInPlace(
     auto update_clip = [&](const char* key, ScalarFloat value) {
       if (!spec.sensor_spec.HasProperty(key)) {
         cb.set<ScalarFloat>(key, value);
-        changed_keys.push_back(key);
       }
+      changed_keys.push_back(key);
     };
     update_clip("near_clip", spec.near_clip);
     update_clip("far_clip", spec.far_clip);

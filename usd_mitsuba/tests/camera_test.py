@@ -359,3 +359,123 @@ def test_ndc_crop_uses_overridden_film_resolution():
       "crop_height": 20,
   }
   assert mi.load_dict(cropped_dict) is not None
+
+
+def _define_ortho_camera(
+    horizontal_aperture: float,
+    vertical_aperture: float | None = None,
+    offset: tuple[float, float] = (0.0, 0.0),
+    clipping_range: Gf.Vec2f | None = None,
+) -> tuple[Usd.Stage, UsdGeom.Camera]:
+  stage = Usd.Stage.CreateInMemory()
+  usd_cam = UsdGeom.Camera.Define(stage, "/World/OrthoCam")
+  usd_cam.GetProjectionAttr().Set(UsdGeom.Tokens.orthographic)
+  usd_cam.GetHorizontalApertureAttr().Set(horizontal_aperture)
+  if vertical_aperture is not None:
+    usd_cam.GetVerticalApertureAttr().Set(vertical_aperture)
+  usd_cam.GetHorizontalApertureOffsetAttr().Set(offset[0])
+  usd_cam.GetVerticalApertureOffsetAttr().Set(offset[1])
+  if clipping_range is not None:
+    usd_cam.GetClippingRangeAttr().Set(clipping_range)
+  return stage, usd_cam
+
+
+@pytest.mark.parametrize("use_mitsuba_override", [False, True])
+def test_orthographic_width_and_override(use_mitsuba_override: bool):
+  """Verifies ortho aperture scaling and `mitsuba:sensor:type` precedence."""
+  _stage, usd_cam = _define_ortho_camera(
+      horizontal_aperture=2.6,  # 0.26 scene units wide (half_width = 0.13)
+      clipping_range=Gf.Vec2f(0.1, 100.0),
+  )
+  # Orthographic cameras ignore fStop/focusDistance and must not become thinlens.
+  usd_cam.GetFStopAttr().Set(2.8)
+  usd_cam.GetFocusDistanceAttr().Set(5.0)
+  if use_mitsuba_override:
+    usd_cam.GetProjectionAttr().Set(UsdGeom.Tokens.perspective)
+    usd_cam.GetPrim().CreateAttribute(
+        "mitsuba:sensor:type", Sdf.ValueTypeNames.String
+    ).Set("orthographic")
+  usd_cam.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 2.0))
+  corners_uv = mi.Point2f([0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0])
+
+  sensor_dict = camera.usd_to_mitsuba(usd_cam, image_size=(100, 100))
+  assert sensor_dict["type"] == "orthographic"
+  assert sensor_dict.keys().isdisjoint(
+      {"fov", "principal_point_offset_x", "aperture_radius"}
+  )
+  rays, _ = mi.load_dict(sensor_dict).sample_ray(
+      0.0, 0.5, corners_uv, mi.Point2f(0.5, 0.5)
+  )
+  origins = np.array(rays.o)
+  np.testing.assert_allclose(
+      origins[:2],
+      [[-0.13, 0.13, -0.13, 0.13], [0.13, 0.13, -0.13, -0.13]],
+      atol=1e-5,
+  )
+  np.testing.assert_allclose(origins[2], 1.9, atol=1e-5)
+  np.testing.assert_allclose(np.array(rays.d).T, [[0.0, 0.0, -1.0]], atol=1e-6)
+  np.testing.assert_allclose(np.array(rays.maxt), 99.9, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("resolution", "aperture_xy"),
+    [((200, 100), (40.0, 20.0)), ((100, 200), (20.0, 40.0))],
+)
+def test_orthographic_matches_usd_frustum_transform_and_offsets(
+    resolution: tuple[int, int], aperture_xy: tuple[float, float]
+):
+  """Verifies orthographic ray origins and directions match OpenUSD GfFrustum."""
+  _stage, usd_cam = _define_ortho_camera(
+      aperture_xy[0], aperture_xy[1], (3.5, -2.25), Gf.Vec2f(0.5, 50.0)
+  )
+  usd_cam.AddTranslateOp().Set(Gf.Vec3d(3.0, -2.0, 5.0))
+  usd_cam.AddRotateYOp().Set(35.0)
+  usd_cam.AddRotateXOp().Set(-25.0)
+
+  # Bottom-left, bottom-right, top-left, top-right matches ComputeCornersAtDistance.
+  corners_uv = mi.Point2f([0.0, 1.0, 0.0, 1.0], [1.0, 1.0, 0.0, 0.0])
+  sensor = mi.load_dict(camera.usd_to_mitsuba(usd_cam, image_size=resolution))
+  rays, _ = sensor.sample_ray(0.0, 0.5, corners_uv, mi.Point2f(0.5, 0.5))
+
+  frustum = usd_cam.GetCamera(Usd.TimeCode.Default()).frustum
+  expected_corners = np.array(frustum.ComputeCornersAtDistance(0.5), np.float32)
+  expected_dir = np.array(frustum.ComputeViewDirection(), np.float32)
+  np.testing.assert_allclose(np.array(rays.o).T, expected_corners, atol=1e-4)
+  np.testing.assert_allclose(np.array(rays.d).T, [expected_dir], atol=1e-5)
+
+
+def test_orthographic_nonsquare_film_horizontal_fit():
+  """Checks horizontal-fit square pixels on a mismatched film/aperture aspect."""
+  _stage, usd_cam = _define_ortho_camera(20.0, 20.0)  # 2.0 scene units wide
+  sensor = mi.load_dict(camera.usd_to_mitsuba(usd_cam, image_size=(200, 100)))
+  corners_uv = mi.Point2f([0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0])
+  origins = np.array(
+      sensor.sample_ray(0.0, 0.5, corners_uv, mi.Point2f(0.5, 0.5))[0].o
+  )
+  np.testing.assert_allclose(
+      origins[:2], [[-1.0, 1.0, -1.0, 1.0], [0.5, 0.5, -0.5, -0.5]], atol=1e-5
+  )
+
+
+def test_orthographic_animated_transform():
+  """Verifies animated ortho camera preserves scale/offset per keyframe."""
+  _stage, usd_cam = _define_ortho_camera(40.0, offset=(2.0, 0.0))
+  usd_cam.GetShutterOpenAttr().Set(0.0)
+  usd_cam.GetShutterCloseAttr().Set(1.0)
+  t_op = usd_cam.AddTranslateOp()
+  t_op.Set(Gf.Vec3d(0.0, 0.0, 5.0), time=0.0)
+  t_op.Set(Gf.Vec3d(10.0, 0.0, 5.0), time=1.0)
+  r_op = usd_cam.AddRotateZOp()
+  r_op.Set(0.0, time=0.0)
+  r_op.Set(90.0, time=1.0)
+
+  sensor = mi.load_dict(
+      camera.usd_to_mitsuba(
+          usd_cam, image_size=(100, 100), time=Usd.TimeCode(0)
+      )
+  )
+  uv = mi.Point2f([0.5, 0.0], [0.5, 0.5])  # center, left edge
+  o0 = np.array(sensor.sample_ray(0.0, 0.5, uv, mi.Point2f(0.5, 0.5))[0].o)
+  o1 = np.array(sensor.sample_ray(1.0, 0.5, uv, mi.Point2f(0.5, 0.5))[0].o)
+  np.testing.assert_allclose(o0[:2], [[0.2, -1.8], [0.0, 0.0]], atol=1e-5)
+  np.testing.assert_allclose(o1[:2], [[10.0, 10.0], [0.2, -1.8]], atol=1e-5)

@@ -599,3 +599,75 @@ def test_sensor_explicit_transform_attrs_stripped():
   after = engine.render()['color']
   np.testing.assert_allclose(after[..., :3], baseline[..., :3], atol=0.02)
   _assert_single_pixel_equal_to_offline(after, stage, camera_path)
+
+
+def _mask_coverage_and_center(
+    image: np.ndarray,
+) -> tuple[tuple[float, float], tuple[float, float]]:
+  mask = image[..., 0] > 0.5
+  ys, xs = np.nonzero(mask)
+  cov = (
+      (xs.max() - xs.min() + 1) / mask.shape[1],
+      (ys.max() - ys.min() + 1) / mask.shape[0],
+  )
+  center = (0.5 * (xs.min() + xs.max()), 0.5 * (ys.min() + ys.max()))
+  return cov, center
+
+
+def test_orthographic_coverage_and_live_updates():
+  """Verifies ortho framing, offsets, live updates, and type override."""
+  stage = Usd.Stage.CreateInMemory()
+  plane = UsdGeom.Plane.Define(stage, '/square')
+  plane.GetWidthAttr().Set(1.0)
+  plane.GetLengthAttr().Set(1.0)
+  mat = UsdShade.Material.Define(stage, '/square/mat')
+  shader = UsdShade.Shader.Define(stage, '/square/mat/surface')
+  shader.CreateIdAttr('UsdPreviewSurface')
+  shader.CreateInput('emissiveColor', Sdf.ValueTypeNames.Color3f).Set((1, 1, 1))
+  mat.CreateSurfaceOutput().ConnectToSource(
+      shader.CreateOutput('surface', Sdf.ValueTypeNames.Token)
+  )
+  UsdShade.MaterialBindingAPI.Apply(plane.GetPrim()).Bind(mat)
+  test_helpers.create_render_settings(stage, resolution=(64, 64), spp=1)
+
+  cam = UsdGeom.Camera.Define(stage, '/camera')
+  cam.GetProjectionAttr().Set(UsdGeom.Tokens.orthographic)
+  cam.GetPrim().CreateAttribute(
+      'mitsuba:sensor:film:rfilter:type', Sdf.ValueTypeNames.String
+  ).Set('box')
+  cam.GetHorizontalApertureAttr().Set(20.0)  # 2 units wide -> 50% coverage
+  cam.GetHorizontalApertureOffsetAttr().Set(2.5)  # +0.25 -> left 8 px
+  cam.GetVerticalApertureOffsetAttr().Set(2.5)  # +0.25 -> down 8 px
+  cam.AddTranslateOp().Set((0.0, 0.0, 2.0))
+
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(
+      hydra_delegate_id='HdMitsubaRendererPlugin', camera_path='/camera'
+  )
+  img_init, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage, '/camera', 'test_ortho_init', spp=1, atol=1e-4, engine=engine
+  )
+  cov, center = _mask_coverage_and_center(img_init)
+  np.testing.assert_allclose(cov, (0.5, 0.5), atol=1.0 / 64.0)
+  np.testing.assert_allclose(center, (31.5 - 8.0, 31.5 + 8.0), atol=1.0)
+
+  # Live aperture/offset update (4 units wide -> 25% coverage).
+  cam.GetHorizontalApertureAttr().Set(40.0)
+  cam.GetHorizontalApertureOffsetAttr().Set(0.0)
+  cam.GetVerticalApertureOffsetAttr().Set(0.0)
+  img_zoom, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage, '/camera', 'test_ortho_zoom', spp=1, atol=1e-4, engine=engine
+  )
+  np.testing.assert_allclose(
+      _mask_coverage_and_center(img_zoom)[0], (0.25, 0.25), atol=1.0 / 64.0
+  )
+
+  # Explicit `mitsuba:sensor:type = "orthographic"` overrides `perspective`.
+  cam.GetProjectionAttr().Set(UsdGeom.Tokens.perspective)
+  cam.GetPrim().CreateAttribute(
+      'mitsuba:sensor:type', Sdf.ValueTypeNames.String
+  ).Set('orthographic')
+  img_override, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage, '/camera', 'test_ortho_override', spp=1, atol=1e-4, engine=engine
+  )
+  np.testing.assert_allclose(img_override, img_zoom, atol=1e-5)

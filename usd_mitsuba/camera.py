@@ -165,7 +165,9 @@ def usd_to_mitsuba(
       sensor_overrides.pop(key)
   shape_path = sensor_overrides.pop('shape', None)
   sensor_type = sensor_overrides.get('type') or (
-      'thinlens' if has_usd_dof else 'perspective'
+      'orthographic'
+      if camera.GetProjectionAttr().Get(time) == UsdGeom.Tokens.orthographic
+      else ('thinlens' if has_usd_dof else 'perspective')
   )
   is_single_pixel_sensor = sensor_type in ('radiancemeter', 'distant')
   render_settings = get_render_settings(prim.GetStage())
@@ -175,9 +177,25 @@ def usd_to_mitsuba(
       shape_path, str
   ) and Sdf.Path.IsValidPathString(shape_path)
   if not is_surface_sensor:
-    sensor_dict['to_world'] = motion.sample_world_transform(
-        prim, time, shutter, _to_sensor_transform
-    )
+    if sensor_type == 'orthographic':
+      unit = Gf.Camera.APERTURE_UNIT
+      half_width = 0.5 * aperture_x * unit
+      ortho_local = (
+          mi.ScalarTransform4f()
+          .translate([
+              -camera.GetHorizontalApertureOffsetAttr().Get(time) * unit,
+              camera.GetVerticalApertureOffsetAttr().Get(time) * unit,
+              0.0,
+          ])
+          .scale([half_width, half_width, 1.0])
+      )
+      sensor_dict['to_world'] = motion.sample_world_transform(
+          prim, time, shutter, lambda m: _to_sensor_transform(m) @ ortho_local
+      )
+    else:
+      sensor_dict['to_world'] = motion.sample_world_transform(
+          prim, time, shutter, _to_sensor_transform
+      )
 
   if sensor_type in ('perspective', 'thinlens'):
     if 'focal_length' not in sensor_overrides:
