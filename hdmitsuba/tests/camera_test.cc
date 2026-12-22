@@ -34,6 +34,7 @@
 #include <mitsuba/render/scene.h>
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/rect2i.h>
+#include <pxr/base/gf/vec3d.h>
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/base/gf/vec3i.h>
 #include <pxr/base/tf/errorMark.h>
@@ -132,6 +133,95 @@ TEST(HdMitsubaCameraTest, Sync) {
       EXPECT_NEAR(matrix[r][c], kExpected[r][c], kTolerance);
     }
   }
+  scene_delegate.reset();
+  render_index.reset();
+  render_delegate.reset();
+}
+
+TEST(HdMitsubaCameraTest, OrthographicSyncAndLiveUpdates) {
+  UsdStageRefPtr stage = UsdStage::CreateInMemory();
+  SdfPath camera_path("/World/ortho_camera");
+  UsdGeomCamera camera = UsdGeomCamera::Define(stage, camera_path);
+  camera.GetProjectionAttr().Set(UsdGeomTokens->orthographic);
+  camera.GetHorizontalApertureAttr().Set(2.6f);
+  camera.GetHorizontalApertureOffsetAttr().Set(0.4f);
+  camera.GetVerticalApertureOffsetAttr().Set(-0.2f);
+  camera.GetFStopAttr().Set(2.8f);
+  camera.GetFocusDistanceAttr().Set(5.0f);
+  // The in-place aperture edit below must refresh the cached pixel width even
+  // when both clip planes are overridden.
+  camera.GetPrim()
+      .CreateAttribute(TfToken("mitsuba:sensor:near_clip"),
+                       SdfValueTypeNames->Float)
+      .Set(0.1f);
+  camera.GetPrim()
+      .CreateAttribute(TfToken("mitsuba:sensor:far_clip"),
+                       SdfValueTypeNames->Float)
+      .Set(50.0f);
+  camera.AddTranslateOp().Set(GfVec3d(1.0, 2.0, 3.0));
+
+  auto [render_delegate, render_index, scene_delegate, scene_manager,
+        render_param] = CreateRenderDelegateStateObjects<Scene>();
+  scene_delegate->Populate(stage->GetPseudoRoot());
+
+  HdMitsubaCamera mitsuba_camera(camera_path);
+  auto sync = [&mitsuba_camera, delegate = scene_delegate.get(),
+               param = render_param, mgr = scene_manager](HdDirtyBits bits) {
+    mitsuba_camera.Sync(delegate, param, &bits);
+    EXPECT_EQ(bits, HdChangeTracker::Clean);
+    mgr->CommitResources();
+    return dynamic_cast<Scene*>(mgr->GetScene());
+  };
+  auto expect_matrix = [](Scene* scene, float half_width, float tx, float ty) {
+    const float expected[4][4] = {
+        {-half_width, 0.0f, 0.0f, tx},
+        {0.0f, half_width, 0.0f, ty},
+        {0.0f, 0.0f, -1.0f, 3.0f},
+        {0.0f, 0.0f, 0.0f, 1.0f},
+    };
+    drjit::Matrix<Float, 4> m = scene->sensors()[0]->world_transform().matrix;
+    for (int r = 0; r < 4; ++r) {
+      for (int c = 0; c < 4; ++c) {
+        EXPECT_NEAR(m[r][c], expected[r][c], 1e-5f) << "r=" << r << " c=" << c;
+      }
+    }
+  };
+  auto cone_width = [](Scene* scene) {
+    mitsuba::Point<Float, 2> center(0.5f, 0.5f);
+    return scene->sensors()[0]
+        ->sample_ray(0.0f, 0.5f, center, center)
+        .first.cone.width;
+  };
+
+  Scene* scene = sync(HdCamera::DirtyBits::AllDirty);
+  ASSERT_NE(scene, nullptr);
+  ASSERT_EQ(scene->sensors().size(), 1);
+  auto* initial_sensor = scene->sensors()[0].get();
+  EXPECT_EQ(initial_sensor->class_name(), "OrthographicCamera");
+
+  // T(1,2,3) * RotY(180) * T(-0.04, -0.02, 0) * S(0.13, 0.13, 1).
+  expect_matrix(scene, 0.13f, 1.04f, 1.98f);
+  float initial_cone = cone_width(scene);
+
+  // In-place aperture/offset/DoF update without DirtyTransform keeps the same
+  // scene and sensor instance, updating scale and ray cone width.
+  camera.GetHorizontalApertureAttr().Set(10.0f);  // half_width = 0.5 (non-unit)
+  camera.GetHorizontalApertureOffsetAttr().Set(0.0f);
+  camera.GetVerticalApertureOffsetAttr().Set(0.0f);
+  camera.GetFStopAttr().Set(0.0f);
+  EXPECT_EQ(sync(HdCamera::DirtyParams), scene);
+  EXPECT_EQ(scene->sensors()[0].get(), initial_sensor);
+  expect_matrix(scene, 0.5f, 1.0f, 2.0f);
+  EXPECT_NEAR(cone_width(scene) / initial_cone, 0.5f / 0.13f, 1e-4f);
+
+  // Switching back to perspective drops the non-unit orthographic scale.
+  camera.GetProjectionAttr().Set(UsdGeomTokens->perspective);
+  scene = sync(HdCamera::DirtyParams);
+  ASSERT_NE(scene, nullptr);
+  ASSERT_EQ(scene->sensors().size(), 1);
+  EXPECT_EQ(scene->sensors()[0]->class_name(), "PerspectiveCamera");
+  expect_matrix(scene, 1.0f, 1.0f, 2.0f);
+
   scene_delegate.reset();
   render_index.reset();
   render_delegate.reset();

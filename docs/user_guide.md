@@ -98,10 +98,16 @@ This document provides an overview of the USD features supported by `hdMitsuba`,
 ### Lights & Camera
 *   **Light Types**: Sphere lights, point lights, spot lights, rectangle lights, distant lights, and dome lights (for HDR environment map backgrounds). IES profiles (`UsdLuxShapingAPI` `inputs:shaping:ies:*`, Type C) are supported on sphere, point, rectangle, disk, and mesh lights. Mesh lights (`MeshLightAPI`) honor `inputs:normalize`, dividing their emission by the world-space surface area of the (subdivided and displaced) mesh. As OpenUSD doesn't define the profile orientation, it follows hdEmbree: `theta = 0` along the light's -Z axis (its emission direction), and `phi = 0` along its -X axis, increasing towards -Y. Standard USDLux area lights (`SphereLight` when not point, `RectLight`, `DiskLight`) default to `"secondary"` ray visibility (invisible to primary camera rays while still illuminating the scene and reflecting in secondary rays). Ray visibility on area lights and dome lights can be controlled by setting the `mitsuba:visibility` (string or token) attribute (`"all"`, `"primary"`, `"secondary"`, `"hidden"`). Supported USD lights and geometry prims (`Mesh`, `Sphere`, `Cylinder`, `Cube`, `Plane`, and `BasisCurves`) can customize or attach native Mitsuba emitters via `mitsuba:emitter:*` attributes (emitters are not supported on `Points` or instanced prototypes), and area lights and those geometry prims (including instanced prototypes, excluding `Points`) support shape-level overrides via `mitsuba:shape:*` attributes.
 *   **Cameras & Custom Sensors**:
-    *   Supports standard perspective cameras with horizontal/vertical aperture
-        offsets, and thin-lens depth of field (`thinlens`) whenever both `fStop`
-        and `focusDistance` are positive (`aperture_radius = 0.5 *
-        focalLength_scene_units / fStop`).
+    *   Supports standard perspective and orthographic cameras (`projection =
+        "perspective"` or `"orthographic"`) with horizontal/vertical aperture
+        offsets, and thin-lens depth of field (`thinlens`) on perspective
+        cameras whenever both `fStop` and `focusDistance` are positive
+        (`aperture_radius = 0.5 * focalLength_scene_units / fStop`).
+        Orthographic cameras (including `mitsuba:sensor:type = "orthographic"`)
+        map `horizontalAperture` (in tenths of a scene unit, per OpenUSD) to the
+        horizontal scene-space view width and derive height from the film aspect
+        ratio with square pixels (ignoring `verticalAperture` when a resolution
+        is set).
     *   **Custom Sensor Plugins (`mitsuba:sensor:*`)**: Customize the Mitsuba
         sensor backend and any flat or nested sensor properties on a `Camera`
         prim (e.g., `mitsuba:sensor:type = "perspective"`, `"thinlens"`,
