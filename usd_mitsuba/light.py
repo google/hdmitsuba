@@ -26,6 +26,7 @@ from pxr import Gf
 from pxr import Sdf
 from pxr import Tf
 from pxr import Usd
+from pxr import UsdGeom
 from pxr import UsdLux
 
 from hdmitsuba import hdmitsuba_ext
@@ -209,7 +210,11 @@ def _convert_dome_light(
     time: Usd.TimeCode,
     emitter_overrides: dict[str, Any],
 ) -> dict[str, Any]:
-  dome_light = UsdLux.DomeLight(prim)
+  dome_light = (
+      UsdLux.DomeLight_1(prim)
+      if prim.IsA(UsdLux.DomeLight_1)
+      else UsdLux.DomeLight(prim)
+  )
   texture_file_attr = dome_light.GetTextureFileAttr().Get(time)
   has_custom_envmap_source = (
       'filename' in emitter_overrides or 'bitmap' in emitter_overrides
@@ -582,12 +587,26 @@ def convert_mesh_light(
 
 _LIGHT_CONVERTERS = [
     (UsdLux.DomeLight, _convert_dome_light),
+    (UsdLux.DomeLight_1, _convert_dome_light),
     (UsdLux.SphereLight, _convert_sphere_light),
     (UsdLux.DistantLight, _convert_distant_light),
     (UsdLux.RectLight, _convert_rect_light),
     (UsdLux.DiskLight, _convert_disk_light),
     (UsdLux.CylinderLight, _convert_cylinder_light),
 ]
+
+
+def _dome_offset(prim: Usd.Prim) -> Gf.Matrix4d | None:
+  """Returns the `poleAxis` alignment matrix for `UsdLux.DomeLight_1`."""
+  if not prim.IsA(UsdLux.DomeLight_1):
+    return None
+  pole_axis = UsdLux.DomeLight_1(prim).GetPoleAxisAttr().Get()
+  if pole_axis == UsdLux.Tokens.Z or (
+      pole_axis == UsdLux.Tokens.scene
+      and UsdGeom.GetStageUpAxis(prim.GetStage()) == UsdGeom.Tokens.z
+  ):
+    return Gf.Matrix4d().SetRotate(Gf.Rotation(Gf.Vec3d(1, 0, 0), 90.0))
+  return None
 
 
 def _sample_light_transform(
@@ -608,10 +627,13 @@ def _sample_light_transform(
   # directional, spot, and ies emitters point along +Z. Unshaped point lights
   # are isotropic, so they are flipped too.
   flip_z = prim.IsA(UsdLux.DistantLight) or prim.IsA(UsdLux.SphereLight)
+  dome_offset = _dome_offset(prim)
 
   # Non-area emitters do not support scale or shear, and AnimatedTransform
   # rejects keyframe matrices with shear.
   def to_emitter_transform(m: Gf.Matrix4d) -> mi.ScalarTransform4f:
+    if dome_offset is not None:
+      m = dome_offset * m
     t = util.remove_scale_from_transform(util.to_mitsuba_transform(m))
     return t.rotate([1, 0, 0], 180) if flip_z else t
 
