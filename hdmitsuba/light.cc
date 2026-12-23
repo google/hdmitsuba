@@ -166,9 +166,9 @@ ScalarAffineTransform4f ComputeLightTransform(const TfToken& type_id,
   }
   // Non-area emitters (point, spot, ies, directional, envmap) do not support
   // scale or shear, and AnimatedTransform rejects keyframe matrices with shear.
-  const GfMatrix4d world_transform =
-      type_id == HdPrimTypeTokens->domeLight ? params.dome_offset * transform
-                                             : transform;
+  const GfMatrix4d world_transform = type_id == HdPrimTypeTokens->domeLight
+                                         ? params.dome_offset * transform
+                                         : transform;
   ScalarAffineTransform4f to_world =
       RemoveScaleFromTransform(UsdToMitsubaTransform(world_transform));
   if (type_id == HdPrimTypeTokens->sphereLight ||
