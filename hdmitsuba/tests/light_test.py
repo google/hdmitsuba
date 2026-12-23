@@ -801,3 +801,38 @@ def test_mesh_light_normalize(emitter_override: bool):
   normalize.Set(False)
   ref_2x = engine.render()['color'][..., :3]
   np.testing.assert_allclose(scaled_norm, ref_2x / 1.44, rtol=1e-3, atol=1e-3)
+
+
+def test_dome_light_1_pole_axis():
+  """`DomeLight_1` aligns its pole with `poleAxis` and updates in place."""
+  stage = test_helpers.open_test_stage('lights/envmap.usda')
+  UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+  test_helpers.create_render_settings(stage, resolution=_RENDER_RESOLUTION)
+  stage.RemovePrim('/root/env_light')
+  dome = UsdLux.DomeLight_1.Define(stage, '/root/env_light')
+  dome.CreateIntensityAttr(1.5)
+  dome.CreateTextureFileAttr(
+      Sdf.AssetPath(
+          f'{test_helpers.TEST_ASSETS_PATH}/lights/textures/envmap.png'
+      )
+  )
+  # `envmap.usda` is Z-up, so `poleAxis = "scene"` rotates the pole to +Z.
+  dome.CreatePoleAxisAttr(UsdLux.Tokens.scene)
+
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(hydra_delegate_id='HdMitsubaRendererPlugin')
+  image_z, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_dome_light_1_pole_axis_scene',
+      atol=0.1,
+      engine=engine,
+  )
+
+  dome.GetPoleAxisAttr().Set(UsdLux.Tokens.Y)
+  image_y, _ = test_helpers.assert_hydra_equal_to_offline(
+      stage,
+      output_prefix='test_dome_light_1_pole_axis_y',
+      atol=0.1,
+      engine=engine,
+  )
+  assert np.mean(np.abs(image_z[..., :3] - image_y[..., :3])) > 0.05

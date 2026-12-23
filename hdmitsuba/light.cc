@@ -64,6 +64,7 @@ struct LightParams {
   float shaping_cone_softness = 0.0f;
   std::string texture_file_path;
   std::string visibility;
+  GfMatrix4d dome_offset{1.0};
 
   float ShapingConeBeamWidth() const {
     return shaping_cone_angle * (1.0f - shaping_cone_softness);
@@ -97,6 +98,8 @@ LightParams ReadLightParams(const HdContainerDataSourceHandle& container) {
           container->Get(HdMitsubaUtilsTokens->visibility))) {
     p.visibility = ParseMitsubaVisibility(ds->GetValue(0.0f), "");
   }
+  p.dome_offset = GetParam<GfMatrix4d>(container, HdLightTokens->domeOffset,
+                                       GfMatrix4d(1.0));
   return p;
 }
 
@@ -163,8 +166,11 @@ ScalarAffineTransform4f ComputeLightTransform(const TfToken& type_id,
   }
   // Non-area emitters (point, spot, ies, directional, envmap) do not support
   // scale or shear, and AnimatedTransform rejects keyframe matrices with shear.
+  const GfMatrix4d world_transform =
+      type_id == HdPrimTypeTokens->domeLight ? params.dome_offset * transform
+                                             : transform;
   ScalarAffineTransform4f to_world =
-      RemoveScaleFromTransform(UsdToMitsubaTransform(transform));
+      RemoveScaleFromTransform(UsdToMitsubaTransform(world_transform));
   if (type_id == HdPrimTypeTokens->sphereLight ||
       type_id == HdPrimTypeTokens->distantLight) {
     using ScalarVector3f = mitsuba::Vector<float, 3>;

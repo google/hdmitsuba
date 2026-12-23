@@ -766,3 +766,43 @@ def test_rect_light_shape_overrides():
   )
   shape = mi.load_dict(emitter_dict)
   assert shape.id() == 'hero_rect_light'
+
+
+@pytest.mark.parametrize(
+    ('up_axis', 'pole_axis', 'expected_pole'),
+    [
+        (UsdGeom.Tokens.y, UsdLux.Tokens.scene, [0, 1, 0]),
+        (UsdGeom.Tokens.z, UsdLux.Tokens.scene, [0, 0, 1]),
+        (UsdGeom.Tokens.z, UsdLux.Tokens.Y, [0, 1, 0]),
+        (UsdGeom.Tokens.y, UsdLux.Tokens.Z, [0, 0, 1]),
+    ],
+)
+def test_dome_light_1_pole_axis(up_axis, pole_axis, expected_pole):
+  path = os.path.abspath('hdmitsuba/test_assets/lights/textures/envmap.png')
+  stage, prim = _create_stage_with_light(UsdLux.DomeLight_1)
+  UsdGeom.SetStageUpAxis(stage, up_axis)
+  dome = UsdLux.DomeLight_1(prim)
+  dome.GetTextureFileAttr().Set(Sdf.AssetPath(path))
+  dome.GetPoleAxisAttr().Set(pole_axis)
+
+  emitter_dict = light.convert_light(prim)
+  assert emitter_dict['type'] == 'envmap'
+  mapped_pole = emitter_dict['to_world'] @ mi.ScalarVector3f(0, 1, 0)
+  np.testing.assert_allclose(mapped_pole, expected_pole, atol=1e-6)
+
+
+def test_dome_light_1_pole_axis_composes_before_prim_transform():
+  path = os.path.abspath('hdmitsuba/test_assets/lights/textures/envmap.png')
+  stage, prim = _create_stage_with_light(UsdLux.DomeLight_1)
+  dome = UsdLux.DomeLight_1(prim)
+  dome.GetTextureFileAttr().Set(Sdf.AssetPath(path))
+  dome.GetPoleAxisAttr().Set(UsdLux.Tokens.Z)
+  UsdGeom.Xformable(prim).AddRotateZOp().Set(90.0)
+
+  to_world = light.convert_light(prim)['to_world']
+  np.testing.assert_allclose(
+      to_world @ mi.ScalarVector3f(0, 1, 0), [0, 0, 1], atol=1e-6
+  )
+  np.testing.assert_allclose(
+      to_world @ mi.ScalarVector3f(1, 0, 0), [0, 1, 0], atol=1e-6
+  )
