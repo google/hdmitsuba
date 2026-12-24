@@ -613,10 +613,10 @@ def _sample_light_transform(
     prim: Usd.Prim,
     time: Usd.TimeCode,
     motion_interval: tuple[float, float],
-    is_area_light: bool,
+    static_only: bool,
 ) -> mi.ScalarTransform4f | mi.AnimatedTransform4f:
-  """Samples the light's world transform, falling back to static for area lights."""
-  if is_area_light:
+  """Samples the light's world transform, staying static when `static_only`."""
+  if static_only:
     transform = motion.sample_world_transform(prim, time, motion_interval)
     if isinstance(transform, mi.AnimatedTransform4f):
       Tf.Warn(f'Motion blur is not supported for light {prim.GetPath()}.')
@@ -653,18 +653,31 @@ def convert_light(
     prim: The USD light prim.
     time: The time code to evaluate at.
     motion_interval: The (open, close) shutter offsets to sample the light
-      transform over. Motion is only supported for lights that are not shapes.
+      transform over. Motion is only supported for lights that are neither
+      shapes nor portals.
 
   Returns:
     The Mitsuba emitter dictionary.
   """
   is_area_light = _is_area_light(prim, time)
+  is_portal = prim.IsA(UsdLux.PortalLight)
   emitter_overrides = util.sanitize_emitter_overrides(
       util.extract_nested_dict(prim, 'mitsuba:emitter:', time), prim.GetPath()
   )
   world_transform = _sample_light_transform(
-      prim, time, motion_interval, is_area_light
+      prim, time, motion_interval, static_only=is_area_light or is_portal
   )
+  if is_portal:
+    assert isinstance(world_transform, mi.ScalarTransform4f)
+    portal = UsdLux.PortalLight(prim)
+    to_world = world_transform.rotate([1, 0, 0], 180).scale([
+        0.5 * portal.GetWidthAttr().Get(time),
+        0.5 * portal.GetHeightAttr().Get(time),
+        1,
+    ])
+    return _merge_emitter_overrides(
+        {'type': 'portal', 'to_world': to_world}, emitter_overrides
+    )
   color, intensity = _base_emission(prim, time)
 
   for light_class, converter in _LIGHT_CONVERTERS:

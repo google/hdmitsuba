@@ -87,6 +87,7 @@ const TfTokenVector& HdMitsubaRenderDelegate::GetSupportedSprimTypes() const {
       HdPrimTypeTokens->rectLight,
       HdPrimTypeTokens->diskLight,
       HdPrimTypeTokens->cylinderLight,
+      HdPrimTypeTokens->light,
       HdPrimTypeTokens->material,
       HdPrimTypeTokens->extComputation,
   });
@@ -182,7 +183,8 @@ HdSprim* HdMitsubaRenderDelegate::CreateSprim(const TfToken& typeId,
              typeId == HdPrimTypeTokens->distantLight ||
              typeId == HdPrimTypeTokens->rectLight ||
              typeId == HdPrimTypeTokens->diskLight ||
-             typeId == HdPrimTypeTokens->cylinderLight) {
+             typeId == HdPrimTypeTokens->cylinderLight ||
+             typeId == HdPrimTypeTokens->light) {
     return new HdMitsubaLight(sprimId, typeId);
   } else if (typeId == HdPrimTypeTokens->material) {
     return new HdMitsubaMaterial(sprimId);

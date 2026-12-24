@@ -96,6 +96,7 @@ def test_dome_light_corrupt_texture_falls_back_to_constant():
         'point_non_uniform',
         'point_unnormalized',
         'point_zero_radius',
+        'portal',
         'shaping',
         'shaping_without_api',
         'sphere',
@@ -836,3 +837,31 @@ def test_dome_light_1_pole_axis():
       engine=engine,
   )
   assert np.mean(np.abs(image_z[..., :3] - image_y[..., :3])) > 0.05
+
+
+def test_portal_light():
+  """`PortalLight` guides dome sampling and rebuilds when moved."""
+  stage = test_helpers.open_test_stage('lights/portal.usda')
+  test_helpers.create_render_settings(stage, resolution=(16, 16), spp=32)
+  engine = usd_render.RenderEngine(stage)
+  engine.configure(
+      hydra_delegate_id='HdMitsubaRendererPlugin',
+      overrides={
+          'mitsuba:integrator:type': 'direct',
+          'mitsuba:integrator:bsdf_samples': 0,
+      },
+  )
+
+  # Analytic floor-center radiance through the 0.1 x 0.1 pinhole 2 m above is
+  # (1 / pi) * 400 * (0.01 / 4) ~= 0.318 (median ~= 0.28).
+  np.testing.assert_allclose(
+      np.median(engine.render()['color'][..., :3]), 0.28, atol=0.04
+  )
+
+  # Moving the portal off the pinhole rebuilds cached portal data.
+  stage.GetAttributeAtPath('/portal.xformOp:translate').Set(
+      Gf.Vec3d(1.5, 0.0, 2.0)
+  )
+  np.testing.assert_allclose(
+      np.median(engine.render()['color'][..., :3]), 0.0, atol=1e-6
+  )

@@ -806,3 +806,22 @@ def test_dome_light_1_pole_axis_composes_before_prim_transform():
   np.testing.assert_allclose(
       to_world @ mi.ScalarVector3f(1, 0, 0), [0, 1, 0], atol=1e-6
   )
+
+
+def test_portal_light():
+  stage, prim = _create_stage_with_light(UsdLux.PortalLight)
+  portal = UsdLux.PortalLight(prim)
+  portal.GetWidthAttr().Set(4.0)
+  portal.GetHeightAttr().Set(2.0)
+  portal.AddScaleOp().Set(Gf.Vec3f(1.5, 0.5, 1.0))
+
+  emitter_dict = light.convert_light(prim)
+  assert set(emitter_dict) == {'type', 'to_world'}
+  assert emitter_dict['type'] == 'portal'
+  # Half-size scaled by prim scale, with USD -Z flipped to Mitsuba +Z.
+  np.testing.assert_allclose(
+      emitter_dict['to_world'].matrix,
+      np.diag([3.0, -0.5, -1.0, 1.0]),
+      atol=1e-6,
+  )
+  assert mi.load_dict(emitter_dict).is_portal()

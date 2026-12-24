@@ -103,6 +103,7 @@ struct LightSpec : public BaseSpec {
   // world-space mesh area (other lights fold `normalize` into `emission`).
   bool normalize = false;
   bool treat_as_point = false;
+  bool is_portal = false;
   std::string texture_file_path;
   std::string visibility;
   // Whether the `lightLink` collection includes everything (the default).

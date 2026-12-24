@@ -1192,6 +1192,11 @@ PrimTranslator<Float, Spectrum>::BuildLightProperties(const LightSpec& spec) {
     return make_area_shape_props("cylinder");
   }
 
+  if (spec.is_portal) {
+    return MergeEmitterProperties<Float, Spectrum>(
+        mitsuba::Properties("portal"), spec.transform, spec.emitter_spec);
+  }
+
   return MergeEmitterProperties<Float, Spectrum>(
       mitsuba::Properties("constant"), spec.transform, spec.emitter_spec);
 }
@@ -1256,6 +1261,9 @@ MI_VARIANT bool PrimTranslator<Float, Spectrum>::UpdateLightInPlace(
   }
   if (auto* emitter =
           dynamic_cast<mitsuba::Emitter<Float, Spectrum>*>(light_obj)) {
+    if (emitter->is_portal()) {
+      return !spec.transform_dirty;
+    }
     TraversalCallback cb;
     UpdateIesFrameInPlace<Float, Spectrum>(emitter, spec)->traverse(&cb);
 
