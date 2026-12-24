@@ -110,10 +110,11 @@ class PrimTranslator {
       mitsuba::Emitter<Float, Spectrum>* emitter, const LightSpec& spec);
 
   // Updates `light_obj` in place. Pure USD lights update both transform and
-  // emission parameters; lights with `mitsuba:emitter:*` overrides only update
-  // transforms in place (except `directionalarea` and `portal`, whose cached
-  // area / packed scene portal data requires a rebuild) and return false on
-  // parameter changes to trigger a rebuild.
+  // emission parameters (except `portal`, whose cached packed scene portal data
+  // requires a rebuild on transform or size changes); lights with
+  // `mitsuba:emitter:*` overrides only update transforms in place (except
+  // `directionalarea` and `portal`) and return false on parameter changes to
+  // trigger a rebuild.
   static bool UpdateLightInPlace(mitsuba::Object* light_obj,
                                  const LightSpec& spec);
 

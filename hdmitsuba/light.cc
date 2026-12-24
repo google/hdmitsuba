@@ -40,6 +40,7 @@
 #include <pxr/usd/usd/collectionMembershipQuery.h>
 #include <pxr/usd/usd/tokens.h>
 #include <pxr/usd/usdLux/blackbody.h>
+#include <pxr/usd/usdLux/tokens.h>
 
 #include "hdmitsuba/motion.h"
 #include "hdmitsuba/plugin_builder.h"
@@ -128,10 +129,11 @@ double CylinderPerimeter(const GfMatrix4d& transform, float radius) {
 
 ScalarAffineTransform4f ComputeLightTransform(const TfToken& type_id,
                                               const GfMatrix4d& transform,
-                                              const LightParams& params) {
+                                              const LightParams& params,
+                                              bool is_portal) {
   GfMatrix4d align_rotation;
   align_rotation.SetRotate(GfRotation(GfVec3d(1, 0, 0), 180.0));
-  if (type_id == HdPrimTypeTokens->rectLight) {
+  if (type_id == HdPrimTypeTokens->rectLight || is_portal) {
     GfMatrix4d scale;
     scale.SetScale(GfVec3d(0.5 * params.width, 0.5 * params.height, 1.0));
     return UsdToMitsubaTransform(scale * align_rotation * transform);
@@ -323,12 +325,24 @@ void HdMitsubaLight::Sync(HdSceneDelegate* sceneDelegate,
     return;
   }
 
+  // UsdImagingPortalLightAdapter exposes PortalLight as
+  // HdPrimTypeTokens->light; ignore other generic light prims.
+  bool is_portal = type_id_ == HdPrimTypeTokens->light;
+  if (is_portal &&
+      GetParam<TfToken>(light_container, UsdLuxTokens->lightShaderId) !=
+          UsdLuxTokens->PortalLight) {
+    RemoveFromScene(scene);
+    *dirtyBits = HdChangeTracker::Clean;
+    return;
+  }
+
   ScopedResolverCache resolver_cache(render_param->ResolverCacheData());
   const LightParams params = ReadLightParams(light_container);
 
   LightSpec spec;
   spec.id = id;
   spec.prim_type = type_id_;
+  spec.is_portal = is_portal;
   spec.angle = params.angle;
   spec.shaping_cone_angle = params.shaping_cone_angle;
   spec.shaping_cone_beam_width = params.ShapingConeBeamWidth();
@@ -373,19 +387,21 @@ void HdMitsubaLight::Sync(HdSceneDelegate* sceneDelegate,
   spec.shape_spec = shape_spec_;
   spec.dirty_bits = *dirtyBits;
 
-  MotionSamples<GfMatrix4d> world_transform = SampleTransform(
-      data_source, spec.IsAreaLight() && warned_unsupported_motion_
-                       ? GfVec2f(0.0f)
-                       : GetMotionInterval(sceneDelegate));
-  if (spec.IsAreaLight() && world_transform.IsAnimated()) {
-    TF_WARN("Motion blur is not supported for light %s of type %s.",
-            id.GetText(), type_id_.GetText());
+  bool static_only = spec.IsAreaLight() || is_portal;
+  MotionSamples<GfMatrix4d> world_transform =
+      SampleTransform(data_source, static_only && warned_unsupported_motion_
+                                       ? GfVec2f(0.0f)
+                                       : GetMotionInterval(sceneDelegate));
+  if (static_only && world_transform.IsAnimated()) {
+    TF_WARN(
+        "Motion blur is not supported for light %s of type %s.", id.GetText(),
+        is_portal ? UsdLuxTokens->PortalLight.GetText() : type_id_.GetText());
     warned_unsupported_motion_ = true;
     world_transform =
         MotionSamples<GfMatrix4d>::Static(GetPrimTransform(data_source));
   }
   spec.transform = world_transform.Map([&](const GfMatrix4d& m) {
-    return ComputeLightTransform(type_id_, m, params);
+    return ComputeLightTransform(type_id_, m, params, is_portal);
   });
   // Point lights may be animated, so use the transform at frame time for their
   // radius.
@@ -421,8 +437,10 @@ void HdMitsubaLight::Finalize(HdRenderParam* renderParam) {
 }
 
 void HdMitsubaLight::RemoveFromScene(SceneManager* scene) {
-  scene->RemoveLight(GetId());
-  rebuild_key_.reset();
+  if (rebuild_key_.has_value()) {
+    scene->RemoveLight(GetId());
+    rebuild_key_.reset();
+  }
 }
 
 PXR_NAMESPACE_CLOSE_SCOPE
