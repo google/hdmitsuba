@@ -37,6 +37,7 @@
 #include <mitsuba/core/object.h>
 #include <mitsuba/core/spectrum.h>
 #include <mitsuba/core/util.h>
+#include <mitsuba/render/emitter.h>
 #include <mitsuba/render/film.h>
 #include <mitsuba/render/fwd.h>
 #include <mitsuba/render/imageblock.h>
@@ -390,6 +391,12 @@ JitInputs GatherAllJitInputs(mitsuba::Scene<Float, Spectrum>* scene,
     CollectPayload payload{&inputs, {}, {}, {}, false, &visitor};
 
     dr::traverse_fn(scene, &payload, visitor);
+    for (const auto& emitter : scene->emitters()) {
+      // `Emitter::m_emitter_tree_code` is a host scalar outside
+      // `MI_TRAVERSE_CB`, read via `DRJIT_CALL_GETTER` in `EmitterTree`, so
+      // frozen kernels bake it as a constant.
+      inputs.Append(emitter->emitter_tree_code());
+    }
     dr::traverse_fn(sensor, &payload, visitor);
     if (const auto* proj =
             dynamic_cast<const mitsuba::ProjectiveCamera<Float, Spectrum>*>(

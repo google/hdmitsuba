@@ -348,3 +348,171 @@ def test_ies_angle_scale_and_normalize():
       [200.0 / expected_power] * 3,
       rtol=1e-5,
   )
+
+
+def _ies_point(
+    name: str,
+    to_world: mi.ScalarTransform4f | None = None,
+    intensity: object = 1.0,
+    angle_scale: float = 0.0,
+) -> dict[str, object]:
+  """Returns an `ies` emitter dict wrapping a point light."""
+  if to_world is None:
+    to_world = mi.ScalarTransform4f()
+  return {
+      'type': 'ies',
+      'filename': _ies_path(name),
+      'angle_scale': angle_scale,
+      'to_world': to_world,
+      'nested_emitter': {
+          'type': 'point',
+          'intensity': intensity,
+          'to_world': to_world,
+      },
+  }
+
+
+def test_ies_bounds():
+  """`IesEmitter.bounds()` reflects profile, cone, focus, and nested bounds."""
+  to_world = mi.ScalarTransform4f().translate([1, 2, 3]).rotate([1, 0, 0], 90)
+  axis = [0.0, -1.0, 0.0]  # +Z rotated +90 deg around +X.
+
+  def check(
+      emitter: mi.Emitter,
+      theta_o_deg: float,
+      theta_e_deg: float,
+      energy: float,
+      expected_axis: list[float] | None = None,
+  ) -> mi.EmitterBounds:
+    bounds = emitter.bounds()
+    assert bounds.theta_o == pytest.approx(math.radians(theta_o_deg), abs=1e-5)
+    assert bounds.theta_e == pytest.approx(math.radians(theta_e_deg), abs=1e-5)
+    assert bounds.energy == pytest.approx(energy, rel=1e-5)
+    if expected_axis is not None:
+      np.testing.assert_allclose(bounds.axis, expected_axis, atol=1e-6)
+    return bounds
+
+  # Hemispherical IES on a point light, tighter nested spot, and area + focus.
+  bounds = check(
+      mi.load_dict(
+          _ies_point('const', to_world, {'type': 'rgb', 'value': [1, 3, 2]})
+      ),
+      0,
+      90,
+      600.0,
+      axis,
+  )
+  np.testing.assert_allclose(
+      [bounds.bbox.min, bounds.bbox.max], [[1, 2, 3]] * 2, atol=1e-6
+  )
+
+  check(
+      mi.load_dict({
+          'type': 'ies',
+          'filename': _ies_path('const'),
+          'nested_emitter': {
+              'type': 'spot',
+              'cutoff_angle': 20.0,
+              'intensity': 2.0,
+              'to_world': to_world,
+          },
+      }),
+      0,
+      20,
+      400.0,
+      axis,
+  )
+
+  rect = mi.load_dict({
+      'type': 'rectangle',
+      'emitter': {
+          'type': 'ies',
+          'cone_angle': 45.0,
+          'focus': 2.0,
+          'focus_tint': {'type': 'uniform', 'value': 3.0},
+          'nested_emitter': {'type': 'area', 'radiance': 2.0},
+      },
+  })
+  check(rect.emitter(), 0, 45, 24.0)
+
+  for scale, theta_o_deg, theta_e_deg in (
+      (1.5, 0, 135),
+      (0.5, 180, 90),
+      (-0.5, 0, 135),
+  ):
+    check(
+        mi.load_dict(_ies_point('linear', angle_scale=scale)),
+        theta_o_deg,
+        theta_e_deg,
+        100.0,
+    )
+
+  # Full-sphere IES keeps isotropic bounds and updates through traverse.
+  emitter = mi.load_dict(_ies_point('uniform_sphere', to_world, intensity=4.0))
+  check(emitter, 180, 90, 4.0)
+  params = mi.traverse(emitter)
+  params['cone_angle'] = 30.0
+  params['ies_profile'] = dr.full(mi.TensorXf, 2.5, params['ies_profile'].shape)
+  params.update()
+  check(emitter, 0, 30, 10.0, axis)
+
+  # Static `ies` wrapping an animated nested emitter rejects `bounds()`.
+  anim = mi.AnimatedTransform4f(
+      {0.0: to_world, 1.0: to_world.translate([0, 0, 1])}
+  )
+  with pytest.raises(RuntimeError, match='animated'):
+    mi.load_dict(
+        {'type': 'ies', 'nested_emitter': {'type': 'point', 'to_world': anim}}
+    ).bounds()
+
+
+def test_ies_emitter_tree_consistency():
+  """Multiple IES emitters build an emitter tree matching uniform selection."""
+  down = mi.ScalarTransform4f().translate([0, 0, 2]).rotate([1, 0, 0], 180)
+  up = mi.ScalarTransform4f().translate([0.5, 0, 2])
+  side = mi.ScalarTransform4f().translate([-0.5, 0, 2]).rotate([1, 0, 0], 150)
+
+  scene_dict = {
+      'type': 'scene',
+      'ies_point': _ies_point('ramp', down, intensity=2.0),
+      # Points away from origin, but angle_scale=0.5 wraps onto the last knot.
+      'ies_scaled_back': _ies_point('linear_sphere', up, 0.01, angle_scale=0.5),
+      'ies_area': {
+          'type': 'disk',
+          'to_world': side @ mi.ScalarTransform4f().scale(0.2),
+          'emitter': {
+              'type': 'ies',
+              'cone_angle': 45.0,
+              'to_world': side,
+              'nested_emitter': {'type': 'area', 'radiance': 5.0},
+          },
+      },
+  }
+
+  n = 1 << 14
+  ref = dr.zeros(mi.Interaction3f, n)
+  ref.n = mi.Normal3f(0, 0, 1)
+  sampler = mi.load_dict({'type': 'independent'})
+  means = []
+  for use_tree in (True, False):
+    scene = mi.load_dict({**scene_dict, 'emitter_tree': use_tree})
+    assert all(
+        (e.emitter_tree_code() != 0) == use_tree for e in scene.emitters()
+    )
+    sampler.seed(0, n)
+    ds, spec = scene.sample_emitter_direction(
+        ref, sampler.next_2d(), False, False
+    )
+    if use_tree:
+      pdf = scene.pdf_emitter_direction(ref, ds, False)
+      valid = ~ds.delta & dr.any(spec != 0)
+      assert dr.any(valid)
+      assert dr.all(~valid | (dr.abs(pdf - ds.pdf) <= 1e-4 * ds.pdf))
+    means.append(
+        dr.mean(
+            mi.unpolarized_spectrum(spec).x
+            * dr.maximum(dr.dot(ds.d, ref.n), 0.0)
+        )
+    )
+  assert means[1] > 0.0
+  np.testing.assert_allclose(means[0], means[1], rtol=0.02)
