@@ -108,7 +108,7 @@ jobs:
       with:
         path: |
           third_party/mitsuba3
-        key: ${{ runner.os }}-mitsuba3-aa01500f57770a4ef0b067693cae08b3e8a2ac73-spectral
+        key: ${{ runner.os }}-mitsuba3-a000d03bd0a5c2efb0faf085b784ffc5cc488b98-spectral
 
     - name: Clone and Build Mitsuba 3
       if: steps.cache-mitsuba.outputs.cache-hit != 'true'
@@ -118,7 +118,7 @@ jobs:
       run: |
         git clone https://github.com/mitsuba-renderer/mitsuba3.git third_party/mitsuba3
         cd third_party/mitsuba3
-        git checkout aa01500f57770a4ef0b067693cae08b3e8a2ac73
+        git checkout a000d03bd0a5c2efb0faf085b784ffc5cc488b98
         git submodule update --init --recursive
         # Configure with minimal variants to speed up build
         CMAKE_FLAGS="-DCMAKE_BUILD_TYPE=Release -DMI_ENABLE_CUDA=OFF -DMI_DEFAULT_VARIANTS=scalar_rgb,llvm_ad_rgb,llvm_ad_spectral,metal_ad_rgb -DCMAKE_POLICY_VERSION_MINIMUM=3.5"

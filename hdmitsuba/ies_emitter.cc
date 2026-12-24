@@ -338,7 +338,7 @@ template <typename Float, typename Spectrum>
 class IesEmitter final : public Emitter<Float, Spectrum> {
  public:
   MI_IMPORT_BASE(Emitter, m_flags, m_sampling_weight, world_transform,
-                 traverse_world_transform)
+                 world_transform_scalar, traverse_world_transform)
   MI_IMPORT_TYPES(Shape, Texture)
   MI_DECLARE_CLASS(IesEmitter)
 
@@ -481,6 +481,43 @@ class IesEmitter final : public Emitter<Float, Spectrum> {
   }
 
   ScalarBoundingBox3f bbox() const override { return m_nested->bbox(); }
+
+  EmitterBounds bounds() const override {
+    if (m_nested->world_transform_anim()) {
+      Throw(
+          "IesEmitter::bounds(): animated nested emitters are not supported.");
+    }
+    constexpr ScalarFloat kPi = dr::Pi<ScalarFloat>;
+    EmitterBounds b = m_nested->bounds();
+    Float energy = b.energy;
+    Float theta = kPi;
+
+    if (m_theta.size > 0) {
+      energy *= dr::maximum(dr::max(dr::detach(m_ies_profile.array())), 0.f);
+      // For `0 < m_angle_scale < 1`, scaled angles past pi hit the last knot.
+      theta = dr::select(m_angle_scale == 0.f, m_theta.back, kPi);
+      dr::masked(theta, m_angle_scale >= 1.f) = m_angle_scale * m_theta.back;
+      dr::masked(theta, m_angle_scale < 0.f) =
+          kPi + m_angle_scale * (kPi - m_theta.back);
+    }
+    if (m_has_cone) {
+      theta = dr::minimum(theta, dr::deg_to_rad(m_cone_angle));
+    }
+    if (m_has_focus && !m_focus_tint->is_spatially_varying()) {
+      energy *=
+          dr::select(m_focus > 0.f, dr::maximum(m_focus_tint->max(), 1.f), 1.f);
+    }
+
+    ScalarVector2f res = dr::slice(Vector2f(energy, dr::clip(theta, 0.f, kPi)));
+    b.energy = res.x();
+    if (res.y() < dr::minimum(b.theta_o + b.theta_e, kPi)) {
+      b.axis = dr::normalize(world_transform_scalar() *
+                             ScalarVector3f(0.f, 0.f, 1.f));
+      b.theta_o = 0.f;
+      b.theta_e = res.y();
+    }
+    return b;
+  }
 
   std::string to_string() const override {
     std::ostringstream oss;

@@ -260,6 +260,45 @@ def test_kernel_freezing_area_light_updates(kind: str) -> None:
   _check_frozen_sequence(lambda freeze: _render_area_light_frames(kind, freeze))
 
 
+def test_kernel_freezing_emitter_tree_reorder() -> None:
+  """Tests frozen rendering when moving a light permutes emitter-tree codes."""
+
+  def run_sequence(freeze_enabled: bool) -> list[np.ndarray]:
+    stage, engine = _create_engine(
+        freeze_enabled=freeze_enabled,
+        overrides={'mitsuba:sampler:sample_count': 32},
+    )
+    stage.RemovePrim('/light')
+    for i, x in enumerate((-2.5, 0.0, 2.5)):
+      light = UsdLux.RectLight.Define(stage, f'/rect_{i}')
+      light.CreateWidthAttr(0.8)
+      light.CreateHeightAttr(0.8)
+      light.CreateIntensityAttr(4.0)
+      light.AddTranslateOp().Set((x, 2.0, 0.0))
+      light.AddRotateXOp().Set(-90)
+    move_op = UsdLux.RectLight.Get(stage, '/rect_0').GetOrderedXformOps()[0]
+
+    frames = [engine.render()['color']]  # Warm-up.
+    recorded = dr.KernelRecordingMode.Recorded
+    replayed = dr.KernelRecordingMode.Replayed
+    # Record, replay same tree order, permute tree codes, replay cached order.
+    for x, expected in (
+        (-2.2, recorded),
+        (-1.8, replayed),
+        (6.0, recorded),
+        (-2.0, replayed),
+    ):
+      move_op.Set((x, 2.0, 0.0))
+      with dr.kernel_history() as kh:
+        frames.append(engine.render()['color'])
+      if freeze_enabled:
+        modes = {entry.recording_mode for entry in kh}
+        assert modes & {recorded, replayed} == {expected}
+    return frames
+
+  _check_frozen_sequence(run_sequence)
+
+
 def test_kernel_freezing_progressive_pass_ramping() -> None:
   def run_sequence(freeze_enabled: bool) -> list[np.ndarray]:
     stage, engine = _create_engine(freeze_enabled=freeze_enabled)

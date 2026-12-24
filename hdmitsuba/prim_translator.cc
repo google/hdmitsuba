@@ -1043,19 +1043,6 @@ PrimTranslator<Float, Spectrum>::BuildLight(const LightSpec& spec) {
     res.shape = mitsuba::PluginManager::instance()
                     ->create_object<mitsuba::Shape<Float, Spectrum>>(props);
     WarnUnqueriedProperties(props, "shape", spec.id.GetText());
-    if constexpr (dr::is_jit_v<Float>) {
-      // Mitsuba's rectangle/disk constructors leave transforms or tangent
-      // vectors as JIT literals; make them opaque from Frame 1 to avoid
-      // recompilation and frozen-kernel re-recording on moves/resizes.
-      if ((spec.prim_type == HdPrimTypeTokens->rectLight ||
-           spec.prim_type == HdPrimTypeTokens->diskLight) &&
-          !spec.transform.IsAnimated()) {
-        TraversalCallback cb(/*recurse_objects=*/false);
-        res.shape->traverse(&cb);
-        SetTransformParameter(cb, spec.transform);
-        res.shape->parameters_changed({"to_world"});
-      }
-    }
   } else {
     res.emitter = mitsuba::PluginManager::instance()
                       ->create_object<mitsuba::Emitter<Float, Spectrum>>(props);
