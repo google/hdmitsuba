@@ -49,6 +49,8 @@
 #include <pxr/pxr.h>
 #include <pxr/usd/ar/resolverScopedCache.h>
 #include <pxr/usd/sdf/path.h>
+#include <pxr/usd/sdf/types.h>
+#include <pxr/usd/sdf/valueTypeName.h>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -121,6 +123,15 @@ template <typename T>
 T GetParam(const HdContainerDataSourceHandle& container, const TfToken& name,
            const T& default_value = T()) {
   return GetParam<T>(container, HdDataSourceLocator(name), default_value);
+}
+
+// Returns whether `type` is a (non-array) point, vector, or normal, which are
+// passed to Mitsuba as vectors. Other 3-tuples are passed as colors.
+inline bool IsVectorType(const SdfValueTypeName& type) {
+  const TfToken& role = type.GetRole();
+  return type.IsScalar() && (role == SdfValueRoleNames->Point ||
+                             role == SdfValueRoleNames->Vector ||
+                             role == SdfValueRoleNames->Normal);
 }
 
 inline HdContainerDataSourceHandle GetPrimDataSource(

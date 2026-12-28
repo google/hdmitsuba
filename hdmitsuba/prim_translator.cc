@@ -77,12 +77,14 @@
 #include <pxr/base/vt/value.h>
 #include <pxr/imaging/hd/light.h>
 #include <pxr/imaging/hd/material.h>
+#include <pxr/imaging/hd/materialNodeParameterSchema.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/pxr.h>
 #include <pxr/usd/ar/asset.h>
 #include <pxr/usd/ar/resolvedPath.h>
 #include <pxr/usd/ar/resolver.h>
 #include <pxr/usd/sdf/path.h>
+#include <pxr/usd/sdf/schema.h>
 
 #include "hdmitsuba/debug_codes.h"
 #include "hdmitsuba/material.h"
@@ -190,6 +192,15 @@ bool IsScalarOnlyPrincipledInput(const TfToken& input_name) {
 VtValue GetNodeParameter(const HdMaterialNode2& node, const TfToken& name) {
   auto it = node.parameters.find(name);
   return it != node.parameters.end() ? it->second : VtValue();
+}
+
+// Returns whether the parameter `name` of `node` is authored with a vector type
+// (see IsVectorType).
+bool IsVectorParameter(const HdMaterialNode2& node, const TfToken& name) {
+  const TfToken type_name(SdfPath::JoinIdentifier(
+      HdMaterialNodeParameterSchemaTokens->typeName, name));
+  return IsVectorType(SdfSchema::GetInstance().FindType(
+      GetNodeParameter(node, type_name).GetWithDefault<TfToken>()));
 }
 
 // Returns whether ParsePreviewSurface reads textures from the UsdPreviewSurface
@@ -481,7 +492,14 @@ mitsuba::ref<mitsuba::Object> ParseNodeRecursive(
 
   mitsuba::Properties props(mitsuba_plugin_name);
   for (const auto& [param_token, param_value] : node.parameters) {
-    SetMitsubaPropertyFromValue(props, param_token.GetString(), param_value);
+    if (VtValue as_vec = VtValue::Cast<GfVec3d>(param_value);
+        !as_vec.IsEmpty() && IsVectorParameter(node, param_token)) {
+      const GfVec3d& vec = as_vec.UncheckedGet<GfVec3d>();
+      props.set(param_token.GetString(),
+                mitsuba::Vector<double, 3>(vec[0], vec[1], vec[2]));
+    } else {
+      SetMitsubaPropertyFromValue(props, param_token.GetString(), param_value);
+    }
   }
   if (mitsuba_plugin_name == "gridvolume" && props.has_property("filename") &&
       !props.has_property("grid")) {

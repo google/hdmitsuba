@@ -488,7 +488,7 @@ def usd_mitsuba_material_to_dict(
           type_name = attr.GetTypeName()
           if type_name == Sdf.ValueTypeNames.Color3f:
             result[name] = mi.scalar_rgb.ScalarColor3f(*value)
-          elif type_name == Sdf.ValueTypeNames.Float3:
+          elif isinstance(value, (Gf.Vec3h, Gf.Vec3f, Gf.Vec3d)):
             result[name] = tuple(value)
           elif type_name == Sdf.ValueTypeNames.Matrix3d:
             result[name] = mi.scalar_rgb.ScalarAffineTransform3f(
