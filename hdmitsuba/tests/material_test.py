@@ -43,6 +43,7 @@ import usd_render
         'texture_fallback_unauthored',
         'uv_texture',
         'uv_texture_scale_bias',
+        'vector_input',
         'volumes',
         'materialx',
         'materialx_bump',

@@ -65,7 +65,6 @@
 #include <pxr/imaging/hd/xformSchema.h>
 #include <pxr/imaging/hdsi/implicitSurfaceSceneIndex.h>
 #include <pxr/pxr.h>
-#include <pxr/usd/sdf/types.h>
 #include <pxr/usd/usd/attribute.h>
 #include <pxr/usd/usd/property.h>
 #include <pxr/usd/usdGeom/camera.h>
@@ -326,10 +325,7 @@ class HdMitsubaAttributesDataSource final : public HdContainerDataSource {
     if (!attribute_source) {
       return nullptr;
     }
-    TfToken role = attr.GetRoleName();
-    if (!attr.GetTypeName().IsArray() && (role == SdfValueRoleNames->Point ||
-                                          role == SdfValueRoleNames->Vector ||
-                                          role == SdfValueRoleNames->Normal)) {
+    if (IsVectorType(attr.GetTypeName())) {
       bool is_typed_value = false;
       std::string_view stem = name.GetString();
       if (absl::ConsumeSuffix(&stem, ":value")) {
