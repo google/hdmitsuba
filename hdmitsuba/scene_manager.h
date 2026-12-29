@@ -20,6 +20,7 @@
 #include <utility>
 
 #include <absl/base/const_init.h>
+#include <absl/container/btree_map.h>
 #include <absl/container/flat_hash_map.h>
 #include <absl/synchronization/mutex.h>
 #include <mitsuba/core/object.h>
@@ -52,6 +53,7 @@ class SceneManager {
   virtual void SyncMaterial(MaterialSpec spec) = 0;
 
   virtual void RemoveShape(const SdfPath& id) = 0;
+  virtual void RemoveCamera(const SdfPath& id) = 0;
   virtual void RemoveLight(const SdfPath& id) = 0;
   virtual void RemoveMaterial(const SdfPath& id) = 0;
 
@@ -105,7 +107,8 @@ class SceneManager {
   absl::flat_hash_map<SdfPath, ParticleFieldSpec, SdfPath::Hash>
       particle_field_specs_;
   absl::flat_hash_map<SdfPath, LightSpec, SdfPath::Hash> light_specs_;
-  absl::flat_hash_map<SdfPath, CameraSpec, SdfPath::Hash> camera_specs_;
+  // Ordered, so that ties between surface sensors of a shape are deterministic.
+  absl::btree_map<SdfPath, CameraSpec> camera_specs_;
   bool shape_sensors_dirty_ = false;
   bool has_pending_commits_ = true;
 

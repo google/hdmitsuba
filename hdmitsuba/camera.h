@@ -41,6 +41,8 @@ class HdMitsubaCamera final : public HdCamera {
   void Sync(HdSceneDelegate* sceneDelegate, HdRenderParam* renderParam,
             HdDirtyBits* dirtyBits) override;
 
+  void Finalize(HdRenderParam* renderParam) override;
+
  private:
   float GetHorizontalFieldOfView() const;
   float GetHorizontalPrincipalPointOffset() const;

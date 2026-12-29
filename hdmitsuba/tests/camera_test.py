@@ -271,6 +271,34 @@ def test_irradiancemeter_target_mesh_rebuild():
   )
 
 
+def test_irradiancemeter_removal():
+  """Tests that a removed irradiancemeter does not shadow its replacement."""
+  stage = Usd.Stage.CreateInMemory()
+  _create_plane_geometry(stage)
+  _define_light(stage)
+  light = UsdLux.DomeLight.Get(stage, '/light')
+  test_helpers.create_render_settings(stage, resolution=(16, 16), spp=4)
+
+  engine = usd_render.RenderEngine(stage)
+  for path, intensity in (('/Irr1', 0.5), ('/Irr2', 1.2), ('/Irr1', 0.25)):
+    camera_prim = UsdGeom.Camera.Define(stage, path).GetPrim()
+    for key, value in (
+        ('type', 'irradiancemeter'),
+        ('shape', '/mesh'),
+        ('film:rfilter:type', 'box'),
+    ):
+      camera_prim.CreateAttribute(
+          f'mitsuba:sensor:{key}', Sdf.ValueTypeNames.String
+      ).Set(value)
+    light.GetIntensityAttr().Set(intensity)
+    engine.configure(
+        hydra_delegate_id='HdMitsubaRendererPlugin', camera_path=path
+    )
+    image = engine.render()['color']
+    np.testing.assert_allclose(image[..., :3], intensity * np.pi, atol=1e-4)
+    stage.RemovePrim(path)
+
+
 def _assert_single_pixel_equal_to_offline(
     image_hd: np.ndarray,
     stage: Usd.Stage,
