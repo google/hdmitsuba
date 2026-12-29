@@ -163,6 +163,7 @@ You can configure the render delegate by authoring a `RenderSettings` prim insid
 *   **`mitsuba:seed`**: The random number generator seed offset (int, default `0`) passed to the Mitsuba integrator. Changing `mitsuba:seed` resets progressive accumulation.
 *   **`mitsuba:interactive_samples_per_pass`**: Number of samples per pixel rendered in each Hydra pass while `enableInteractive` is `true` (default `1`). Larger values reduce per-pass overhead (and, with kernel freezing enabled, are replayed as a single frozen kernel) at the cost of coarser progressive updates. Can be adjusted between passes (e.g., ramping per-pass SPP) without resetting progressive accumulation.
 *   **`mitsuba:interactive_downsample`**: Downsampling factor (int, default `2`, `1` disables) for the initial interactive preview pass after a camera or scene edit while `enableInteractive` is `true`. While continuously navigating or editing, `hdMitsuba` renders 1 SPP at `1/N` resolution and nearest-neighbor upscales the result to the full viewport; once edits stop, subsequent passes switch to full resolution and accumulate progressively to full convergence. Has no effect in batch mode (`enableInteractive = false`).
+*   **`mitsuba:batch_samples_per_pass`**: Maximum number of samples per pixel rendered at once in batch mode (`enableInteractive = false`; int, default `0` for no limit). Higher sample counts are split evenly into passes with different seeds, whose samples are combined within the same render call as if rendered at once. This reduces the floating point error of very high sample counts, and the memory use if Dr.Jit evaluates loops in wavefront mode. Use a limit of at least `128` with samplers other than `independent` (e.g., `stratified`), which stratify each pass separately and can be biased with fewer samples.
 *   **`mitsuba:integrator:type`**: The Mitsuba integrator to use (e.g., `path`, `volpath`, `aov`, `direct`).
 *   **`mitsuba:integrator:max_depth`**: Maximum path length for depth-supporting integrators (`path`, `volpath`, `volpathmis`, `ptracer`, `prb*`; int, `-1` for unlimited). When unset, defaults to `8` in interactive mode (`enableInteractive = true`) and Mitsuba's native `-1` in batch/offline renders.
 *   **`mitsuba:integrator:rr_depth`**: Path depth at which Russian roulette termination begins (int, default `5`).
@@ -245,7 +246,7 @@ plugins:
 ### Standard Hydra Viewport Settings
 *   **`enableInteractive`**:
     *   When `true` (default and in interactive viewports), the delegate runs in **progressive mode** (rendering sample-by-sample and clearing the accumulator instantly when the camera or objects move). Rendering each sample progressively has a high JIT tracing cost (unless kernel freezing is enabled), which means this mode should only be used in interactive viewports.
-    *   When `false` (in offline batch renderers, e.g., our Python render engine), the delegate renders all samples at once. Note that due to Mitsuba's JIT tracing, this is expected to be *significantly* faster than interactive mode.
+    *   When `false` (in offline batch renderers, e.g., our Python render engine), the delegate renders all samples at once, unless limited by `mitsuba:batch_samples_per_pass`. Note that due to Mitsuba's JIT tracing, this is expected to be *significantly* faster than interactive mode.
 
 
 ## 3. Authoring Example

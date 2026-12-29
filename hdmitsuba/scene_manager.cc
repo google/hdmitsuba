@@ -15,6 +15,7 @@
 #include "hdmitsuba/scene_manager.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -54,6 +55,7 @@
 #include <mitsuba/core/util.h>
 #include <mitsuba/render/film.h>
 #include <mitsuba/render/fwd.h>
+#include <mitsuba/render/imageblock.h>
 #include <mitsuba/render/integrator.h>
 #include <mitsuba/render/mesh.h>
 #include <mitsuba/render/scene.h>
@@ -374,8 +376,8 @@ LightSpec NormalizeEmitter(LightSpec spec, double area) {
 template <typename Float, typename Spectrum>
 class SceneModel final : public SceneManager {
  public:
-  MI_IMPORT_TYPES(BSDF, Emitter, Film, Integrator, Mesh, Scene, Sensor, Shape,
-                  Texture);
+  MI_IMPORT_TYPES(BSDF, Emitter, Film, ImageBlock, Integrator, Mesh, Scene,
+                  Sensor, Shape, Texture);
   using PrimTranslator = PrimTranslator<Float, Spectrum>;
 
   struct CommittedMesh {
@@ -1059,7 +1061,34 @@ class SceneModel final : public SceneManager {
       samples_to_render =
           std::max(0, std::min(interactive_samples_per_pass_, remaining));
     }
+    // Batch renders above `batch_samples_per_pass` accumulate multiple passes
+    // like interactive ones, but render all of them within this call.
+    const int pass_count = PassCount(target_sample_count);
+    const bool split_batch = pass_count > 1;
+    const bool multi_pass = progressive_rendering_ || split_batch;
+    // Averaging passes that are normalized by their own filter weights is
+    // biased for pixel filters other than `box`. Split renders instead sum up
+    // the film contents, i.e., weighted samples followed by their weight, and
+    // normalize them once like a single pass. Images of adjoint integrators are
+    // linear in the samples and can be averaged.
+    const bool develop =
+        !split_batch ||
+        dynamic_cast<mitsuba::AdjointIntegrator<Float, Spectrum>*>(
+            render_integrator) != nullptr;
+    // Custom integrators may return an image even if `develop` is false.
+    auto is_film_contents = [&](const TensorXf& tensor) {
+      return !develop &&
+             tensor.shape()[2] > film->base_channels().size() +
+                                     render_integrator->aov_names(film).size();
+    };
     auto average_accum = [&]() {
+      if (is_film_contents(pass_state.accum_buffer)) {
+        film->prepare(render_integrator->aov_names(film));
+        ref<ImageBlock> block =
+            new ImageBlock(pass_state.accum_buffer, film->crop_offset());
+        film->put_block(block.get());
+        return film->develop();
+      }
       return TensorXf(
           pass_state.accum_buffer.array() *
               dr::opaque<Float>(
@@ -1081,24 +1110,29 @@ class SceneModel final : public SceneManager {
       }
     };
     TensorXf display_result;
-    if (samples_to_render > 0) {
+    for (int pass = 0; pass < pass_count && samples_to_render > 0; ++pass) {
+      if (split_batch) {
+        // Split the samples evenly into passes that differ by at most one.
+        samples_to_render =
+            static_cast<int>((target_sample_count + pass) / pass_count);
+      }
       // 3. Render a chunk of samples
       TensorXf result;
       uint32_t pass_seed =
-          progressive_rendering_
-              ? mitsuba::sample_tea_32(
-                    seed_, static_cast<uint32_t>(
-                               pass_state.current_progressive_sample))
-                    .first
-              : seed_;
+          multi_pass ? mitsuba::sample_tea_32(
+                           seed_, static_cast<uint32_t>(
+                                      pass_state.current_progressive_sample))
+                           .first
+                     : seed_;
       if (frozen_render_) {
         result = frozen_render_->Render(
             scene_.get(), sensor, render_integrator, pass_seed,
-            static_cast<uint32_t>(samples_to_render));
+            static_cast<uint32_t>(samples_to_render), develop);
       } else {
         result = render_integrator->render(
             scene_.get(), sensor, pass_seed,
-            static_cast<uint32_t>(samples_to_render), true, true);
+            static_cast<uint32_t>(samples_to_render), develop, true);
+        if (result.empty()) result = film->storage();
       }
       if (new_crop_size.x() != result.shape()[1] ||
           new_crop_size.y() != result.shape()[0]) {
@@ -1109,15 +1143,17 @@ class SceneModel final : public SceneManager {
       }
 
       // 4. Accumulate and average
-      if (progressive_rendering_ && !render_coarse) {
+      if (multi_pass && !render_coarse) {
         pass_state.current_progressive_sample += samples_to_render;
         // integrator->render() returns the per-pass mean over samples_to_render
         // samples; weight by samples_to_render so passes of different sizes
         // (e.g. 7 spp at 2 spp/pass -> 2, 2, 2, 1) contribute equally per
-        // sample.
+        // sample. Film contents are already sums over the samples.
         auto weighted = [&]() {
           return result.array() *
-                 dr::opaque<Float>(static_cast<float>(samples_to_render));
+                 dr::opaque<Float>(is_film_contents(result)
+                                       ? 1.0f
+                                       : static_cast<float>(samples_to_render));
         };
         if (pass_state.current_progressive_sample == samples_to_render ||
             pass_state.accum_buffer.empty()) {
@@ -1136,13 +1172,16 @@ class SceneModel final : public SceneManager {
       } else {
         display_result = std::move(result);
       }
-    } else if (denoise_dirty && !pass_state.accum_buffer.empty() &&
-               pass_state.current_progressive_sample > 0) {
-      display_result = average_accum();
-    } else {
-      // Already converged, ensure buffers are marked as converged.
-      set_converged(true);
-      return;
+    }
+    if (display_result.empty()) {
+      if (denoise_dirty && !pass_state.accum_buffer.empty() &&
+          pass_state.current_progressive_sample > 0) {
+        display_result = average_accum();
+      } else {
+        // Already converged, ensure buffers are marked as converged.
+        set_converged(true);
+        return;
+      }
     }
 
     // 5. Copy the data to the output render buffers.
@@ -1284,6 +1323,16 @@ class SceneModel final : public SceneManager {
         GetSetting<int>(namespaced_settings,
                         HdMitsubaRenderSettingsTokens->interactive_downsample)
             .value_or(kDefaultInteractiveDownsample));
+    const int new_batch_samples_per_pass = std::max(
+        0,
+        GetSetting<int>(namespaced_settings,
+                        HdMitsubaRenderSettingsTokens->batch_samples_per_pass)
+            .value_or(0));
+    if (new_batch_samples_per_pass != batch_samples_per_pass_) {
+      batch_samples_per_pass_ = new_batch_samples_per_pass;
+      // The ray cones of split batch renders depend on both sample counts.
+      if (!progressive_rendering_) MarkSensorsForRebuild();
+    }
     PluginSpecNode integrator_spec = ParsePluginSpec(
         namespaced_settings, "mitsuba:integrator:", /*default_type=*/"path");
     const bool has_hide_emitters =
@@ -1332,6 +1381,9 @@ class SceneModel final : public SceneManager {
             .value_or(static_cast<int64_t>(kDefaultSampleCount))));
     if (clamped_samples != sample_count_) {
       sample_count_ = clamped_samples;
+      if (!progressive_rendering_ && batch_samples_per_pass_ > 0) {
+        MarkSensorsForRebuild();
+      }
       ResetAllPasses();
     }
     const uint32_t new_seed = static_cast<uint32_t>(
@@ -1550,10 +1602,25 @@ class SceneModel final : public SceneManager {
     // per-pass small sample counts into biased grids.
     static const absl::NoDestructor<PluginSpecNode> kIndependentSampler(
         "independent");
-    return PrimTranslator::BuildSensor(
-        spec, /*use_box_filter=*/progressive_rendering_ || denoise_,
-        progressive_rendering_ ? *kIndependentSampler : sampler_spec_,
-        /*force_independent_sampler=*/progressive_rendering_);
+    auto build = [&](const CameraSpec& camera_spec) {
+      return PrimTranslator::BuildSensor(
+          camera_spec, /*use_box_filter=*/progressive_rendering_ || denoise_,
+          progressive_rendering_ ? *kIndependentSampler : sampler_spec_,
+          /*force_independent_sampler=*/progressive_rendering_);
+    };
+    auto result = build(spec);
+    if (!result.sensor || !result.sensor->jitter()) return result;
+    const int pass_count = PassCount(
+        result.has_camera_sampler ? result.sensor->sampler()->sample_count()
+                                  : sample_count_);
+    if (pass_count <= 1) return result;
+    // With N jittered samples per pixel, Mitsuba filters textures for 1/sqrt(N)
+    // of the extent of a pixel, where N only counts the samples of one pass.
+    // Shrink the ray cones of split renders to account for all passes.
+    CameraSpec split_spec = spec;
+    split_spec.sensor_spec.params["cone_scale"] =
+        VtValue(result.sensor->cone_scale() / std::sqrt(pass_count));
+    return build(split_spec);
   }
 
   struct BuiltCamera {
@@ -2459,6 +2526,14 @@ class SceneModel final : public SceneManager {
     return pass_state.active_camera_sample_count.value_or(sample_count_);
   }
 
+  // Returns the number of passes that a single `Render()` call splits
+  // `sample_count` samples per pixel into.
+  int PassCount(size_t sample_count) const {
+    if (progressive_rendering_ || batch_samples_per_pass_ == 0) return 1;
+    return static_cast<int>((sample_count + batch_samples_per_pass_ - 1) /
+                            batch_samples_per_pass_);
+  }
+
   const RenderPassState* FindPassState(const HdRenderPass* render_pass) const {
     auto it = pass_aov_states_.find(render_pass);
     return it != pass_aov_states_.end() ? &it->second : nullptr;
@@ -2483,6 +2558,7 @@ class SceneModel final : public SceneManager {
   uint32_t seed_ = 0;
   int interactive_samples_per_pass_ = 0;
   int interactive_downsample_ = kDefaultInteractiveDownsample;
+  int batch_samples_per_pass_ = 0;
 
   // Progressive rendering state
   bool progressive_rendering_ = false;

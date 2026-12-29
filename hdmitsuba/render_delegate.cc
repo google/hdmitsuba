@@ -121,6 +121,8 @@ HdMitsubaRenderDelegate::HdMitsubaRenderDelegate(
       {"Interactive Downsample Factor",
        HdMitsubaRenderSettingsTokens->interactive_downsample,
        VtValue(kDefaultInteractiveDownsample)},
+      {"Batch Samples Per Pass",
+       HdMitsubaRenderSettingsTokens->batch_samples_per_pass, VtValue(0)},
       {"Integrator Type", HdMitsubaRenderSettingsTokens->integrator_type,
        VtValue(std::string("path"))},
       {"Max Path Depth", HdMitsubaRenderSettingsTokens->integrator_max_depth,
