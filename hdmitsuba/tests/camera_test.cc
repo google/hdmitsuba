@@ -298,8 +298,9 @@ TEST(FramebufferCopyTest, UpscalingNearestNeighbor) {
   }
   buf.Unmap();
 
-  // Odd-width integer upscaling (2x1 -> 5x2): x={0,1,2}->3, x={3,4}->7.
-  const float int_src[] = {3.f, 7.f};
+  // Odd-width integer upscaling (2x1 -> 5x2): x={0,1,2}->3, x={3,4}->7,
+  // rounding to the nearest integer.
+  const float int_src[] = {3.f, 6.9999995f};
   HdMitsubaRenderBuffer int_buf(SdfPath("/up_int"));
   ASSERT_TRUE(int_buf.Allocate(GfVec3i(5, 2, 1), HdFormatInt32, false));
   CopyFromHostToRenderBuffer(&int_buf, int_src, ShapeOnlyTensor{{1, 2, 1}}, 0,
