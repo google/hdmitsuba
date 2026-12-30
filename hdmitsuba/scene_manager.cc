@@ -1330,7 +1330,7 @@ class SceneModel final : public SceneManager {
             .value_or(0));
     if (new_batch_samples_per_pass != batch_samples_per_pass_) {
       batch_samples_per_pass_ = new_batch_samples_per_pass;
-      // The ray cones of split batch renders depend on both sample counts.
+      // The ray cones of multi-pass renders depend on the sample counts.
       if (!progressive_rendering_) MarkSensorsForRebuild();
     }
     PluginSpecNode integrator_spec = ParsePluginSpec(
@@ -1381,7 +1381,7 @@ class SceneModel final : public SceneManager {
             .value_or(static_cast<int64_t>(kDefaultSampleCount))));
     if (clamped_samples != sample_count_) {
       sample_count_ = clamped_samples;
-      if (!progressive_rendering_ && batch_samples_per_pass_ > 0) {
+      if (progressive_rendering_ || batch_samples_per_pass_ > 0) {
         MarkSensorsForRebuild();
       }
       ResetAllPasses();
@@ -1610,13 +1610,17 @@ class SceneModel final : public SceneManager {
     };
     auto result = build(spec);
     if (!result.sensor || !result.sensor->jitter()) return result;
-    const int pass_count = PassCount(
-        result.has_camera_sampler ? result.sensor->sampler()->sample_count()
-                                  : sample_count_);
-    if (pass_count <= 1) return result;
+    const size_t sample_count = result.has_camera_sampler
+                                    ? result.sensor->sampler()->sample_count()
+                                    : sample_count_;
     // With N jittered samples per pixel, Mitsuba filters textures for 1/sqrt(N)
     // of the extent of a pixel, where N only counts the samples of one pass.
-    // Shrink the ray cones of split renders to account for all passes.
+    // Shrink the ray cones to account for all passes. Interactive passes can
+    // change their size without rebuilding the sensor, so assume one sample.
+    const int pass_count = progressive_rendering_
+                               ? static_cast<int>(sample_count)
+                               : PassCount(sample_count);
+    if (pass_count <= 1) return result;
     CameraSpec split_spec = spec;
     split_spec.sensor_spec.params["cone_scale"] =
         VtValue(result.sensor->cone_scale() / std::sqrt(pass_count));
