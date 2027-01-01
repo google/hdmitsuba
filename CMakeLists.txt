@@ -50,20 +50,21 @@ else()
   set(PLATFORM_ORIGIN "$ORIGIN")
 endif()
 
-# Build Abseil before adding project-wide arch/warning flags so native flags
-# (e.g. /arch:AVX2 on MSVC, -march=haswell on GCC) do not leak into Abseil.
-message(STATUS "hdmitsuba: Building Abseil from submodule as shared libraries...")
+# Build Abseil statically with hidden visibility before adding project-wide
+# arch/warning flags so native flags (e.g. /arch:AVX2 on MSVC, -march=haswell
+# on GCC) do not leak into Abseil and no Abseil shared libraries need to be
+# installed or relocated.
+message(STATUS "hdmitsuba: Building Abseil from submodule as static libraries...")
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/abseil-cpp/CMakeLists.txt")
   message(FATAL_ERROR "Abseil submodule is missing. Please run: git submodule update --init --recursive")
 endif()
-set(ABSL_PROPAGATE_CXX_STD ON CACHE INTERNAL "Use project C++ standard")
-set(ABSL_ENABLE_INSTALL ON CACHE INTERNAL "Enable install rule")
-set(BUILD_SHARED_LIBS ON)
-# Place all Abseil shared libraries in one directory so build-tree RPATHs find
-# private Abseil dependencies (e.g. absl::log) ahead of any system/prefix copy.
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+set(ABSL_ENABLE_INSTALL OFF CACHE INTERNAL "Disable install rule")
+set(BUILD_SHARED_LIBS OFF)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 add_subdirectory(third_party/abseil-cpp)
-unset(CMAKE_LIBRARY_OUTPUT_DIRECTORY)
+unset(CMAKE_VISIBILITY_INLINES_HIDDEN)
+unset(CMAKE_CXX_VISIBILITY_PRESET)
 unset(BUILD_SHARED_LIBS)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
