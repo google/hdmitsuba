@@ -205,7 +205,7 @@ set_target_properties(hdMitsuba PROPERTIES
   WINDOWS_EXPORT_ALL_SYMBOLS ON
   RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_BINARY_DIR}>"
   LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_BINARY_DIR}>"
-  INSTALL_RPATH "${PLATFORM_ORIGIN}/../../lib"
+  INSTALL_RPATH "${PLATFORM_ORIGIN}/../../lib/mitsuba;${PLATFORM_ORIGIN}/../../lib${HDMITSUBA_HOST_INSTALL_RPATH}"
 )
 
 # Copy plugInfo.json and resources to the build directory for runtime loading
@@ -224,7 +224,7 @@ target_link_libraries(hdmitsuba_ext PRIVATE
   ${_mitsuba_libs}
 )
 set_target_properties(hdmitsuba_ext PROPERTIES
-  INSTALL_RPATH "${PLATFORM_ORIGIN}/../../../plugin/usd;${PLATFORM_ORIGIN}/../../../lib"
+  INSTALL_RPATH "${PLATFORM_ORIGIN}/../../../plugin/usd;${PLATFORM_ORIGIN}/../../../lib/mitsuba;${PLATFORM_ORIGIN}/../../../lib${HDMITSUBA_HOST_INSTALL_RPATH}"
 )
 
 # --- C++ Unit Tests ---

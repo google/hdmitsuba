@@ -89,11 +89,30 @@ cmake --build build-blender
 
 To avoid conflicts with the MaterialX version of a host application, MaterialX can be linked statically into `hdMitsuba` with hidden symbols. Build MaterialX with `-DMATERIALX_BUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON`, and pass its installation prefix as `-DHDMITSUBA_STATIC_MATERIALX_DIR="/path/to/static/materialx"`.
 
+### Installation
+
+`hdMitsuba` can be used directly from the build directory (see below). To install it instead, run:
+
+```bash
+cmake --install build --prefix /path/to/hdmitsuba
+
+source /path/to/hdmitsuba/setpath.sh
+render_scene_cli --scene /path/to/scene.usd
+```
+
+On Linux and macOS, the installation includes Mitsuba and the MaterialX standard libraries, and can be moved to another location or machine:
+
+*   `patchelf` is required on Linux.
+*   After rebuilding Mitsuba, run `cmake --install` again to update the included copy.
+*   Mitsuba and `hdMitsuba` are built with `-march=native` by default. To support other CPUs, configure them with e.g. `-DMI_NATIVE_FLAGS=-march=haswell` and `-DHDMITSUBA_NATIVE_FLAGS=-march=haswell`, respectively.
+*   OpenUSD and its dependencies are not included: use the same OpenUSD and Python versions as for the build, and add the Python modules of OpenUSD to `PYTHONPATH` if needed. On another machine, `setpath.sh` finds the libraries of an active `conda` environment. For other OpenUSD installations on Linux, add their `lib` directory to `LD_LIBRARY_PATH`.
+*   Without `HDMITSUBA_STATIC_MATERIALX_DIR`, the MaterialX libraries must also be available at runtime.
+
 ## Running Tests
 
-The built binaries locate the USD and Mitsuba libraries through their RPATH (which refers to the USD installation and the Mitsuba build directory), so `LD_LIBRARY_PATH` does not need to be set. Only two things need to be configured:
+The binaries in the build directory locate the USD and Mitsuba libraries through their RPATH (which refers to the USD installation and the Mitsuba build directory), so `LD_LIBRARY_PATH` does not need to be set. Only two things need to be configured:
 
-*   `PXR_PLUGINPATH_NAME` must contain the directory of the `hdMitsuba` plugin (`build/hdmitsuba`, or `<prefix>/plugin/usd` after `cmake --install build --prefix <prefix>`). This is all that is needed to use the delegate in an existing USD application such as `usdview`: in a Python process, the delegate itself makes the Python modules of the Mitsuba build importable.
+*   `PXR_PLUGINPATH_NAME` must contain the directory of the `hdMitsuba` plugin (`build/hdmitsuba`, or `<prefix>/plugin/usd` after `cmake --install build --prefix <prefix>`). This is all that is needed to use the delegate in an existing USD application such as `usdview`: in a Python process, the delegate itself makes the Python modules of Mitsuba importable.
 *   `PYTHONPATH` must additionally contain the Python modules of this project, Mitsuba and USD to run the tests, the render CLI or the offline translator.
 
 ### Environment Setup

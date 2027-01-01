@@ -47,10 +47,12 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 if(APPLE)
   set(PLATFORM_ORIGIN "@loader_path")
+  set(HDMITSUBA_HOST_INSTALL_RPATH ";@executable_path/../lib")
   string(APPEND CMAKE_SHARED_LINKER_FLAGS " -Wl,-dead_strip_dylibs")
   string(APPEND CMAKE_MODULE_LINKER_FLAGS " -Wl,-dead_strip_dylibs")
 else()
   set(PLATFORM_ORIGIN "$ORIGIN")
+  set(HDMITSUBA_HOST_INSTALL_RPATH "")
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     string(APPEND CMAKE_SHARED_LINKER_FLAGS " -Wl,--as-needed")
     string(APPEND CMAKE_MODULE_LINKER_FLAGS " -Wl,--as-needed")
@@ -303,15 +305,23 @@ if(NOT EXISTS "${MITSUBA_DIR}/ext/nanobind/CMakeLists.txt")
   message(FATAL_ERROR "Nanobind not found in Mitsuba directory: ${MITSUBA_DIR}/ext/nanobind. Please ensure MITSUBA_DIR is correct.")
 endif()
 add_subdirectory(${MITSUBA_DIR}/ext/nanobind ${CMAKE_CURRENT_BINARY_DIR}/nanobind)
-if(Houdini_FOUND OR Blender_FOUND)
+if(Houdini_FOUND OR Blender_FOUND OR NOT WIN32)
   # Build nanobind_backend for the host's bundled Python so split-mode Mitsuba
-  # Python bindings can be imported without modifying its site-packages.
+  # Python bindings can be imported without modifying its site-packages. It is
+  # also part of the installation.
   set(_nb_init "${MITSUBA_DIR}/ext/nanobind/nanobind-backend/src/nanobind_backend/__init__.py")
   if(COMMAND nanobind_add_backend AND EXISTS "${_nb_init}")
     nanobind_add_backend(_nb_backend_v1 NB_SUPPRESS_WARNINGS)
     set_target_properties(_nb_backend_v1 PROPERTIES
       LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/nanobind_backend")
     file(COPY "${_nb_init}" DESTINATION "${CMAKE_BINARY_DIR}/nanobind_backend")
+    if(NOT WIN32)
+      # Install next to the Mitsuba modules, which the delegate adds to sys.path.
+      install(TARGETS _nb_backend_v1
+        LIBRARY DESTINATION lib/mitsuba/python/nanobind_backend)
+      install(FILES "${_nb_init}"
+        DESTINATION lib/mitsuba/python/nanobind_backend)
+    endif()
   endif()
 endif()
 
@@ -371,3 +381,79 @@ install(PROGRAMS render_engine/render_scene_cli.py
   DESTINATION bin
   RENAME render_scene_cli
 )
+
+# Make the installation relocatable by including Mitsuba and the MaterialX
+# standard libraries (not yet supported on Windows).
+if(NOT WIN32)
+  get_filename_component(_mitsuba_lib_dir "${MITSUBA_LIBRARY}" DIRECTORY)
+  file(GLOB _mitsuba_shared_libs
+    "${_mitsuba_lib_dir}/lib*${CMAKE_SHARED_LIBRARY_SUFFIX}"
+    "${_mitsuba_lib_dir}/lib*${CMAKE_SHARED_LIBRARY_SUFFIX}.*"
+  )
+  install(PROGRAMS ${_mitsuba_shared_libs} DESTINATION lib/mitsuba)
+
+  install(DIRECTORY "${_mitsuba_lib_dir}/plugins"
+    DESTINATION lib/mitsuba
+    FILES_MATCHING PATTERN "*${CMAKE_SHARED_LIBRARY_SUFFIX}"
+  )
+  install(DIRECTORY "${_mitsuba_lib_dir}/data"
+    DESTINATION lib/mitsuba
+  )
+  install(DIRECTORY "${_mitsuba_lib_dir}/python"
+    DESTINATION lib/mitsuba
+    PATTERN "*.pyi" EXCLUDE
+    PATTERN "_python" EXCLUDE
+    PATTERN "test" EXCLUDE
+    PATTERN "__pycache__" EXCLUDE
+    PATTERN "*.pyc" EXCLUDE
+  )
+
+  if(NOT MATERIALX_STDLIB_DIR OR NOT EXISTS "${MATERIALX_STDLIB_DIR}")
+    message(FATAL_ERROR
+      "The MaterialX standard libraries do not exist "
+      "(MATERIALX_STDLIB_DIR='${MATERIALX_STDLIB_DIR}').")
+  endif()
+  install(DIRECTORY "${MATERIALX_STDLIB_DIR}/"
+    DESTINATION plugin/usd/resources/materialx/libraries
+  )
+
+  install(FILES LICENSE DESTINATION .)
+  install(FILES third_party/abseil-cpp/LICENSE DESTINATION licenses/abseil-cpp)
+  if(HDMITSUBA_STATIC_MATERIALX_DIR)
+    install(FILES "${HDMITSUBA_STATIC_MATERIALX_DIR}/LICENSE"
+      DESTINATION licenses/materialx)
+  endif()
+  file(GLOB _mitsuba_licenses RELATIVE "${MITSUBA_DIR}"
+    "${MITSUBA_DIR}/LICENSE*"
+    "${MITSUBA_DIR}/ext/*/LICENSE*"
+    "${MITSUBA_DIR}/ext/drjit/ext/*/LICENSE*"
+    "${MITSUBA_DIR}/ext/drjit/ext/drjit-core/ext/*/LICENSE*"
+  )
+  foreach(_license IN LISTS _mitsuba_licenses)
+    get_filename_component(_license_dir "${_license}" DIRECTORY)
+    install(FILES "${MITSUBA_DIR}/${_license}"
+      DESTINATION "licenses/mitsuba3/${_license_dir}")
+  endforeach()
+  install(FILES cmake/install_setpath.sh DESTINATION . RENAME setpath.sh)
+
+  set(_mitsuba_build_lib_dirs)
+  foreach(_lib IN ITEMS
+      "${MITSUBA_LIBRARY}"
+      "${DRJIT_CORE_LIBRARY}"
+      "${DRJIT_EXTRA_LIBRARY}"
+      "${NANOTHREAD_LIBRARY}")
+    if(_lib)
+      get_filename_component(_d "${_lib}" DIRECTORY)
+      get_filename_component(_d_real "${_d}" REALPATH)
+      list(APPEND _mitsuba_build_lib_dirs "${_d}" "${_d_real}")
+    endif()
+  endforeach()
+  list(REMOVE_DUPLICATES _mitsuba_build_lib_dirs)
+
+  configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/InstallFixup.cmake.in"
+    "${CMAKE_BINARY_DIR}/InstallFixup.cmake"
+    @ONLY
+  )
+  install(SCRIPT "${CMAKE_BINARY_DIR}/InstallFixup.cmake")
+endif()

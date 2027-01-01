@@ -39,7 +39,7 @@ target_link_libraries(usd_render PRIVATE
 )
 set_target_properties(usd_render PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-  INSTALL_RPATH "${PLATFORM_ORIGIN}/../../lib"
+  INSTALL_RPATH "${PLATFORM_ORIGIN}/../../lib${HDMITSUBA_HOST_INSTALL_RPATH}"
 )
 
 # --- Installation Rules ---
