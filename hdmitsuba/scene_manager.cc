@@ -336,9 +336,9 @@ SharedShapeChildren ExtractSharedShapeChildren(PluginSpecNode* shape_spec,
     return object;
   };
   return {
-      .bsdf = extract("bsdf", mitsuba::ObjectType::BSDF),
-      .interior = extract("interior", mitsuba::ObjectType::Medium),
-      .exterior = extract("exterior", mitsuba::ObjectType::Medium),
+      extract("bsdf", mitsuba::ObjectType::BSDF),
+      extract("interior", mitsuba::ObjectType::Medium),
+      extract("exterior", mitsuba::ObjectType::Medium),
   };
 }
 
@@ -517,17 +517,8 @@ class SceneModel final : public SceneManager {
       bsdf = fallback_bsdf.get();
     }
     return {
-        .fallback_bsdf = std::move(fallback_bsdf),
-        .value =
-            {
-                .bsdf = bsdf,
-                .emitter = emitter,
-                .sensor = sensor,
-                .interior = interior,
-                .exterior = exterior,
-                .visibility = visibility,
-                .shape_spec = &shape_spec,
-            },
+        std::move(fallback_bsdf),
+        {bsdf, emitter, sensor, interior, exterior, visibility, &shape_spec},
     };
   }
 

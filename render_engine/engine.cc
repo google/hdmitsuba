@@ -375,11 +375,11 @@ std::vector<RenderEngine::AovInfo> ResolveAovInfos(
     aovs = ReadRenderVars(render_settings);
   }
   if (aovs.empty()) {
-    aovs.push_back({.renderVarPath = SdfPath{"/Render/Vars/color"},
-                    .dataType = SdfValueTypeNames->Color3f.GetAsToken(),
-                    .sourceName = "color",
-                    .sourceType = TfToken{},
-                    .namespacedSettings = VtDictionary{}});
+    UsdRenderSpec::RenderVar default_aov;
+    default_aov.renderVarPath = SdfPath{"/Render/Vars/color"};
+    default_aov.dataType = SdfValueTypeNames->Color3f.GetAsToken();
+    default_aov.sourceName = "color";
+    aovs.push_back(std::move(default_aov));
   }
   std::vector<RenderEngine::AovInfo> aov_infos =
       GetAovInfos(render_delegate, std::move(aovs));
