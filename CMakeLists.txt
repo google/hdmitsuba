@@ -139,38 +139,48 @@ if(NOT Houdini_FOUND AND NOT Blender_FOUND)
   find_package(OpenImageDenoise 2.1 QUIET)
 endif()
 
-find_library(MITSUBA_LIBRARY
-  NAMES mitsuba
-  PATHS ${MITSUBA_BUILD_DIR}
-  PATH_SUFFIXES "" "dist"
-  NO_DEFAULT_PATH
-)
+function(_hdmitsuba_find_mitsuba_lib out_var lib_name)
+  set(_configs "${CMAKE_BUILD_TYPE}" Release RelWithDebInfo Debug MinSizeRel)
+  list(REMOVE_DUPLICATES _configs)
+
+  set(_suffixes ${_configs})
+  foreach(_dir IN LISTS ARGN)
+    list(APPEND _suffixes "${_dir}")
+    foreach(_cfg IN LISTS _configs)
+      list(APPEND _suffixes "${_dir}/${_cfg}")
+    endforeach()
+  endforeach()
+
+  find_library(${out_var}
+    NAMES ${lib_name}
+    PATHS ${MITSUBA_BUILD_DIR}
+    PATH_SUFFIXES "" ${_suffixes}
+    NO_DEFAULT_PATH
+  )
+endfunction()
+
+_hdmitsuba_find_mitsuba_lib(MITSUBA_LIBRARY mitsuba "dist" "src")
 if(NOT MITSUBA_LIBRARY)
   message(FATAL_ERROR "Could not find libmitsuba in ${MITSUBA_BUILD_DIR}")
 endif()
 
-find_library(DRJIT_CORE_LIBRARY
-  NAMES drjit-core
-  PATHS ${MITSUBA_BUILD_DIR}
-  PATH_SUFFIXES "" "dist" "ext/drjit" "ext/drjit/drjit-core" "ext_build/drjit" "ext_build/drjit/drjit-core"
-  NO_DEFAULT_PATH
+_hdmitsuba_find_mitsuba_lib(DRJIT_CORE_LIBRARY drjit-core
+  "dist" "ext/drjit" "ext/drjit/drjit-core" "ext/drjit/ext/drjit-core"
+  "ext_build/drjit" "ext_build/drjit/drjit-core"
 )
 if(NOT DRJIT_CORE_LIBRARY)
   message(FATAL_ERROR "Could not find libdrjit-core in ${MITSUBA_BUILD_DIR}")
 endif()
 
-find_library(DRJIT_EXTRA_LIBRARY
-  NAMES drjit-extra
-  PATHS ${MITSUBA_BUILD_DIR}
-  PATH_SUFFIXES "" "dist" "ext/drjit" "ext/drjit/drjit-extra" "ext_build/drjit" "ext_build/drjit/drjit-extra"
-  NO_DEFAULT_PATH
+_hdmitsuba_find_mitsuba_lib(DRJIT_EXTRA_LIBRARY drjit-extra
+  "dist" "ext/drjit" "ext/drjit/drjit-extra" "ext/drjit/src/extra"
+  "ext_build/drjit" "ext_build/drjit/drjit-extra"
 )
 
-find_library(NANOTHREAD_LIBRARY
-  NAMES nanothread
-  PATHS ${MITSUBA_BUILD_DIR}
-  PATH_SUFFIXES "" "dist" "ext/drjit" "ext/drjit/nanothread" "ext_build/drjit" "ext_build/drjit/nanothread"
-  NO_DEFAULT_PATH
+_hdmitsuba_find_mitsuba_lib(NANOTHREAD_LIBRARY nanothread
+  "dist" "ext/drjit" "ext/drjit/nanothread"
+  "ext/drjit/ext/drjit-core/ext/nanothread"
+  "ext_build/drjit" "ext_build/drjit/nanothread"
 )
 if(NOT NANOTHREAD_LIBRARY)
   message(FATAL_ERROR "Could not find libnanothread in ${MITSUBA_BUILD_DIR}")
