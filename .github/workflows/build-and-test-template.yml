@@ -52,6 +52,7 @@ jobs:
       run: |
         sudo apt-get update
         sudo apt-get install -y llvm-19-dev || sudo apt-get install -y llvm-18-dev
+        sudo apt-get install -y patchelf
 
     - name: Install Conda Dependencies
       env:
@@ -221,6 +222,57 @@ jobs:
     - name: Check C++ Formatting
       run: |
         git ls-files '*.cc' '*.h' | xargs clang-format --dry-run --Werror
+
+    - name: Test Installation with Static MaterialX (Linux, macOS)
+      if: runner.os != 'Windows'
+      timeout-minutes: 15
+      env:
+        COMPILER_CC: ${{ inputs.compiler_cc }}
+        COMPILER_CXX: ${{ inputs.compiler_cxx }}
+      run: |
+        set -o pipefail
+        curl -fsSL https://github.com/AcademySoftwareFoundation/MaterialX/archive/refs/tags/v1.39.5.tar.gz | tar xz -C "$RUNNER_TEMP"
+        # Keep one shader generator enabled, as MaterialX otherwise does not
+        # install its standard libraries.
+        CC="$COMPILER_CC" CXX="$COMPILER_CXX" cmake -S "$RUNNER_TEMP/MaterialX-1.39.5" -B "$RUNNER_TEMP/materialx-build" -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/materialx-static" \
+          -DMATERIALX_BUILD_SHARED_LIBS=OFF \
+          -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+          -DMATERIALX_BUILD_GEN_MSL=OFF \
+          -DMATERIALX_BUILD_GEN_OSL=OFF \
+          -DMATERIALX_BUILD_GEN_MDL=OFF \
+          -DMATERIALX_BUILD_GEN_SLANG=OFF \
+          -DMATERIALX_BUILD_RENDER=OFF
+        cmake --build "$RUNNER_TEMP/materialx-build" --target install
+
+        cmake build -DHDMITSUBA_STATIC_MATERIALX_DIR="$RUNNER_TEMP/materialx-static"
+        cmake --build build
+        cmake --install build --prefix "$RUNNER_TEMP/staging"
+
+        # Verify the bundled Mitsuba RPATH comes first and the Mitsuba build dir
+        # is not referenced by the installed delegate.
+        if [ "$(uname -s)" = "Darwin" ]; then
+          _rpaths="$(otool -l "$RUNNER_TEMP/staging/plugin/usd/libhdMitsuba.dylib" | awk '/cmd LC_RPATH/{getline; getline; print $2}')"
+          [ "$(echo "$_rpaths" | head -n 1)" = "@loader_path/../../lib/mitsuba" ]
+        else
+          _rpaths="$(patchelf --print-rpath "$RUNNER_TEMP/staging/plugin/usd/libhdMitsuba.so")"
+          [ "${_rpaths%%:*}" = '$ORIGIN/../../lib/mitsuba' ]
+        fi
+        if echo "$_rpaths" | grep -q "mitsuba3/build"; then exit 1; fi
+
+        # Move the installation and hide the build directories and the static
+        # MaterialX installation to check that it is relocatable.
+        mv "$RUNNER_TEMP/staging" "$RUNNER_TEMP/hdmitsuba"
+        mv "$RUNNER_TEMP/materialx-static" "$RUNNER_TEMP/materialx-static-hidden"
+        mv build build-hidden
+        mv third_party/mitsuba3/build third_party/mitsuba3/build-hidden
+        source "$RUNNER_TEMP/hdmitsuba/setpath.sh"
+        render_scene_cli --scene hdmitsuba/test_assets/materials/materialx.usda \
+          --variant llvm_ad_rgb --width 64 --spp 4 --output "$RUNNER_TEMP/install.exr" 2>&1 | tee "$RUNNER_TEMP/install.log"
+        # Missing MaterialX standard libraries only cause warnings.
+        if grep "Unsupported MaterialX node" "$RUNNER_TEMP/install.log"; then exit 1; fi
+        mv third_party/mitsuba3/build-hidden third_party/mitsuba3/build # For actions/cache
 
     - name: Upload macOS Crash Reports
       if: failure() && runner.os == 'macOS'

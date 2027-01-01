@@ -36,6 +36,7 @@
 #include <absl/strings/str_format.h>
 #include <absl/strings/strip.h>
 #include <absl/synchronization/mutex.h>
+#include <pxr/base/arch/symbols.h>
 #include <pxr/base/gf/matrix3d.h>
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/base/gf/vec2d.h>
@@ -112,6 +113,15 @@ const mx::ConstDocumentPtr& GetMaterialXStdLibraries() {
       search_path.append(mx::FileSearchPath(TfGetenv(env)));
     }
     search_path.append(mx::getEnvironmentPath());
+    // Installations include the standard libraries next to libhdMitsuba.
+    std::string module_path;
+    ArchGetAddressInfo(reinterpret_cast<void*>(&GetMaterialXStdLibraries),
+                       &module_path, nullptr, nullptr, nullptr);
+    if (mx::FilePath bundled_dir = mx::FilePath(module_path).getParentPath() /
+                                   "resources/materialx/libraries";
+        bundled_dir.exists()) {
+      search_path.append(bundled_dir);
+    }
     if (mx::FilePath build_dir(HDMITSUBA_MATERIALX_STDLIB_DIR);
         !build_dir.isEmpty() && build_dir.exists()) {
       search_path.append(build_dir);

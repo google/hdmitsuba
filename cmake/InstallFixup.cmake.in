@@ -1,0 +1,164 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Post-install fixup: sets relative RPATHs and strips bundled Mitsuba binaries,
+# prioritizes relative RPATHs and drops the Mitsuba build directory from
+# hdMitsuba binaries, gives them precedence over LD_LIBRARY_PATH on Linux, and
+# ad-hoc signs Mach-O binaries on macOS.
+
+set(_prefix "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}")
+set(_mi_dir "${_prefix}/lib/mitsuba")
+set(_mi_build_lib_dirs "@_mitsuba_build_lib_dirs@")
+set(_strip "")
+if(CMAKE_INSTALL_DO_STRIP)
+  set(_strip "@CMAKE_STRIP@")
+endif()
+
+function(_hdmitsuba_exec out_var)
+  execute_process(COMMAND ${ARGN}
+    OUTPUT_VARIABLE _out ERROR_VARIABLE _err RESULT_VARIABLE _rc)
+  if(NOT _rc EQUAL 0)
+    message(FATAL_ERROR "InstallFixup: command failed (${ARGN}): ${_err}")
+  endif()
+  if(NOT out_var STREQUAL "")
+    set(${out_var} "${_out}" PARENT_SCOPE)
+  endif()
+endfunction()
+
+function(_hdmitsuba_get_darwin_rpaths out_var file)
+  _hdmitsuba_exec(_l_out otool -l "${file}")
+  string(REGEX MATCHALL "cmd LC_RPATH\n[^\n]*\n[ \t]+path [^\n]+ \\(offset"
+    _rpath_cmds "${_l_out}")
+  set(_rpaths)
+  foreach(_cmd IN LISTS _rpath_cmds)
+    if(_cmd MATCHES "\n[ \t]+path ([^\n]+) \\(offset")
+      list(APPEND _rpaths "${CMAKE_MATCH_1}")
+    endif()
+  endforeach()
+  set(${out_var} "${_rpaths}" PARENT_SCOPE)
+endfunction()
+
+function(_hdmitsuba_set_darwin_rpaths file)
+  set(_desired ${ARGN})
+  _hdmitsuba_get_darwin_rpaths(_current "${file}")
+  if(_current STREQUAL _desired)
+    return()
+  endif()
+  if(_current)
+    set(_del_args)
+    foreach(_p IN LISTS _current)
+      list(APPEND _del_args -delete_rpath "${_p}")
+    endforeach()
+    _hdmitsuba_exec("" install_name_tool ${_del_args} "${file}")
+  endif()
+  if(_desired)
+    set(_add_args)
+    foreach(_p IN LISTS _desired)
+      list(APPEND _add_args -add_rpath "${_p}")
+    endforeach()
+    _hdmitsuba_exec("" install_name_tool ${_add_args} "${file}")
+  endif()
+endfunction()
+
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+  find_program(_patchelf patchelf REQUIRED)
+  set(_ext ".so*")
+  set(_origin "\$ORIGIN")
+elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
+  set(_ext ".dylib")
+  set(_origin "@loader_path")
+else()
+  return()
+endif()
+
+file(GLOB _mi_bins
+  "${_mi_dir}/lib*${_ext}"
+  "${_mi_dir}/plugins/*${_ext}"
+  "${_mi_dir}/python/*/*.so"
+)
+foreach(_f IN LISTS _mi_bins)
+  if(IS_SYMLINK "${_f}")
+    continue()
+  endif()
+  get_filename_component(_dir "${_f}" DIRECTORY)
+  file(RELATIVE_PATH _rel "${_dir}" "${_mi_dir}")
+  set(_rpath "${_origin}/${_rel}")
+  if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+    _hdmitsuba_exec("" "${_patchelf}" --force-rpath --set-rpath "${_rpath}" "${_f}")
+    if(_strip)
+      _hdmitsuba_exec("" "${_strip}" --strip-unneeded "${_f}")
+    endif()
+  else()
+    _hdmitsuba_set_darwin_rpaths("${_f}" "${_rpath}")
+    if(_strip)
+      _hdmitsuba_exec("" "${_strip}" -x "${_f}")
+    endif()
+  endif()
+endforeach()
+
+file(GLOB _hd_bins
+  "${_prefix}/plugin/usd/libhdMitsuba${_ext}"
+  "${_prefix}/lib/python/hdmitsuba/hdmitsuba_ext*.so"
+  "${_prefix}/lib/python/usd_render*.so"
+)
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+  # Turn DT_RUNPATH into DT_RPATH, which is searched before LD_LIBRARY_PATH, so
+  # that the bundled Mitsuba takes precedence over libraries of the host, and
+  # drop the Mitsuba build directory from RPATH.
+  foreach(_f IN LISTS _hd_bins)
+    _hdmitsuba_exec(_rpath "${_patchelf}" --print-rpath "${_f}")
+    string(STRIP "${_rpath}" _rpath)
+    string(REPLACE ":" ";" _rpath_list "${_rpath}")
+    set(_filtered)
+    foreach(_p IN LISTS _rpath_list)
+      string(REGEX REPLACE "/+$" "" _p_clean "${_p}")
+      list(FIND _mi_build_lib_dirs "${_p_clean}" _idx)
+      if(_idx EQUAL -1)
+        list(APPEND _filtered "${_p}")
+      endif()
+    endforeach()
+    string(JOIN ":" _rpath ${_filtered})
+    _hdmitsuba_exec("" "${_patchelf}" --force-rpath --set-rpath "${_rpath}" "${_f}")
+  endforeach()
+else()
+  # On macOS, CMake keeps CMAKE_INSTALL_RPATH_USE_LINK_PATH entries ahead of
+  # INSTALL_RPATH. Move relative RPATHs first and drop the Mitsuba build
+  # directory so the bundled Mitsuba always takes precedence.
+  foreach(_f IN LISTS _hd_bins)
+    _hdmitsuba_get_darwin_rpaths(_rpaths "${_f}")
+    set(_rel_rpaths)
+    set(_abs_rpaths)
+    foreach(_p IN LISTS _rpaths)
+      if(_p MATCHES "^@")
+        list(APPEND _rel_rpaths "${_p}")
+      else()
+        string(REGEX REPLACE "/+$" "" _p_clean "${_p}")
+        list(FIND _mi_build_lib_dirs "${_p_clean}" _idx)
+        if(_idx EQUAL -1)
+          list(APPEND _abs_rpaths "${_p}")
+        endif()
+      endif()
+    endforeach()
+    set(_desired ${_rel_rpaths} ${_abs_rpaths})
+    if(_desired)
+      list(REMOVE_DUPLICATES _desired)
+    endif()
+    _hdmitsuba_set_darwin_rpaths("${_f}" ${_desired})
+  endforeach()
+  foreach(_f IN LISTS _mi_bins _hd_bins)
+    if(NOT IS_SYMLINK "${_f}")
+      _hdmitsuba_exec("" codesign --force --sign - "${_f}")
+    endif()
+  endforeach()
+endif()
