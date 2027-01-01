@@ -28,6 +28,17 @@ macro(hdmitsuba_parse_pxr_version pxr_h_path)
   endforeach()
 endmacro()
 
+macro(hdmitsuba_parse_materialx_version generated_h_path)
+  file(READ "${generated_h_path}" _mtlx_h)
+  foreach(_v MATERIALX_MAJOR_VERSION MATERIALX_MINOR_VERSION MATERIALX_BUILD_VERSION)
+    if(_mtlx_h MATCHES "#define[ \t]+${_v}[ \t]+([0-9]+)")
+      set(_${_v} "${CMAKE_MATCH_1}")
+    endif()
+  endforeach()
+  set(MaterialX_VERSION
+    "${_MATERIALX_MAJOR_VERSION}.${_MATERIALX_MINOR_VERSION}.${_MATERIALX_BUILD_VERSION}")
+endmacro()
+
 macro(hdmitsuba_setup_host_deps lib_dir include_dir)
   find_library(_host_osd_lib NAMES osdCPU PATHS "${lib_dir}" NO_DEFAULT_PATH REQUIRED)
   add_library(OpenSubdiv::osdCPU SHARED IMPORTED)

@@ -104,10 +104,13 @@ target_link_libraries(hdMitsuba_core
     hio
     plug
     sdr
-    MaterialXCore
-    MaterialXFormat
+    hdMitsuba::MaterialX
     ${_mitsuba_libs}
 )
+if(HDMITSUBA_STATIC_MATERIALX_DIR)
+  target_include_directories(hdMitsuba_core SYSTEM BEFORE PRIVATE
+    "${HDMITSUBA_STATIC_MATERIALX_DIR}/include")
+endif()
 
 # OpenSubdiv handling
 # Try to use standard CMake targets if they exist (usually defined by modern FindOpenSubdiv)
@@ -161,10 +164,10 @@ target_link_libraries(hdMitsuba
     sdr
 )
 
-# Hide Abseil header-template instantiations emitted in our default-visibility
-# objects so libhdMitsuba cannot collide with a host application's Abseil.
+# Hide Abseil (and static MaterialX/pugixml when enabled) instantiations emitted
+# in our default-visibility objects so libhdMitsuba cannot collide with host copies.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
-  set(_absl_hidden_symbols
+  set(_hidden_symbols
     _ZN4absl* _ZNK4absl* _ZNR4absl* _ZNO4absl* _ZNKR4absl* _ZNKO4absl*
     _ZZN4absl* _ZZNK4absl* _ZZZN4absl*
     _ZGVN4absl* _ZGVZN4absl* _ZGVZNK4absl*
@@ -172,26 +175,31 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
     _ZTIN4absl* _ZTIZN4absl* _ZTSN4absl* _ZTSZN4absl*
     _ZTWN4absl* _ZTHN4absl* AbslInternal*
   )
+  if(HDMITSUBA_STATIC_MATERIALX_DIR)
+    string(LENGTH "${HDMITSUBA_MATERIALX_NAMESPACE}" _mtlx_ns_len)
+    list(APPEND _hidden_symbols
+      "*${_mtlx_ns_len}${HDMITSUBA_MATERIALX_NAMESPACE}*" "*4pugi*")
+  endif()
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    string(JOIN ";\n    " _absl_local_entries ${_absl_hidden_symbols})
-    set(_absl_sym_file "${CMAKE_CURRENT_BINARY_DIR}/hide_absl.map")
-    file(GENERATE OUTPUT "${_absl_sym_file}" CONTENT
-      "{\n  global:\n    *;\n  local:\n    ${_absl_local_entries};\n};\n"
+    string(JOIN ";\n    " _hidden_entries ${_hidden_symbols})
+    set(_hidden_symbols_file "${CMAKE_CURRENT_BINARY_DIR}/hidden_symbols.map")
+    file(GENERATE OUTPUT "${_hidden_symbols_file}" CONTENT
+      "{\n  global:\n    *;\n  local:\n    ${_hidden_entries};\n};\n"
     )
     target_link_options(hdMitsuba PRIVATE
       "-Wl,--exclude-libs,ALL"
-      "-Wl,--version-script=${_absl_sym_file}"
+      "-Wl,--version-script=${_hidden_symbols_file}"
     )
   else()
-    list(TRANSFORM _absl_hidden_symbols PREPEND "_")
-    string(JOIN "\n" _absl_local_entries ${_absl_hidden_symbols})
-    set(_absl_sym_file "${CMAKE_CURRENT_BINARY_DIR}/hide_absl.txt")
-    file(GENERATE OUTPUT "${_absl_sym_file}" CONTENT "${_absl_local_entries}\n")
+    list(TRANSFORM _hidden_symbols PREPEND "_")
+    string(JOIN "\n" _hidden_entries ${_hidden_symbols})
+    set(_hidden_symbols_file "${CMAKE_CURRENT_BINARY_DIR}/hidden_symbols.txt")
+    file(GENERATE OUTPUT "${_hidden_symbols_file}" CONTENT "${_hidden_entries}\n")
     target_link_options(hdMitsuba PRIVATE
-      "-Wl,-unexported_symbols_list,${_absl_sym_file}"
+      "-Wl,-unexported_symbols_list,${_hidden_symbols_file}"
     )
   endif()
-  set_target_properties(hdMitsuba PROPERTIES LINK_DEPENDS "${_absl_sym_file}")
+  set_target_properties(hdMitsuba PROPERTIES LINK_DEPENDS "${_hidden_symbols_file}")
 endif()
 set_target_properties(hdMitsuba PROPERTIES
   WINDOWS_EXPORT_ALL_SYMBOLS ON

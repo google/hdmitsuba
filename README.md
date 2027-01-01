@@ -87,6 +87,8 @@ cmake -G Ninja \
 cmake --build build-blender
 ```
 
+To avoid conflicts with the MaterialX version of a host application, MaterialX can be linked statically into `hdMitsuba` with hidden symbols. Build MaterialX with `-DMATERIALX_BUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON`, and pass its installation prefix as `-DHDMITSUBA_STATIC_MATERIALX_DIR="/path/to/static/materialx"`.
+
 ## Running Tests
 
 The built binaries locate the USD and Mitsuba libraries through their RPATH (which refers to the USD installation and the Mitsuba build directory), so `LD_LIBRARY_PATH` does not need to be set. Only two things need to be configured:

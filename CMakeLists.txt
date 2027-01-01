@@ -23,6 +23,7 @@ endif()
 set(MITSUBA_DIR "" CACHE PATH "Path to Mitsuba 3 source directory")
 set(MITSUBA_BUILD_DIR "" CACHE PATH "Path to Mitsuba 3 build directory (defaults to MITSUBA_DIR/build)")
 set(EMBREE_LIB_DIR "" CACHE PATH "Path to Embree library directory (if needed at runtime)")
+set(HDMITSUBA_STATIC_MATERIALX_DIR "" CACHE PATH "Path to a static MaterialX install prefix (optional; embeds MaterialX privately)")
 
 if(NOT MITSUBA_DIR)
   message(FATAL_ERROR "Please set MITSUBA_DIR to your Mitsuba 3 source directory.")
@@ -132,10 +133,55 @@ if(PXR_VERSION LESS HDMITSUBA_MIN_PXR_VERSION)
 endif()
 message(STATUS "hdmitsuba: Using OpenUSD ${PXR_MAJOR_VERSION}.${PXR_MINOR_VERSION}.${PXR_PATCH_VERSION} (PXR_VERSION=${PXR_VERSION})")
 
-# Standalone MaterialX, unless OpenUSD or Houdini already provides its targets.
-if(NOT TARGET MaterialXCore)
-  find_package(MaterialX 1.39 REQUIRED)
-elseif(DEFINED MaterialX_VERSION AND MaterialX_VERSION VERSION_LESS 1.39)
+# MaterialX: either linked statically from HDMITSUBA_STATIC_MATERIALX_DIR
+# (embedded privately in hdMitsuba with hidden symbols), or linked against
+# the host / standalone MaterialX installation.
+add_library(hdMitsuba::MaterialX INTERFACE IMPORTED)
+if(HDMITSUBA_STATIC_MATERIALX_DIR)
+  hdmitsuba_parse_materialx_version(
+    "${HDMITSUBA_STATIC_MATERIALX_DIR}/include/MaterialXCore/Generated.h")
+  if(_mtlx_h MATCHES "#define[ \t]+MATERIALX_BUILD_SHARED_LIBS")
+    message(FATAL_ERROR
+      "HDMITSUBA_STATIC_MATERIALX_DIR='${HDMITSUBA_STATIC_MATERIALX_DIR}' "
+      "was built as shared libraries (MATERIALX_BUILD_SHARED_LIBS is defined). "
+      "Build MaterialX with -DMATERIALX_BUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON.")
+  endif()
+  if(_mtlx_h MATCHES "#define[ \t]+MATERIALX_NAMESPACE_BEGIN[ \t]+namespace[ \t]+([A-Za-z0-9_]+)")
+    set(HDMITSUBA_MATERIALX_NAMESPACE "${CMAKE_MATCH_1}")
+  endif()
+
+  set(_mtlx_static_libs)
+  foreach(_mtlx_lib MaterialXFormat MaterialXCore)
+    # Search again when HDMITSUBA_STATIC_MATERIALX_DIR changes.
+    unset(_mtlx_static_${_mtlx_lib} CACHE)
+    find_library(_mtlx_static_${_mtlx_lib}
+      NAMES "${CMAKE_STATIC_LIBRARY_PREFIX}${_mtlx_lib}${CMAKE_STATIC_LIBRARY_SUFFIX}"
+      PATHS "${HDMITSUBA_STATIC_MATERIALX_DIR}"
+      PATH_SUFFIXES lib lib64
+      NO_DEFAULT_PATH REQUIRED)
+    list(APPEND _mtlx_static_libs "${_mtlx_static_${_mtlx_lib}}")
+  endforeach()
+  set_target_properties(hdMitsuba::MaterialX PROPERTIES
+    INTERFACE_LINK_LIBRARIES "${_mtlx_static_libs}")
+
+  if(EXISTS "${HDMITSUBA_STATIC_MATERIALX_DIR}/libraries")
+    set(MATERIALX_STDLIB_DIR "${HDMITSUBA_STATIC_MATERIALX_DIR}/libraries")
+  elseif(EXISTS "${HDMITSUBA_STATIC_MATERIALX_DIR}/share/materialx/libraries")
+    set(MATERIALX_STDLIB_DIR "${HDMITSUBA_STATIC_MATERIALX_DIR}/share/materialx/libraries")
+  else()
+    message(FATAL_ERROR
+      "HDMITSUBA_STATIC_MATERIALX_DIR='${HDMITSUBA_STATIC_MATERIALX_DIR}' "
+      "does not contain the MaterialX standard libraries ('libraries' directory).")
+  endif()
+  message(STATUS "hdmitsuba: Linking static MaterialX ${MaterialX_VERSION} (namespace: ${HDMITSUBA_MATERIALX_NAMESPACE}) from '${HDMITSUBA_STATIC_MATERIALX_DIR}'")
+else()
+  if(NOT TARGET MaterialXCore)
+    find_package(MaterialX 1.39 REQUIRED)
+  endif()
+  set_target_properties(hdMitsuba::MaterialX PROPERTIES
+    INTERFACE_LINK_LIBRARIES "MaterialXFormat;MaterialXCore")
+endif()
+if(DEFINED MaterialX_VERSION AND MaterialX_VERSION VERSION_LESS 1.39)
   message(FATAL_ERROR
     "hdmitsuba requires MaterialX 1.39 or newer, but found "
     "MaterialX ${MaterialX_VERSION}.")
