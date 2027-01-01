@@ -19,7 +19,6 @@
 #include <string_view>
 #include <vector>
 
-#include <pxr/base/arch/export.h>
 #include <pxr/base/tf/staticTokens.h>
 #include <pxr/base/tf/token.h>
 #include <pxr/base/vt/dictionary.h>
@@ -49,15 +48,8 @@ PXR_NAMESPACE_OPEN_SCOPE
   ((denoise, "mitsuba:denoise"))
 // clang-format on
 
-#if defined(hdMitsuba_EXPORTS)
-#define HDMITSUBA_API ARCH_EXPORT
-#else
-#define HDMITSUBA_API ARCH_IMPORT
-#endif
-
-TF_DECLARE_PUBLIC_TOKENS(HdMitsubaRenderSettingsTokens, HDMITSUBA_API,
+TF_DECLARE_PUBLIC_TOKENS(HdMitsubaRenderSettingsTokens,
                          HDMITSUBA_RENDER_SETTINGS_TOKENS);
-#undef HDMITSUBA_API
 
 inline constexpr int kDefaultSampleCount = 128;
 inline constexpr int kDefaultInteractiveMaxDepth = 8;

@@ -14,8 +14,9 @@
 
 # hdmitsuba/CMakeLists.txt
 
-# Define the Hydra delegate target
-add_library(hdMitsuba SHARED
+# Core object library shared by the Hydra plugin and C++ unit tests so
+# sources compile once and static Abseil stays private to each binary.
+add_library(hdMitsuba_core OBJECT
   material.cc
   camera.cc
   config.cc
@@ -39,14 +40,10 @@ add_library(hdMitsuba SHARED
   mesh/geometry_processor.cc
   mesh/subdivision.cc
   motion.cc
-  sdr_discovery.cc
-  sdr_parser.cc
   render_buffer.cc
   render_delegate.cc
   render_pass.cc
   render_settings.cc
-  renderer_plugin.cc
-  scene_index_plugin.cc
   scene_manager.cc
   particle_field.cc
   spherical_harmonics.cc
@@ -57,7 +54,7 @@ add_library(hdMitsuba SHARED
   utils.cc
 )
 
-target_include_directories(hdMitsuba PUBLIC
+target_include_directories(hdMitsuba_core PUBLIC
   ${HDMITSUBA_COMMON_INCLUDES}
 )
 
@@ -70,66 +67,135 @@ if(MITSUBA_HAS_AD)
   list(APPEND _mitsuba_libs ${DRJIT_EXTRA_LIBRARY})
 endif()
 
+set(_hdmitsuba_public_libs
+  absl::span
+  ar
+  arch
+  gf
+  hd
+  hdsi
+  hdx
+  pxOsd
+  sdf
+  tf
+  usd
+  usdGeom
+  usdImaging
+  usdLux
+  usdShade
+  usdVol
+  vt
+)
+
 # Link dependencies
 # We try to use targets, fallback to variables if needed (especially for OpenSubdiv)
-target_link_libraries(hdMitsuba
+target_link_libraries(hdMitsuba_core
   PUBLIC
+    ${_hdmitsuba_public_libs}
     absl::base
     absl::btree
     absl::flat_hash_map
     absl::flat_hash_set
     absl::inlined_vector
-    absl::node_hash_map
     absl::strings
-    absl::time
-    ar
-    arch
-    gf
-    hd
-    hdsi
-    hdx
-    pxOsd
-    sdf
-    tf
-    usd
-    usdGeom
-    usdImaging
-    usdLux
-    usdShade
-    usdVol
-    vt
-  PRIVATE
-    absl::log
-    absl::check
     absl::str_format
     absl::synchronization
+    absl::time
+  PRIVATE
     hio
     sdr
+    MaterialXCore
+    MaterialXFormat
     ${_mitsuba_libs}
 )
 
 # OpenSubdiv handling
 # Try to use standard CMake targets if they exist (usually defined by modern FindOpenSubdiv)
 if(TARGET OpenSubdiv::osdCPU)
-  target_link_libraries(hdMitsuba PRIVATE OpenSubdiv::osdCPU)
+  target_link_libraries(hdMitsuba_core PUBLIC OpenSubdiv::osdCPU)
 elseif(OPENSUBDIV_LIBRARIES)
-  target_link_libraries(hdMitsuba PRIVATE ${OPENSUBDIV_LIBRARIES})
+  target_link_libraries(hdMitsuba_core PRIVATE ${OPENSUBDIV_LIBRARIES})
   if(OPENSUBDIV_INCLUDE_DIR)
-    target_include_directories(hdMitsuba PRIVATE ${OPENSUBDIV_INCLUDE_DIR})
+    target_include_directories(hdMitsuba_core PUBLIC ${OPENSUBDIV_INCLUDE_DIR})
   endif()
 else()
   # Fallback: assume it might be linked via USD or try to link it directly if target is just 'opensubdiv'
   find_library(OPENSUBDIV_FAR_LIB NAMES osdCPU Far PATHS /usr/lib /usr/local/lib)
   if(OPENSUBDIV_FAR_LIB)
-    target_link_libraries(hdMitsuba PRIVATE ${OPENSUBDIV_FAR_LIB})
+    target_link_libraries(hdMitsuba_core PRIVATE ${OPENSUBDIV_FAR_LIB})
   else()
     message(WARNING "OpenSubdiv library not found explicitly, relying on transitive linking or system paths.")
   endif()
 endif()
 
+# Optional OpenImageDenoise support for CPU/LLVM/Metal denoising
+if(OpenImageDenoise_FOUND AND TARGET OpenImageDenoise)
+  message(STATUS "hdmitsuba: Found OpenImageDenoise, enabling OIDN denoiser.")
+  target_compile_definitions(hdMitsuba_core PRIVATE HDMITSUBA_ENABLE_OIDN=1)
+  target_link_libraries(hdMitsuba_core PRIVATE OpenImageDenoise)
+else()
+  message(STATUS "hdmitsuba: OpenImageDenoise not found, CPU/LLVM/Metal OIDN denoiser disabled.")
+endif()
+
+file(TO_CMAKE_PATH "${MATERIALX_STDLIB_DIR}" HDMITSUBA_MTLX_STDLIB_PATH)
+target_compile_definitions(hdMitsuba_core PRIVATE
+  HDMITSUBA_MATERIALX_STDLIB_DIR="${HDMITSUBA_MTLX_STDLIB_PATH}"
+)
+
+# Define the Hydra delegate plugin target. Links hdMitsuba_core privately so
+# static Abseil is embedded in hdMitsuba and not propagated to hdmitsuba_ext.
+add_library(hdMitsuba SHARED
+  renderer_plugin.cc
+  scene_index_plugin.cc
+  sdr_discovery.cc
+  sdr_parser.cc
+)
+target_include_directories(hdMitsuba PUBLIC
+  ${HDMITSUBA_COMMON_INCLUDES}
+)
+target_link_libraries(hdMitsuba
+  PUBLIC
+    ${_hdmitsuba_public_libs}
+  PRIVATE
+    hdMitsuba_core
+    sdr
+)
+
 # We need -rdynamic for mitsuba plugins to resolve symbols from the host binary
 if(NOT MSVC)
   target_link_options(hdMitsuba PRIVATE "-rdynamic")
+endif()
+# Hide Abseil header-template instantiations emitted in our default-visibility
+# objects so libhdMitsuba cannot collide with a host application's Abseil.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
+  set(_absl_hidden_symbols
+    _ZN4absl* _ZNK4absl* _ZNR4absl* _ZNO4absl* _ZNKR4absl* _ZNKO4absl*
+    _ZZN4absl* _ZZNK4absl* _ZZZN4absl*
+    _ZGVN4absl* _ZGVZN4absl* _ZGVZNK4absl*
+    _ZTVN4absl* _ZTTN4absl* _ZTCN4absl*
+    _ZTIN4absl* _ZTIZN4absl* _ZTSN4absl* _ZTSZN4absl*
+    _ZTWN4absl* AbslInternal*
+  )
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    string(JOIN ";\n    " _absl_local_entries ${_absl_hidden_symbols})
+    set(_absl_sym_file "${CMAKE_CURRENT_BINARY_DIR}/hide_absl.map")
+    file(GENERATE OUTPUT "${_absl_sym_file}" CONTENT
+      "{\n  global:\n    *;\n  local:\n    ${_absl_local_entries};\n};\n"
+    )
+    target_link_options(hdMitsuba PRIVATE
+      "-Wl,--exclude-libs,ALL"
+      "-Wl,--version-script=${_absl_sym_file}"
+    )
+  else()
+    list(TRANSFORM _absl_hidden_symbols PREPEND "_")
+    string(JOIN "\n" _absl_local_entries ${_absl_hidden_symbols})
+    set(_absl_sym_file "${CMAKE_CURRENT_BINARY_DIR}/hide_absl.txt")
+    file(GENERATE OUTPUT "${_absl_sym_file}" CONTENT "${_absl_local_entries}\n")
+    target_link_options(hdMitsuba PRIVATE
+      "-Wl,-unexported_symbols_list,${_absl_sym_file}"
+    )
+  endif()
+  set_target_properties(hdMitsuba PROPERTIES LINK_DEPENDS "${_absl_sym_file}")
 endif()
 set_target_properties(hdMitsuba PROPERTIES
   WINDOWS_EXPORT_ALL_SYMBOLS ON
@@ -137,22 +203,6 @@ set_target_properties(hdMitsuba PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_BINARY_DIR}>"
   INSTALL_RPATH "${PLATFORM_ORIGIN}/../../lib"
 )
-
-
-# Optional OpenImageDenoise support for CPU/LLVM/Metal denoising
-if(OpenImageDenoise_FOUND AND TARGET OpenImageDenoise)
-  message(STATUS "hdmitsuba: Found OpenImageDenoise, enabling OIDN denoiser.")
-  target_compile_definitions(hdMitsuba PRIVATE HDMITSUBA_ENABLE_OIDN=1)
-  target_link_libraries(hdMitsuba PRIVATE OpenImageDenoise)
-else()
-  message(STATUS "hdmitsuba: OpenImageDenoise not found, CPU/LLVM/Metal OIDN denoiser disabled.")
-endif()
-
-file(TO_CMAKE_PATH "${MATERIALX_STDLIB_DIR}" HDMITSUBA_MTLX_STDLIB_PATH)
-target_compile_definitions(hdMitsuba PRIVATE
-  HDMITSUBA_MATERIALX_STDLIB_DIR="${HDMITSUBA_MTLX_STDLIB_PATH}"
-)
-target_link_libraries(hdMitsuba PRIVATE MaterialXCore MaterialXFormat)
 
 # Copy plugInfo.json and resources to the build directory for runtime loading
 set(PLUG_INFO_LIBRARY_PATH
@@ -179,10 +229,9 @@ if(HDMITSUBA_BUILD_TESTS)
   function(add_hdmitsuba_test Name Source)
     add_executable(${Name} ${Source})
     target_link_libraries(${Name} PRIVATE
-      hdMitsuba
+      hdMitsuba_core
       gtest_main
       gmock
-      ${_mitsuba_libs}
     )
     if(Houdini_FOUND AND HOUDINI_TCMALLOC_LIBRARY)
       target_link_libraries(${Name} PRIVATE "${HOUDINI_TCMALLOC_LIBRARY}")
@@ -191,7 +240,10 @@ if(HDMITSUBA_BUILD_TESTS)
     set(_test_env "HDMITSUBA_VARIANT=scalar_rgb")
     if(Houdini_FOUND)
       list(APPEND _test_env
-        "PXR_PLUGINPATH_NAME=${_houdini_hfs_root}/houdini/dso/usd_plugins/hdHoudini/resources")
+        "PXR_PLUGINPATH_NAME=${_houdini_hfs_root}/houdini/dso/usd_plugins/hdHoudini/resources"
+        "HOUDINI_USD_DSO_PATH=&")
+    else()
+      list(APPEND _test_env "PXR_PLUGINPATH_NAME=")
     endif()
     set_tests_properties(${Name} PROPERTIES ENVIRONMENT "${_test_env}")
   endfunction()
