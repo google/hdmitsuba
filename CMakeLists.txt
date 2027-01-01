@@ -46,8 +46,14 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 if(APPLE)
   set(PLATFORM_ORIGIN "@loader_path")
+  string(APPEND CMAKE_SHARED_LINKER_FLAGS " -Wl,-dead_strip_dylibs")
+  string(APPEND CMAKE_MODULE_LINKER_FLAGS " -Wl,-dead_strip_dylibs")
 else()
   set(PLATFORM_ORIGIN "$ORIGIN")
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    string(APPEND CMAKE_SHARED_LINKER_FLAGS " -Wl,--as-needed")
+    string(APPEND CMAKE_MODULE_LINKER_FLAGS " -Wl,--as-needed")
+  endif()
 endif()
 
 # Build Abseil statically with hidden visibility before adding project-wide
@@ -97,12 +103,12 @@ set(Python3_EXECUTABLE "${Python_EXECUTABLE}" CACHE FILEPATH "Path to Python 3 i
 # installed binaries, so that they are found without LD_LIBRARY_PATH.
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON)
 
-find_package(OpenGL REQUIRED)
 if(Houdini_FOUND)
   hdmitsuba_setup_houdini()
 elseif(Blender_FOUND)
   hdmitsuba_setup_blender()
 else()
+  find_package(OpenGL REQUIRED)
   find_package(pxr REQUIRED)
   set(PXR_PYTHON_DIR "${pxr_DIR}/lib/python")
 endif()
@@ -310,7 +316,10 @@ configure_file(
 # --- Installation Rules ---
 install(DIRECTORY usd_mitsuba
   DESTINATION lib/python
+  FILES_MATCHING
   PATTERN "*.py"
+  PATTERN "tests" EXCLUDE
+  PATTERN "__pycache__" EXCLUDE
 )
 install(PROGRAMS render_engine/render_scene_cli.py
   DESTINATION bin

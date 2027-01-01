@@ -16,7 +16,7 @@
 include_guard()
 
 set(HDMITSUBA_USD_LIBS
-  ar arch cameraUtil gf hd hdsi hdx hio pxOsd sdf sdr tf trace
+  ar arch cameraUtil gf hd hdsi hdx hio plug pxOsd sdf sdr tf trace
   usd usdGeom usdImaging usdLux usdRender usdShade usdSkel usdVol vt)
 
 macro(hdmitsuba_parse_pxr_version pxr_h_path)

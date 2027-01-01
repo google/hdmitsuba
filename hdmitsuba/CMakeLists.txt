@@ -74,7 +74,6 @@ set(_hdmitsuba_public_libs
   gf
   hd
   hdsi
-  hdx
   pxOsd
   sdf
   tf
@@ -103,6 +102,7 @@ target_link_libraries(hdMitsuba_core
     absl::time
   PRIVATE
     hio
+    plug
     sdr
     MaterialXCore
     MaterialXFormat
@@ -161,10 +161,6 @@ target_link_libraries(hdMitsuba
     sdr
 )
 
-# We need -rdynamic for mitsuba plugins to resolve symbols from the host binary
-if(NOT MSVC)
-  target_link_options(hdMitsuba PRIVATE "-rdynamic")
-endif()
 # Hide Abseil header-template instantiations emitted in our default-visibility
 # objects so libhdMitsuba cannot collide with a host application's Abseil.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
@@ -174,7 +170,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
     _ZGVN4absl* _ZGVZN4absl* _ZGVZNK4absl*
     _ZTVN4absl* _ZTTN4absl* _ZTCN4absl*
     _ZTIN4absl* _ZTIZN4absl* _ZTSN4absl* _ZTSZN4absl*
-    _ZTWN4absl* AbslInternal*
+    _ZTWN4absl* _ZTHN4absl* AbslInternal*
   )
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     string(JOIN ";\n    " _absl_local_entries ${_absl_hidden_symbols})
