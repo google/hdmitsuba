@@ -687,7 +687,7 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
     // Restrict geometric-normal clamping and side checks to perturbed normals
     // so unperturbed BSDFs match built-in Mitsuba BSDFs and avoid reading
     // `si.n` / `si.sh_frame` in GPU vcalls.
-    if (has_flag(m_flags, BSDFFlags::NormalMapped)) {
+    if (this->has_flag(BSDFFlags::NormalMapped)) {
       s.n_geom =
           detail::SafeNormalize(si.to_local(si.n), Vector3f(0.0f, 0.0f, 1.0f),
                                 detail::kMinLen2<ScalarFloat>);
@@ -695,7 +695,7 @@ class MtlxBsdf final : public BSDF<Float, Spectrum> {
     s.wavelengths = si.wavelengths;
 
     s.wi_local.resize(unique_frames_.size());
-    if (has_flag(m_flags, BSDFFlags::NeedsTangents)) {
+    if (this->has_flag(BSDFFlags::NeedsTangents)) {
       s.frames.resize(unique_frames_.size());
     }
     for (size_t f = 0; f < unique_frames_.size(); ++f) {

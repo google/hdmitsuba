@@ -165,7 +165,7 @@ Out MxPerlinNoise(const Vector<Float, Dim>& p) {
   using VecD = Vector<Float, Dim>;
   auto [cell, frac] = MxFloorFrac(p);
   VecD fade = MxFade(frac);
-  constexpr uint32_t kSeed = MxHashSeed(uint32_t(Dim));
+  static constexpr uint32_t kSeed = MxHashSeed(uint32_t(Dim));
   Vector<UInt32, Dim> hbase = Vector<UInt32, Dim>(cell) + kSeed;
   Vector<UInt32, Dim> hbase1 = hbase + 1u;
   size_t w = dr::width(p);
