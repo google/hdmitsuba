@@ -99,8 +99,8 @@ def main() -> None:
   )
   parser.add_argument(
       '--variant',
-      default='cuda_ad_rgb',
-      help='Mitsuba variant.',
+      default=None,
+      help='Mitsuba variant (auto-selected if not set).',
   )
   parser.add_argument(
       '--output',
@@ -172,7 +172,7 @@ def main() -> None:
     Trace.Collector().enabled = True
     Trace.Collector().pythonTracingEnabled = True
 
-  mi.set_variant(args.variant)
+  mi.set_variant(*([args.variant] if args.variant else mi.variants()))
 
   stage = Usd.Stage.Open(args.scene)
 
