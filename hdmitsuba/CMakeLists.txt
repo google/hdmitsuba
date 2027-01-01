@@ -132,6 +132,9 @@ if(NOT MSVC)
   target_link_options(hdMitsuba PRIVATE "-rdynamic")
 endif()
 set_target_properties(hdMitsuba PROPERTIES
+  WINDOWS_EXPORT_ALL_SYMBOLS ON
+  RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_BINARY_DIR}>"
+  LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_BINARY_DIR}>"
   INSTALL_RPATH "${PLATFORM_ORIGIN}/../../lib"
 )
 
@@ -152,7 +155,8 @@ target_compile_definitions(hdMitsuba PRIVATE
 target_link_libraries(hdMitsuba PRIVATE MaterialXCore MaterialXFormat)
 
 # Copy plugInfo.json and resources to the build directory for runtime loading
-set(PLUG_INFO_LIBRARY_PATH "libhdMitsuba${CMAKE_SHARED_LIBRARY_SUFFIX}")
+set(PLUG_INFO_LIBRARY_PATH
+  "${CMAKE_SHARED_LIBRARY_PREFIX}hdMitsuba${CMAKE_SHARED_LIBRARY_SUFFIX}")
 configure_file(plugInfo.json.in plugInfo.json @ONLY)
 file(COPY resources/curve.txt DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/resources)
 
