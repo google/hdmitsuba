@@ -35,6 +35,7 @@ nanobind_add_module(usd_render
 )
 target_link_libraries(usd_render PRIVATE
   engine_lib
+  plug
 )
 set_target_properties(usd_render PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
