@@ -475,6 +475,28 @@ struct QuadTestFixture {
   ~QuadTestFixture() { Reset(); }
 };
 
+TEST(HdMitsubaCameraTest, FinalizeRemovesSensor) {
+  QuadTestFixture env;
+  UsdGeomCamera::Define(env.stage, SdfPath("/cam2"));
+  env.PopulateAndSync({"/cam", "/cam2"});
+  using Ids = std::vector<std::string>;
+  auto sensor_ids = [scene_manager = env.param->GetScene()] {
+    scene_manager->CommitResources();
+    auto* scene = dynamic_cast<Scene*>(scene_manager->GetScene());
+    Ids ids;
+    for (const auto& sensor : scene->sensors()) {
+      ids.emplace_back(sensor->id());
+    }
+    return ids;
+  };
+
+  EXPECT_EQ(sensor_ids(), (Ids{"/cam", "/cam2"}));
+  env.cameras[0].Finalize(env.param);
+  EXPECT_EQ(sensor_ids(), Ids{"/cam2"});
+  env.cameras[1].Finalize(env.param);
+  EXPECT_EQ(sensor_ids(), Ids{});
+}
+
 TEST(HdMitsubaRenderDelegateTest, AovBindingFallbackAndUnknownAov) {
   QuadTestFixture env;
   env.delegate->SetRenderSetting(HdRenderSettingsTokens->enableInteractive,

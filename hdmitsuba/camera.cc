@@ -204,6 +204,15 @@ void HdMitsubaCamera::Sync(HdSceneDelegate* sceneDelegate,
       ->SyncCamera(std::move(spec));
 }
 
+void HdMitsubaCamera::Finalize(HdRenderParam* renderParam) {
+  if (std::exchange(is_instantiated_, false)) {
+    static_cast<HdMitsubaRenderParam*>(renderParam)
+        ->GetScene()
+        ->RemoveCamera(GetId());
+  }
+  target_shape_id_.reset();
+}
+
 float HdMitsubaCamera::GetHorizontalFieldOfView() const {
   if (_focalLength <= 0.0f || _horizontalAperture <= 0.0f) return 0.0f;
   return dr::rad_to_deg(2.0 *

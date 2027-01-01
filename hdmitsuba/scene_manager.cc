@@ -633,6 +633,31 @@ class SceneModel final : public SceneManager {
     }
   }
 
+  void RemoveCamera(const SdfPath& id) override {
+    TF_DEBUG(HDMITSUBA_LIFECYCLE).Msg("RemoveCamera: %s\n", id.GetText());
+    absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
+    absl::MutexLock lock(state_mutex_);
+    // Rebuild the shape that a surface sensor is attached to.
+    if (const auto& target = camera_specs_.at(id).target_shape_id) {
+      sensor_binding_dirty_.insert(*target);
+      shape_sensors_dirty_ = true;
+    }
+    camera_specs_.erase(id);
+    if (auto it = sensors_.find(id); it != sensors_.end()) {
+      for (auto& [_, pass_state] : pass_aov_states_) {
+        if (pass_state.last_sensor == it->second.get()) {
+          pass_state.last_sensor = nullptr;
+        }
+      }
+      sensors_.erase(it);
+    }
+    fallback_sensors_.erase(id);
+    camera_sample_counts_.erase(id);
+    scene_dirty_ = true;
+    has_pending_commits_ = true;
+    ResetAllPasses();
+  }
+
   void RemoveLight(const SdfPath& id) override {
     TF_DEBUG(HDMITSUBA_LIFECYCLE).Msg("RemoveLight: %s\n", id.GetText());
     absl::MutexLock runtime_lock(MitsubaRuntimeMutex());
