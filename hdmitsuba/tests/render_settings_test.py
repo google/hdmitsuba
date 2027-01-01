@@ -269,6 +269,18 @@ def test_aovs_duplicate_resolving(variant: str):
   np.testing.assert_array_equal(out["primId"], out["instanceId"])
 
 
+def test_integer_aovs_are_rounded():
+  # The default Gaussian filter returns ids such as 0.9999999 instead of 1.
+  stage = test_helpers.open_test_stage("shapes/cube.usda")
+  test_helpers.create_aov_render_settings(stage, ("prim_index",))
+  camera_path = "/root/Camera/Camera"
+  hydra = test_helpers.render_aovs(stage, "hydra", camera_path)
+  offline = test_helpers.render_aovs(stage, "offline", camera_path)
+  np.testing.assert_array_equal(
+      hydra["prim_index"], np.rint(offline["prim_index"])
+  )
+
+
 def test_aov_only_skips_color_integrator():
   stage = test_helpers.open_test_stage("render_settings/aovs.usda")
   product = UsdRender.Product.Get(stage, "/root/Render/Products/MainOutput")

@@ -15,6 +15,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -128,7 +129,12 @@ void CopyRowsToHostBuffer(void* dst_ptr, size_t dst_width, size_t dst_height,
         }
       } else {
         for (int c = 0; c < copy_channels; ++c) {
-          dp[c] = static_cast<DstT>(sp[c]);
+          if constexpr (std::is_same_v<DstT, int32_t>) {
+            // Pixel filters return ids that are only approximately integral.
+            dp[c] = static_cast<int32_t>(std::lround(sp[c]));
+          } else {
+            dp[c] = static_cast<DstT>(sp[c]);
+          }
         }
         if (pad_alpha) {
           dp[3] = alpha_row ? static_cast<DstT>(alpha_row[src_x * alpha_stride])
@@ -435,8 +441,16 @@ void PerformBatchedCopy(
       const size_t out_elements = dst_pixel_count * dst_channels;
       auto emit = [&](auto tag) {
         using DstArray = decltype(tag);
+        auto convert = [](const PlainFloat& value) {
+          if constexpr (std::is_same_v<DstArray, Int32>) {
+            // Pixel filters return ids that are only approximately integral.
+            return dr::round2int<DstArray>(value);
+          } else {
+            return DstArray(value);
+          }
+        };
         if (flat_copy) {
-          DstArray out(vals[0]);
+          DstArray out = convert(vals[0]);
           dr::schedule(out);
           device_outputs.push_back({dest.buffer, std::move(out)});
           return;
@@ -444,7 +458,7 @@ void PerformBatchedCopy(
         DstArray out = dr::empty<DstArray>(out_elements);
         DstArray converted[4];
         for (int c = 0; c < dst_channels; ++c) {
-          converted[c] = DstArray(vals[c]);
+          converted[c] = convert(vals[c]);
         }
         scatter_channels(out, converted, dst_channels);
         device_outputs.push_back({dest.buffer, std::move(out)});
