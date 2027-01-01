@@ -20,9 +20,6 @@ target_include_directories(engine_lib PUBLIC
   ${HDMITSUBA_COMMON_INCLUDES}
 )
 target_link_libraries(engine_lib PUBLIC
-  absl::flat_hash_map
-  absl::log
-  absl::check
   ar
   usd
   usdImaging

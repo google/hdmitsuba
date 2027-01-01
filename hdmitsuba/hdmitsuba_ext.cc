@@ -19,7 +19,6 @@
 #include <tuple>
 #include <vector>
 
-#include <absl/container/flat_hash_set.h>
 #include <mitsuba/core/config.h>
 #include <mitsuba/core/logger.h>
 #include <mitsuba/core/object.h>
@@ -104,9 +103,8 @@ struct MeshExtractionData : public MeshGeometry {
   VtFloatArray crease_sharpnesses, corner_sharpnesses;
   // Unflattened values and indices (empty if not indexed) of faceVarying
   // primvars, which are subdivided using their own face-varying topology.
-  absl::flat_hash_map<TfToken, VtValue, TfToken::HashFunctor>
-      unflattened_fvar_values;
-  absl::flat_hash_map<TfToken, VtIntArray, TfToken::HashFunctor> fvar_indices;
+  SubdivisionEvaluator::FVarValuesMap unflattened_fvar_values;
+  SubdivisionEvaluator::FVarIndicesMap fvar_indices;
 
   PxOsdMeshTopology GetTopology() const {
     PxOsdSubdivTags tags(interp_boundary, face_varying_interp, TfToken(),
@@ -389,13 +387,10 @@ std::vector<SubMeshOutput> ProcessMesh(
     displacement.is_vector = is_vector;
     displacement.attributes = attributes;
   }
-  const absl::flat_hash_set<std::string> requested(requested_attributes.begin(),
-                                                   requested_attributes.end());
-
   // Displacement textures are evaluated in the active Mitsuba variant.
   return MI_INVOKE_VARIANT(ActiveVariant(), RunGeometryPipeline, mesh_data.id,
                            geometry, transform, material_displacements,
-                           requested);
+                           requested_attributes);
 }
 
 template <typename Float, typename Spectrum>
