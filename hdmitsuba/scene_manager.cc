@@ -20,6 +20,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -391,7 +392,7 @@ class SceneModel final : public SceneManager {
     std::optional<MeshSpec> resolved_spec;
     std::vector<MaterialDisplacement> displacements;
     // Primvars read by the materials of the mesh.
-    absl::flat_hash_set<std::string> requested_attributes;
+    std::set<std::string> requested_attributes;
   };
 
   static std::vector<SubMeshOutput> ProcessGeometry(

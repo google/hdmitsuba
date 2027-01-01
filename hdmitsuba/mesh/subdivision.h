@@ -15,10 +15,10 @@
 #pragma once
 
 #include <memory>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
-#include <absl/container/flat_hash_map.h>
 #include <opensubdiv/far/patchTable.h>
 #include <opensubdiv/far/stencilTable.h>
 #include <opensubdiv/far/topologyRefiner.h>
@@ -45,9 +45,9 @@ inline bool IsSmoothScheme(const TfToken& scheme) {
 class SubdivisionEvaluator {
  public:
   using FVarIndicesMap =
-      absl::flat_hash_map<TfToken, VtIntArray, TfToken::HashFunctor>;
+      std::unordered_map<TfToken, VtIntArray, TfToken::HashFunctor>;
   using FVarValuesMap =
-      absl::flat_hash_map<TfToken, VtValue, TfToken::HashFunctor>;
+      std::unordered_map<TfToken, VtValue, TfToken::HashFunctor>;
 
   SubdivisionEvaluator() = default;
   ~SubdivisionEvaluator() = default;
@@ -67,7 +67,7 @@ class SubdivisionEvaluator {
 
   // Returns true if `token` has an OpenSubdiv face-varying topology channel.
   bool HasFVarChannel(const TfToken& token) const {
-    return fvar_primvar_to_channel_.contains(token);
+    return fvar_primvar_to_channel_.count(token) > 0;
   }
 
   // Returns the face-varying primvar index maps used to initialize the refiner.
@@ -114,7 +114,7 @@ class SubdivisionEvaluator {
 
   // Maps face-varying primvar tokens to their corresponding channels in the
   // OpenSubdiv topology.
-  absl::flat_hash_map<TfToken, int, TfToken::HashFunctor>
+  std::unordered_map<TfToken, int, TfToken::HashFunctor>
       fvar_primvar_to_channel_;
   FVarIndicesMap fvar_indices_;
 

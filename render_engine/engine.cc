@@ -23,10 +23,10 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
-#include <absl/container/flat_hash_map.h>
 #include <pxr/base/gf/camera.h>
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/vec2i.h>
@@ -73,8 +73,6 @@
 #include <pxr/usd/usdRender/tokens.h>
 #include <pxr/usd/usdRender/var.h>
 #include <pxr/usdImaging/usdImaging/sceneIndices.h>
-
-#include "absl/strings/str_cat.h"
 
 PXR_NAMESPACE_USING_DIRECTIVE
 
@@ -124,8 +122,8 @@ class EngineSceneDelegate final : public HdSceneDelegate {
   }
 
  private:
-  using ValueMap = absl::flat_hash_map<TfToken, VtValue, TfToken::HashFunctor>;
-  absl::flat_hash_map<SdfPath, ValueMap, SdfPath::Hash> value_cache_;
+  using ValueMap = std::unordered_map<TfToken, VtValue, TfToken::HashFunctor>;
+  std::unordered_map<SdfPath, ValueMap, SdfPath::Hash> value_cache_;
 };
 
 namespace {
@@ -248,8 +246,8 @@ size_t GetImageHeight(const UsdStagePtr& stage, const SdfPath& camera_path,
   float aspect_ratio = gf_camera.GetAspectRatio();
   if (aspect_ratio <= 0.0f) {
     throw std::runtime_error(
-        absl::StrCat("Invalid aspect ratio: ", aspect_ratio,
-                     " for camera: ", camera_path.GetText()));
+        "Invalid aspect ratio: " + std::to_string(aspect_ratio) +
+        " for camera: " + camera_path.GetString());
   }
   size_t image_height =
       static_cast<size_t>(std::round(static_cast<float>(width) / aspect_ratio));
@@ -450,8 +448,8 @@ UsdRenderSettings RenderEngine::GetUsdRenderSettings(
   if (path.has_value()) {
     settings = UsdRenderSettings::Get(stage_, path.value());
     if (!settings) {
-      throw std::invalid_argument(absl::StrCat(
-          "Invalid render settings prim path: ", path.value().GetText()));
+      throw std::invalid_argument("Invalid render settings prim path: " +
+                                  path->GetString());
     }
   } else {
     settings = UsdRenderSettings::GetStageRenderSettings(stage_);
@@ -524,8 +522,8 @@ void RenderEngine::Configure(
         HdRendererPluginRegistry::GetInstance().CreateRenderDelegate(
             hydra_delegate_id, delegate_overrides);
     if (!render_delegate_) {
-      throw std::runtime_error(absl::StrCat(
-          "Failed to create render delegate: ", hydra_delegate_id.GetText()));
+      throw std::runtime_error("Failed to create render delegate: " +
+                               hydra_delegate_id.GetString());
     }
 
     render_index_.reset(
@@ -595,8 +593,7 @@ void RenderEngine::SetCamera(const SdfPath& camera) {
   HdSprim* camera_prim =
       render_index_->GetSprim(HdPrimTypeTokens->camera, camera);
   if (!camera_prim) {
-    throw std::invalid_argument(
-        absl::StrCat("Camera not found: ", camera.GetText()));
+    throw std::invalid_argument("Camera not found: " + camera.GetString());
   }
 
   auto params = params_delegate_->GetParameter<HdxRenderTaskParams>(
@@ -668,8 +665,8 @@ void RenderEngine::UpdateAovsAndBuffers() {
   resolved_version_ = version;
 }
 
-absl::flat_hash_map<pxr::TfToken, RenderEngine::OutputBuffer,
-                    TfToken::HashFunctor>
+std::unordered_map<pxr::TfToken, RenderEngine::OutputBuffer,
+                   pxr::TfToken::HashFunctor>
 RenderEngine::Render(UsdTimeCode time_code) {
   TF_PY_ALLOW_THREADS_IN_SCOPE();
   ArResolverScopedCache resolver_cache;
@@ -688,7 +685,7 @@ RenderEngine::Render(UsdTimeCode time_code) {
     engine_->Execute(render_index_.get(), &tasks_);
   } while (!IsConverged() && !enable_interactive);
 
-  absl::flat_hash_map<pxr::TfToken, OutputBuffer, TfToken::HashFunctor> result;
+  std::unordered_map<pxr::TfToken, OutputBuffer, TfToken::HashFunctor> result;
   result.reserve(aov_ids_.size());
   for (size_t i = 0; i < aov_ids_.size(); ++i) {
     const auto& aov = aov_ids_[i];

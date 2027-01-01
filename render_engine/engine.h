@@ -20,10 +20,10 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
-#include <absl/container/flat_hash_map.h>
 #include <pxr/base/gf/vec2i.h>
 #include <pxr/base/tf/notice.h>
 #include <pxr/base/tf/token.h>
@@ -90,7 +90,7 @@ class RenderEngine : public pxr::TfWeakBase {
   // Renders the current frame. When enableInteractive is false (the default),
   // loops until the frame has converged. When enableInteractive is true, runs
   // a single progressive pass and returns the current buffers.
-  absl::flat_hash_map<pxr::TfToken, OutputBuffer, pxr::TfToken::HashFunctor>
+  std::unordered_map<pxr::TfToken, OutputBuffer, pxr::TfToken::HashFunctor>
   Render(pxr::UsdTimeCode time_code);
 
   // Returns whether the most recent Render has fully converged (i.e. reached

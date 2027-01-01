@@ -16,13 +16,12 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-#include <absl/container/flat_hash_map.h>
-#include <absl/container/flat_hash_set.h>
 #include <absl/types/span.h>
 #include <drjit-core/jit.h>
 #include <drjit/array.h>
@@ -65,7 +64,7 @@ class DisplacementAttrShape final : public mitsuba::Shape<Float, Spectrum> {
   using typename Base::ScalarBoundingBox3f;
   using typename Base::SurfaceInteraction3f;
   using FloatBuffer = typename mitsuba::Mesh<Float, Spectrum>::FloatBuffer;
-  using AttributeMap = absl::flat_hash_map<std::string, FloatBuffer>;
+  using AttributeMap = std::vector<std::pair<std::string, FloatBuffer>>;
 
   explicit DisplacementAttrShape(AttributeMap attributes)
       : attributes_(std::move(attributes)) {}
@@ -74,7 +73,7 @@ class DisplacementAttrShape final : public mitsuba::Shape<Float, Spectrum> {
 
   Mask has_attribute(std::string_view name,
                      Mask /*active*/ = true) const override {
-    return attributes_.contains(name);
+    return FindAttribute(name) != nullptr;
   }
 
   Float eval_attribute_1(std::string_view name, const SurfaceInteraction3f& si,
@@ -89,15 +88,22 @@ class DisplacementAttrShape final : public mitsuba::Shape<Float, Spectrum> {
   }
 
  private:
+  const FloatBuffer* FindAttribute(std::string_view name) const {
+    for (const auto& [attr_name, buf] : attributes_) {
+      if (attr_name == name) return &buf;
+    }
+    return nullptr;
+  }
+
   // On JIT variants, the evaluator also calls this for missing attributes
   // (with `active == false`).
   template <typename Out>
   Out EvalAttribute(std::string_view name, const SurfaceInteraction3f& si,
                     Mask active) const {
-    auto it = attributes_.find(name);
-    if (it == attributes_.end()) return Out(0.0f);
+    const FloatBuffer* buf = FindAttribute(name);
+    if (!buf) return Out(0.0f);
     return Out(drjit::gather<drjit::replace_scalar_t<Out, float>>(
-        it->second, si.prim_index, active));
+        *buf, si.prim_index, active));
   }
 
   AttributeMap attributes_;
@@ -309,7 +315,7 @@ void ApplyDisplacement(const SdfPath& mesh_id, const MeshGeometry& mesh,
     typename detail::DisplacementAttrShape<Float, Spectrum>::AttributeMap attrs;
     for (const auto& [name, channels] : displacement.attributes) {
       if (name == "__n_object") {
-        attrs.emplace(MeshAttributeName(name, channels), norm_buf);
+        attrs.emplace_back(MeshAttributeName(name, channels), norm_buf);
         continue;
       }
       // `__p_object` reads the points before displacement.
@@ -319,8 +325,8 @@ void ApplyDisplacement(const SdfPath& mesh_id, const MeshGeometry& mesh,
       if (auto host = GeometryProcessor::GatherPrimvar(
               it->second, channels, target_points, target_faces,
               target_corners)) {
-        attrs.emplace(MeshAttributeName(name, channels),
-                      dr::load<FloatBuffer>(host->data(), host->size()));
+        attrs.emplace_back(MeshAttributeName(name, channels),
+                           dr::load<FloatBuffer>(host->data(), host->size()));
       }
     }
     attr_shape =
@@ -412,7 +418,7 @@ template <typename Float, typename Spectrum>
 std::vector<SubMeshOutput> RunGeometryPipeline(
     const SdfPath& id, const MeshGeometry& mesh, const GfMatrix4d& transform,
     absl::Span<const MaterialDisplacement> displacements,
-    const absl::flat_hash_set<std::string>& requested_attributes) {
+    const std::set<std::string>& requested_attributes) {
   TRACE_FUNCTION();
   static const TfToken kPObject("__p_object");
   static const TfToken kNObject("__n_object");
@@ -436,7 +442,7 @@ std::vector<SubMeshOutput> RunGeometryPipeline(
   // Adds the intrinsic primvar `name` if it is requested.
   auto add_intrinsic = [&](const TfToken& name, VtValue value,
                            HdInterpolation interpolation) {
-    if (requested_attributes.contains(name.GetString())) {
+    if (requested_attributes.count(name.GetString()) > 0) {
       primvars[name] = {std::move(value), interpolation};
     }
   };
@@ -482,7 +488,7 @@ std::vector<SubMeshOutput> RunGeometryPipeline(
             ? authored_normals->value.UncheckedGet<VtVec3fArray>()
             : geo_normals;
     add_intrinsic(kNDispObject, VtValue(disp_normals), HdInterpolationVertex);
-    if (requested_attributes.contains(kNDispWorld.GetString())) {
+    if (requested_attributes.count(kNDispWorld.GetString()) > 0) {
       const GfMatrix4d normal_transform = transform.GetInverse().GetTranspose();
       VtVec3fArray world(disp_normals.size());
       for (size_t i = 0; i < world.size(); ++i) {
@@ -539,7 +545,7 @@ std::vector<SubMeshOutput> RunGeometryPipeline(
 
   if (auto it = primvars.find(kNormals); it != primvars.end()) {
     add_intrinsic(kNObject, it->second.value, it->second.interpolation);
-  } else if (requested_attributes.contains(kNObject.GetString())) {
+  } else if (requested_attributes.count(kNObject.GetString()) > 0) {
     // Flat-shaded mesh: Provide the face normals as a uniform primvar, but
     // keep the mesh itself without normals.
     add_intrinsic(kNObject,
