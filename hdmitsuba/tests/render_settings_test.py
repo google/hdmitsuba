@@ -30,6 +30,7 @@ from pxr import Usd
 from pxr import UsdGeom
 from pxr import UsdLux
 from pxr import UsdRender
+from pxr import UsdShade
 import pytest
 
 from hdmitsuba.tests import test_helpers
@@ -463,6 +464,61 @@ def test_seed_render_setting():
   mi_seed_42 = np.array(mi.render(scene, spp=1, seed=42))
   np.testing.assert_allclose(hd_seed_42, mi_seed_42, rtol=1e-4, atol=1e-4)
   assert not np.allclose(hd_seed_0, hd_seed_42, atol=1e-4)
+
+
+@pytest.mark.parametrize("jitter", [False, True])
+@pytest.mark.parametrize("use_kernel_freezing", [False, True])
+def test_batch_samples_per_pass(use_kernel_freezing: bool, jitter: bool):
+  stage = test_helpers.open_test_stage("materials/mitsuba_bitmap.usda")
+  UsdShade.Shader.Get(
+      stage, "/root/_materials/ground/myshader/base_color"
+  ).CreateInput("filter_type", Sdf.ValueTypeNames.String).Set("trilinear")
+  camera = stage.GetPrimAtPath("/root/Camera/Camera")
+  for name, type_name, value in (
+      ("film:rfilter:type", Sdf.ValueTypeNames.String, "lanczos"),
+      ("cone_scale", Sdf.ValueTypeNames.Float, 2.0),
+      ("jitter", Sdf.ValueTypeNames.Bool, jitter),
+  ):
+    camera.CreateAttribute(f"mitsuba:sensor:{name}", type_name).Set(value)
+  aovs = ("color", "albedo", "depth")
+  settings = test_helpers.create_aov_render_settings(stage, aovs)
+  settings.GetPrim().CreateAttribute(
+      "mitsuba:sampler:type", Sdf.ValueTypeNames.String
+  ).Set("stratified")
+
+  engine = usd_render.RenderEngine(stage)
+  for samples_per_pass, passes in (
+      (4, (3, 3, 3, 4)),
+      (9, (6, 7)),
+      (9, (9, 9, 9)),
+  ):
+    engine.configure(
+        hydra_delegate_id="HdMitsubaRendererPlugin",
+        overrides={
+            "mitsuba:sampler:sample_count": sum(passes),
+            "mitsuba:batch_samples_per_pass": samples_per_pass,
+            "mitsuba:use_kernel_freezing": use_kernel_freezing,
+        },
+    )
+    results = engine.render()
+
+    # As in a single pass, jittered rays filter textures for the total sample
+    # count, and the pixel filter weights are only divided out once.
+    scene_dict = usd_mitsuba.convert_to_mitsuba(stage)
+    if jitter:
+      scene_dict["_root_Camera_Camera"]["cone_scale"] /= np.sqrt(len(passes))
+    scene = mi.load_dict(scene_dict)
+    film_contents = []
+    for i, spp in enumerate(passes):
+      mi.render(scene, spp=spp, seed=mi.sample_tea_32(0, sum(passes[:i]))[0])
+      film_contents.append(np.array(scene.sensors()[0].film().storage()))
+    samples = np.sum(film_contents, axis=0)
+    np.testing.assert_allclose(
+        np.concatenate([results[aov] for aov in aovs], axis=-1),
+        samples[..., :-1] / samples[..., -1:],
+        rtol=1e-3,
+        atol=1e-4,
+    )
 
 
 def test_integrator_depth_render_settings():

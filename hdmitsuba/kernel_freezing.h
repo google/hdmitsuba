@@ -485,20 +485,24 @@ class FrozenRender {
     warmed_up_ = false;
   }
 
+  // Returns the developed image or, if `develop` is false, the contents of the
+  // film (see `Film::storage()`).
   TensorXf Render(mitsuba::Scene<Float, Spectrum>* scene,
                   mitsuba::Sensor<Float, Spectrum>* sensor,
                   mitsuba::Integrator<Float, Spectrum>* integrator,
-                  uint32_t sample_index, uint32_t samples_to_render) {
+                  uint32_t sample_index, uint32_t samples_to_render,
+                  bool develop) {
     namespace dr = drjit;
     if constexpr (!dr::is_jit_v<Float>) {
       return integrator->render(scene, sensor, sample_index, samples_to_render,
-                                true, true);
+                                develop, true);
     } else {
       if (!warmed_up_) {
         TF_DEBUG(HDMITSUBA_LIFECYCLE)
             .Msg("FrozenRender: Warm-up pass (Frame 1)\n");
         TensorXf result = integrator->render(scene, sensor, sample_index,
-                                             samples_to_render, true, true);
+                                             samples_to_render, develop, true);
+        if (result.empty()) result = sensor->film()->storage();
         dr::eval(result.array());
         dr::sync_thread();
         warmed_up_ = true;
@@ -514,7 +518,8 @@ class FrozenRender {
                    film->crop_offset().y(),
                    film->crop_size().x(),
                    film->crop_size().y(),
-                   samples_to_render};
+                   samples_to_render,
+                   develop};
 
       using UInt32 = dr::uint32_array_t<Float>;
       UInt32 seed_var = dr::opaque<UInt32>(sample_index);
@@ -553,7 +558,8 @@ class FrozenRender {
       } guard{backend_};
 
       TensorXf result = integrator->render(scene, sensor, seed_var,
-                                           samples_to_render, true, true);
+                                           samples_to_render, develop, true);
+      if (result.empty()) result = film->storage();
       dr::eval(result.array());
       dr::sync_thread();
       uint32_t output_index = result.array().index();
@@ -578,8 +584,9 @@ class FrozenRender {
   // `spp_per_pass >= 4` coalescing branches into separate graphs.
   static constexpr size_t kMaxCachedRecordings = 16;
 
-  using CacheKey = std::tuple<const void*, const void*, uint32_t, uint32_t,
-                              uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+  using CacheKey =
+      std::tuple<const void*, const void*, uint32_t, uint32_t, uint32_t,
+                 uint32_t, uint32_t, uint32_t, uint32_t, bool>;
 
   struct Deleter {
     void operator()(Recording* handle) const { jit_freeze_destroy(handle); }
@@ -620,9 +627,10 @@ class FrozenRender {
   TensorXf Render(mitsuba::Scene<Float, Spectrum>* scene,
                   mitsuba::Sensor<Float, Spectrum>* sensor,
                   mitsuba::Integrator<Float, Spectrum>* integrator,
-                  uint32_t sample_index, uint32_t samples_to_render) {
+                  uint32_t sample_index, uint32_t samples_to_render,
+                  bool develop) {
     return integrator->render(scene, sensor, sample_index, samples_to_render,
-                              true, true);
+                              develop, true);
   }
 };
 

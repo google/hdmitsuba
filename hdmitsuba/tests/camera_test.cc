@@ -423,6 +423,8 @@ TEST(HdMitsubaRenderDelegateTest, ExposesRenderSettingDefaults) {
             VtValue(5));
   EXPECT_EQ(find_default(HdMitsubaRenderSettingsTokens->interactive_downsample),
             VtValue(2));
+  EXPECT_EQ(find_default(HdMitsubaRenderSettingsTokens->batch_samples_per_pass),
+            VtValue(0));
 }
 
 float ReadFloat(HdMitsubaRenderBuffer* buf) {

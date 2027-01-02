@@ -31,6 +31,7 @@ from pxr import UsdRender
 from pxr import UsdShade
 import pytest
 
+from hdmitsuba.tests import test_helpers
 import usd_render
 
 
@@ -212,6 +213,38 @@ def test_interactive_matches_non_interactive_odd_sample_count(
       rtol=1e-2,
       atol=1e-2,
   )
+
+
+def test_interactive_textures_match_split_batch() -> None:
+  # Textures must be filtered for all samples instead of those of a single pass,
+  # also after changing the sample count.
+  stage = test_helpers.open_test_stage('materials/mitsuba_bitmap.usda')
+  UsdShade.Shader.Get(
+      stage, '/root/_materials/ground/myshader/base_color'
+  ).CreateInput('filter_type', Sdf.ValueTypeNames.String).Set('trilinear')
+  stage.GetPrimAtPath('/root/Camera/Camera').CreateAttribute(
+      'mitsuba:sensor:film:rfilter:type', Sdf.ValueTypeNames.String
+  ).Set('box')
+  test_helpers.create_aov_render_settings(stage, ('albedo',))
+
+  def render(interactive: bool) -> np.ndarray:
+    engine = usd_render.RenderEngine(stage)
+    for sample_count in (1, 16):
+      engine.configure(
+          hydra_delegate_id='HdMitsubaRendererPlugin',
+          overrides={
+              'enableInteractive': interactive,
+              'mitsuba:interactive_downsample': 1,
+              'mitsuba:batch_samples_per_pass': 1,
+              'mitsuba:sampler:sample_count': sample_count,
+          },
+      )
+      albedo = engine.render()['albedo']
+    while not engine.is_converged():
+      albedo = engine.render()['albedo']
+    return albedo
+
+  np.testing.assert_allclose(render(True), render(False), rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.parametrize('use_kernel_freezing', [False, True])
